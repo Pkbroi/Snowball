@@ -1,6 +1,7 @@
 import { Routes, Route } from 'react-router-dom';
 import { useState, useEffect, useCallback, lazy, Suspense } from 'react';
 import { initStorage } from './data/storage.js';
+import ErrorBoundary from './components/ErrorBoundary.jsx';
 
 const WeeklyJournal = lazy(() => import('./pages/WeeklyJournal.jsx'));
 const TradeDetail   = lazy(() => import('./pages/TradeDetail.jsx'));
@@ -108,10 +109,15 @@ export default function App() {
         </div>
       </div>
     }>
-      <Routes>
-        <Route path="/"           element={<WeeklyJournal />} />
-        <Route path="/trade/:id"  element={<TradeDetail />}   />
-      </Routes>
+      {/* Scan fix #15: a failed lazy-chunk load used to hang on
+          "Loading…" forever — the boundary shows a plain error with a
+          Reload button instead. */}
+      <ErrorBoundary message="The journal could not load. Your data is still stored in the browser.">
+        <Routes>
+          <Route path="/"           element={<WeeklyJournal />} />
+          <Route path="/trade/:id"  element={<TradeDetail />}   />
+        </Routes>
+      </ErrorBoundary>
     </Suspense>
   );
 }

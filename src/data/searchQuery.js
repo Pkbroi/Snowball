@@ -77,8 +77,12 @@ const splitTopLevel = (s) => {
   let depth = 0;
   let cur = '';
   for (const ch of s) {
-    if (ch === '(') depth++;
-    else if (ch === ')') depth = Math.max(0, depth - 1);
+    // Scan fix #21: only a '(' that opens a tag group (right after
+    // 'tag=') starts a depth scope. A '(' in a bare notes term used to
+    // swallow the '+' / ',' operators after it, so 'loss (bad day) +
+    // gapup' searched for one literal phrase instead of two terms.
+    if (ch === '(' && /tag\s*=\s*$/.test(cur)) depth++;
+    else if (ch === ')' && depth > 0) depth--;
     if (depth === 0 && (ch === '+' || ch === ',')) {
       terms.push(cur);
       ops.push(ch);

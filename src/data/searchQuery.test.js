@@ -62,6 +62,28 @@ describe('parseSearchQuery', () => {
     });
   });
 
+  it('a paren in a bare notes term does not swallow later operators (scan fix #21)', () => {
+    expect(parseSearchQuery('loss (bad day) + gapup')).toEqual({
+      orGroups: [[
+        { type: 'notes', value: 'loss (bad day)' },
+        { type: 'notes', value: 'gapup' },
+      ]],
+    });
+    expect(parseSearchQuery('loss (bad day) , gapup')).toEqual({
+      orGroups: [
+        [{ type: 'notes', value: 'loss (bad day)' }],
+        [{ type: 'notes', value: 'gapup' }],
+      ],
+    });
+    // A tag group still protects its operators.
+    expect(parseSearchQuery('tag=(gapup+loss) + loss (bad day)')).toEqual({
+      orGroups: [[
+        { type: 'tags', orGroups: [['gapup', 'loss']] },
+        { type: 'notes', value: 'loss (bad day)' },
+      ]],
+    });
+  });
+
   it('is case-insensitive and ignores spaces around operators', () => {
     expect(parseSearchQuery('TAG=(GAPUP+LOSS) + LOSS')).toEqual(
       parseSearchQuery('tag=(gapup+loss) + loss'),

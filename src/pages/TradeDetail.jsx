@@ -2,9 +2,10 @@ import { useRef, useState, useCallback, useEffect, useMemo, lazy, Suspense } fro
 import { useLenis } from '../hooks/useLenis.js';
 import { useNavigate, useParams, useLocation } from 'react-router-dom';
 import { getTradeById, DAYS } from '../data/trades.js';
-import { resolveImg, getStoredImgAsync, resolveMediumAsync, getImageMeta, formatBytes, preloadNeighbourImages, setStoredImg, fileToDataUrl, getNotes, setNotes, normalizeRichTextHtml, getTags, setTags, getTradeDate, setTradeDate, getAnnotations, setAnnotations, getRuleScores, setRuleScores, getParameters, setParameters, flushAllWeekDocs, flushWeekDoc, evictDetailImageUrls, getExtraWeeks } from '../data/storage.js';
+import { resolveImg, getStoredImgAsync, reloadStoredImg, resolveMediumAsync, getImageMeta, formatBytes, preloadNeighbourImages, setStoredImg, fileToDataUrl, getNotes, setNotes, normalizeRichTextHtml, getTags, setTags, getTradeDate, setTradeDate, getAnnotations, setAnnotations, getRuleScores, setRuleScores, getParameters, setParameters, flushAllWeekDocs, flushWeekDoc, evictDetailImageUrls, getExtraWeeks, onWeekSaveStatus } from '../data/storage.js';
 import { scoreParamMap, scoreVerdict } from '../data/rules.js';
 import { exportChartPng } from '../data/exportChart.js';
+import ErrorBoundary from '../components/ErrorBoundary.jsx';
 
 // The Quill editor (~200KB) loads only when the notes section is needed
 // (perf step 8) — see the mount logic in TradeDetail below. TradeDetail
@@ -104,7 +105,11 @@ function PencilStroke({ points, selected }) {
 }
 
 // Topmost point of a stroke — where its right-click delete (×) sits.
+// Scan fix #14: a pencil mark with empty points used to crash the
+// detail page (points[0] is undefined, so p[1] throws) — and there was
+// no error boundary to catch it. Empty points render nothing.
 const pencilTopPoint = (points) => {
+  if (!points?.length) return null;
   let top = points[0];
   for (const p of points) if (p[1] < top[1]) top = p;
   return top;
@@ -208,8 +213,8 @@ export default function TradeDetail() {
     return { x: Math.max(-maxX, Math.min(maxX, pan.x)), y: Math.max(-maxY, Math.min(maxY, pan.y)) };
   }, []);
 
-  const applyLbZoom = useCallback((zoom, pan) => {
-    const z = Math.max(1, Math.min(8, zoom));
+  const applyLbZoom = useCallback((zoom, pan, min = 1) => {
+    const z = Math.max(min, Math.min(8, zoom));
     const p = clampLbPan(pan ?? lbPanRef.current, z);
     lbZoomRef.current = z;
     lbPanRef.current = p;
@@ -223,7 +228,10 @@ export default function TradeDetail() {
     if (!img || !cont || !img.naturalWidth) return;
     const rect = cont.getBoundingClientRect();
     const fit = Math.min(rect.width / img.naturalWidth, rect.height / img.naturalHeight);
-    applyLbZoom(1 / fit, { x: 0, y: 0 });
+    // Scan fix #20: for a chart smaller than the viewport, fit > 1, so
+    // 1/fit is below the usual zoom floor of 1 and the button used to
+    // no-op. Pass 1/fit as the floor so 1:1 pixels are reachable.
+    applyLbZoom(1 / fit, { x: 0, y: 0 }, Math.min(1, 1 / fit));
   }, [applyLbZoom]);
 
   const lbResetZoom = useCallback(() => applyLbZoom(1, { x: 0, y: 0 }), [applyLbZoom]);
@@ -319,6 +327,19 @@ export default function TradeDetail() {
       timeoutRef.current = setTimeout(() => setSaveStatus(''), 2000);
     }, 500);
   }, []);
+
+  // Scan fix #3: a failed week-doc write shows "Save failed" in the
+  // header (red) until a later write succeeds — the old code only ever
+  // flashed "Saved ✓", even when the write had failed. Clearing the
+  // pending timer stops it overwriting the warning with "Saved ✓".
+  useEffect(() => onWeekSaveStatus((failed) => {
+    if (failed.length > 0) {
+      if (timeoutRef.current) clearTimeout(timeoutRef.current);
+      setSaveStatus('Save failed');
+    } else {
+      setSaveStatus((prev) => (prev === 'Save failed' ? '' : prev));
+    }
+  }), []);
 
   // Resolve the main chart: localStorage > router state img > static day.img
   const weekId  = trade?.weekId  ?? id;
@@ -497,9 +518,14 @@ export default function TradeDetail() {
         a.remove();
         setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
       }
-    } catch {
-      // A failed export (e.g. the original could not be decoded) or a
-      // cancelled save dialog leaves the lightbox exactly as it was.
+    } catch (e) {
+      // Cancelling the Save As dialog (AbortError) just leaves the
+      // lightbox as it was. Any other failure (the original could not
+      // be decoded, the export failed, the write failed) used to be
+      // swallowed by a bare catch {} — say so instead.
+      if (e?.name === 'AbortError') return;
+      console.warn('Chart download failed:', e);
+      alert('Could not download the chart. Please try again.');
     }
   }, [hasChart, picRect, weekId, dayName, annotations, trade]);
 
@@ -719,10 +745,15 @@ export default function TradeDetail() {
         setSelectedAnnId(null);
         setAnnMenuId(null);
         setClearArmed(false);
+        // Scan fix #16: Escape mid-stroke used to leave the half-drawn
+        // pencil stroke on screen (the draft and the in-progress ref
+        // were never cleared here) — the next stroke then continued it.
+        pencilDrawRef.current = null;
+        setPencilDraft(null);
         return true;
       },
       deleteSelected: () => { deleteSelectedAnn(); },
-      reset: () => { setAnnTool('select'); setSelectedAnnId(null); setAnnMenuId(null); setClearArmed(false); },
+      reset: () => { setAnnTool('select'); setSelectedAnnId(null); setAnnMenuId(null); setClearArmed(false); pencilDrawRef.current = null; setPencilDraft(null); },
     };
   }, [annTool, selectedAnnId, deleteSelectedAnn]);
 
@@ -831,12 +862,23 @@ export default function TradeDetail() {
     const text = ta.value;
     let off = null;
     const doc = ta.ownerDocument;
-    if (doc.caretRangeFromPoint) {
-      const range = doc.caretRangeFromPoint(e.clientX, e.clientY);
-      if (range && ta.contains(range.startContainer)) off = range.startOffset;
-    } else if (doc.caretPositionFromPoint) {
-      const pos = doc.caretPositionFromPoint(e.clientX, e.clientY);
-      if (pos && ta.contains(pos.offsetNode)) off = pos.offset;
+    // Scan fix #9: the old guard `ta.contains(range.startContainer)`
+    // always failed for a <textarea> — caretRangeFromPoint returns a
+    // range inside the textarea's shadow DOM, which contains() cannot
+    // see — so the offset always fell back to text.length and every
+    // double-click selected the LAST word. Accept the range when the
+    // click point is inside the textarea's own box instead.
+    const r = ta.getBoundingClientRect();
+    const overTextarea = e.clientX >= r.left && e.clientX <= r.right
+      && e.clientY >= r.top && e.clientY <= r.bottom;
+    if (overTextarea) {
+      if (doc.caretRangeFromPoint) {
+        const range = doc.caretRangeFromPoint(e.clientX, e.clientY);
+        if (range) off = range.startOffset;
+      } else if (doc.caretPositionFromPoint) {
+        const pos = doc.caretPositionFromPoint(e.clientX, e.clientY);
+        if (pos) off = pos.offset;
+      }
     }
     if (off == null) off = text.length;
     let s = off, en = off;
@@ -1038,6 +1080,12 @@ export default function TradeDetail() {
 
   /* ── Save chart image to localStorage + state ── */
   const persistChart = useCallback(async (fileOrDataUrl) => {
+    // Scan fix #4: bump the image generation FIRST, like deleteChart
+    // does — a replacement used to leave the epoch unchanged, so the
+    // OLD chart's tier preload (already fetching) could resolve after
+    // the new upload and set state to the now-revoked URL, showing a
+    // broken image until the day was re-entered.
+    imgGenRef.current++;
     // Generation captured up front: if the user deletes the chart or
     // moves to another day while the upload is still in flight, the
     // epoch has moved on and this upload must not touch state (bug 7).
@@ -1056,16 +1104,24 @@ export default function TradeDetail() {
         if (medUrl) { setMediumImg(medUrl); setMediumLoaded(true); }
       }).catch(() => {});
     };
-    if (fileOrDataUrl instanceof File || fileOrDataUrl instanceof Blob) {
-      const url = await setStoredImg(weekId, dayName, fileOrDataUrl);
-      if (gen !== imgGenRef.current) return;
-      if (url) applyUpload(url);
-    } else {
-      const dataUrl = fileOrDataUrl;
-      const url = await setStoredImg(weekId, dayName, dataUrl);
-      if (gen !== imgGenRef.current) return;
-      if (url) applyUpload(url);
+    // Scan fix #5: an upload failure used to fail silently — setStoredImg
+    // throwing (IDB/quota) became an unhandled rejection and the chart
+    // simply never appeared, while a null return (invalid file) still
+    // flashed "Saved ✓". Only flash Saved on a real success.
+    let url = null;
+    try {
+      url = await setStoredImg(weekId, dayName, fileOrDataUrl);
+    } catch (e) {
+      console.warn('Chart upload failed:', e);
+      alert('Could not save the chart. Please try again.');
+      return;
     }
+    if (gen !== imgGenRef.current) return;
+    if (!url) {
+      alert('That file is not a valid image. Please choose another file.');
+      return;
+    }
+    applyUpload(url);
     triggerSaveIndicator();
   }, [weekId, dayName, triggerSaveIndicator]);
 
@@ -1085,8 +1141,26 @@ export default function TradeDetail() {
     setMediumImg(null);
     setMediumLoaded(false);
     setImgMeta(null);
-    await setStoredImg(weekId, dayName, 'DELETED');
-    await flushAllWeekDocs();
+    // Scan fix #5: a failed delete used to fail silently — the chart
+    // looked deleted but reappeared on reload. Say so, and show the
+    // chart again if it is still stored (reloadStoredImg re-reads the
+    // rows from IndexedDB, ignoring the 'DELETED' sentinels the delete
+    // path wrote before the dels — getStoredImgAsync would return null
+    // even though the image is still there).
+    try {
+      await setStoredImg(weekId, dayName, 'DELETED');
+      await flushAllWeekDocs();
+    } catch (e) {
+      console.warn('Chart delete failed:', e);
+      alert('Could not delete the chart. It may reappear when you reload the page.');
+      const gen = imgGenRef.current;
+      const url = await reloadStoredImg(weekId, dayName).catch(() => null);
+      if (gen !== imgGenRef.current) return;
+      if (url) {
+        setChartImg(url); setFullImg(url); setFullLoaded(true);
+        setImgMeta(getImageMeta(weekId, dayName));
+      }
+    }
   }, [weekId, dayName]);
 
   /* ── Main chart file input ── */
@@ -1176,6 +1250,18 @@ export default function TradeDetail() {
     setEvalParams(next);
     await setParameters(next);
   }, [evalParams]);
+  // Scan fix #17: the per-row points input was controlled directly by
+  // the stored number, so it could never be cleared to retype — every
+  // keystroke re-clamped through setParameterPoints ('' → 1). Hold the
+  // text locally and commit on blur/Enter; clearing and leaving the
+  // field keeps the old value.
+  const [pointsDraft, setPointsDraft] = useState({});
+  const commitPoints = (paramId) => {
+    const draft = pointsDraft[paramId];
+    setPointsDraft((d) => { const n = { ...d }; delete n[paramId]; return n; });
+    if (draft == null || String(draft).trim() === '') return;
+    setParameterPoints(paramId, draft);
+  };
   const [newParamName, setNewParamName] = useState('');
   const [newParamPoints, setNewParamPoints] = useState('1');
   const addCurrentParameter = () => {
@@ -1203,10 +1289,17 @@ export default function TradeDetail() {
   const openParamMenu = useCallback((e, paramId) => {
     e.preventDefault();
     e.stopPropagation();
-    const rect = evalFaceRef.current?.getBoundingClientRect();
+    const face = evalFaceRef.current;
+    const rect = face?.getBoundingClientRect();
     if (!rect) return;
-    const x = Math.max(0, Math.min(e.clientX - rect.left, rect.width - 160));
-    const y = Math.max(0, Math.min(e.clientY - rect.top, rect.height - 120));
+    // Scan fix #18: the menu is positioned absolute INSIDE the
+    // Evaluation face, so its coordinates are in the face's content
+    // space — the old code forgot the face's scroll offset, so with
+    // the panel scrolled the menu opened above where the user
+    // right-clicked. Clamp against the scrollable size, not the
+    // visible rect.
+    const x = Math.max(0, Math.min(e.clientX - rect.left + face.scrollLeft, face.scrollWidth - 160));
+    const y = Math.max(0, Math.min(e.clientY - rect.top + face.scrollTop, face.scrollHeight - 120));
     setCtxMenu({ paramId, x, y });
   }, []);
   useEffect(() => {
@@ -1369,7 +1462,18 @@ export default function TradeDetail() {
           onPointerMove={onLbPointerMove}
           onPointerUp={onLbPointerUp}
           onPointerCancel={onLbPointerUp}
-          onDoubleClick={() => { if (lbZoomRef.current > 1) lbResetZoom(); else applyLbZoom(2); }}
+          onDoubleClick={(e) => {
+            // Scan fix #8: only the picture itself (or the backdrop)
+            // toggles zoom. Double-clicking a toolbar button, a zoom
+            // control, or an annotation mark used to toggle zoom as
+            // well, because the event bubbled up here unchecked.
+            const t = e.target;
+            const onPicture = t === e.currentTarget
+              || t?.closest?.('[data-testid="chart-lightbox-image"]')
+              || t?.dataset?.testid === 'ann-overlay';
+            if (!onPicture) return;
+            if (lbZoomRef.current > 1) lbResetZoom(); else applyLbZoom(2);
+          }}
         >
           {/* Crosshair Lines */}
           <div ref={hLineRef} className="pointer-events-none fixed left-0 right-0 border-t border-dashed border-white/70 z-40 mix-blend-difference" style={{ top: '-10px' }} />
@@ -1712,7 +1816,9 @@ export default function TradeDetail() {
                           onPointerUp={onAnnPointerUp}
                         />
                       </svg>
-                      {annDeleteBtn(a, '', { left: `${top[0]}%`, top: `${top[1]}%`, transform: 'translate(-50%, -50%)' })}
+                      {/* Scan fix #14: top is null for an empty-points
+                          stroke — no × button (nothing to delete at). */}
+                      {top && annDeleteBtn(a, '', { left: `${top[0]}%`, top: `${top[1]}%`, transform: 'translate(-50%, -50%)' })}
                     </div>
                   );
                 }
@@ -1834,7 +1940,7 @@ export default function TradeDetail() {
               <span className="text-outline-variant">·</span>
               <span className="font-label-md text-label-md text-white font-bold">{day.day}</span>
               <div className="ml-2 w-16 text-left">
-                <span className={`text-[11px] font-label-md transition-opacity duration-300 ${saveStatus === 'Saving...' ? 'text-on-surface-variant' : 'text-primary'}`}>
+                <span className={`text-[11px] font-label-md transition-opacity duration-300 ${saveStatus === 'Save failed' ? 'text-[#dc2626]' : saveStatus === 'Saving...' ? 'text-on-surface-variant' : 'text-primary'}`}>
                   {saveStatus}
                 </span>
               </div>
@@ -2083,9 +2189,11 @@ export default function TradeDetail() {
             {/* Notes face */}
             <div className="col-start-1 row-start-1 w-full flex flex-col" style={{ backfaceVisibility: 'hidden' }}>
               {editorMounted ? (
-                <Suspense fallback={<NotesPlaceholder value={notesContent} onMount={() => mountEditor(true)} />}>
-                  <NotesEditor quillRef={quillRef} value={notesContent} onChange={persistNotes} autoFocus={editorAutoFocus} />
-                </Suspense>
+                <ErrorBoundary compact message="The notes editor could not load.">
+                  <Suspense fallback={<NotesPlaceholder value={notesContent} onMount={() => mountEditor(true)} />}>
+                    <NotesEditor quillRef={quillRef} value={notesContent} onChange={persistNotes} autoFocus={editorAutoFocus} />
+                  </Suspense>
+                </ErrorBoundary>
               ) : (
                 <NotesPlaceholder value={notesContent} onMount={() => mountEditor(true)} />
               )}
@@ -2144,7 +2252,11 @@ export default function TradeDetail() {
                             title="Points"
                             className="w-16 bg-black border border-[#424242] rounded-full px-2 py-1.5 text-[12px] font-bold text-white text-center focus:outline-none"
                           />
-                          <button onClick={saveEditParameter} data-testid="param-edit-save" className="bg-white text-black text-[12px] font-bold rounded-full px-3 py-1.5">Save</button>
+                          {/* Scan fix #19: Save with an empty name used
+                              to silently do nothing (saveEditParameter
+                              early-returns). Disable it while the name
+                              is empty instead. */}
+                          <button onClick={saveEditParameter} disabled={!editName.trim()} data-testid="param-edit-save" className="bg-white text-black text-[12px] font-bold rounded-full px-3 py-1.5 disabled:opacity-40 disabled:cursor-not-allowed">Save</button>
                           <button onClick={cancelEditParameter} data-testid="param-edit-cancel" className="bg-black text-white/60 border border-[#424242] text-[12px] font-bold rounded-full px-3 py-1.5">Cancel</button>
                         </div>
                       );
@@ -2158,8 +2270,10 @@ export default function TradeDetail() {
                               type="number"
                               min={1}
                               max={99}
-                              value={param.points}
-                              onChange={(e) => setParameterPoints(param.id, e.target.value)}
+                              value={pointsDraft[param.id] ?? String(param.points)}
+                              onChange={(e) => setPointsDraft((d) => ({ ...d, [param.id]: e.target.value }))}
+                              onBlur={() => commitPoints(param.id)}
+                              onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }}
                               data-testid={`param-points-${param.id}`}
                               title="Points for this parameter"
                               className="w-12 bg-black border border-[#424242] rounded-full px-2 py-1 text-[11px] font-bold text-white text-center focus:outline-none"
@@ -2211,7 +2325,9 @@ export default function TradeDetail() {
                     title="Points"
                     className="w-16 bg-black border border-[#424242] rounded-full px-2 py-1.5 text-[12px] font-bold text-white text-center focus:outline-none"
                   />
-                  <button onClick={addCurrentParameter} data-testid="param-add-btn" className="bg-white text-black text-[12px] font-bold rounded-full px-3 py-1.5">Add</button>
+                  {/* Scan fix #19: same as Save — Add with an empty name
+                      used to silently do nothing. Disable it instead. */}
+                  <button onClick={addCurrentParameter} disabled={!newParamName.trim()} data-testid="param-add-btn" className="bg-white text-black text-[12px] font-bold rounded-full px-3 py-1.5 disabled:opacity-40 disabled:cursor-not-allowed">Add</button>
                 </div>
                 )}
                 <p className="text-[11px] text-white/40 mt-2">Right-click a parameter to edit or delete.</p>

@@ -124,4 +124,60 @@ describe('parseBackup', () => {
     // The thumb entry is dropped entirely (not an image, not metadata).
     expect(out.otherEntries.some(([k]) => k.includes('thumb_'))).toBe(false);
   });
+
+  // Scan fix #2: a damaged registry used to pass through unvalidated and
+  // lock the app out on every launch after the import (the old DB was
+  // already wiped). The registry is now validated before the wipe.
+  it('rejects a whole-database backup whose dataset list is not an array', async () => {
+    const json = JSON.stringify([
+      ['sb_datasets', 'nifty-50_2026'],
+      ['sb_current_dataset', CURRENT.id],
+      [`${P}img_w1_Monday`, IMG],
+    ]);
+    await expect(parseBackup(json, OPTS)).rejects.toThrow('dataset list');
+  });
+
+  it('rejects a whole-database backup with an empty dataset list', async () => {
+    const json = JSON.stringify([
+      ['sb_datasets', []],
+      ['sb_current_dataset', CURRENT.id],
+      [`${P}img_w1_Monday`, IMG],
+    ]);
+    await expect(parseBackup(json, OPTS)).rejects.toThrow('dataset list');
+  });
+
+  it('rejects a whole-database backup with a malformed dataset entry', async () => {
+    const json = JSON.stringify([
+      ['sb_datasets', [{ id: 'nifty-50_2026', index: 'Nifty 50' }]],
+      ['sb_current_dataset', 'nifty-50_2026'],
+      [`${P}img_w1_Monday`, IMG],
+    ]);
+    await expect(parseBackup(json, OPTS)).rejects.toThrow('dataset list');
+  });
+
+  it('rejects a whole-database backup whose current dataset names nothing in the list', async () => {
+    const json = JSON.stringify([
+      ['sb_datasets', [CURRENT]],
+      ['sb_current_dataset', 'bank-nifty_2026'],
+      [`${P}img_w1_Monday`, IMG],
+    ]);
+    await expect(parseBackup(json, OPTS)).rejects.toThrow('current dataset');
+  });
+
+  it('accepts a whole-database backup with no current-dataset entry (falls back to the first)', async () => {
+    const json = JSON.stringify([
+      ['sb_datasets', [CURRENT]],
+      [`${P}img_w1_Monday`, IMG],
+    ]);
+    const out = await parseBackup(json, OPTS);
+    expect(out.wipeAll).toBe(true);
+  });
+
+  it('rejects a single-dataset backup with a malformed dataset marker', async () => {
+    const json = JSON.stringify([
+      ['sb_dataset', { id: 'bank-nifty_2026', index: 'Bank Nifty' }],
+      ['sb_ds_bank-nifty_2026__wk_w1', { v: 1, days: {} }],
+    ]);
+    await expect(parseBackup(json, OPTS)).rejects.toThrow('dataset marker');
+  });
 });

@@ -18,7 +18,7 @@ import {
   getDatasets, getCurrentDataset, createDataset, switchDataset, datasetIdFor, datasetLabel,
   subscribeThumbs, resolveMediumAsync, getSearchIndex, flushWeekDoc, normalizeRichTextHtml,
   hasStoredThumb, hasThumbBlob, loadThumb, scheduleThumbEviction, cancelThumbEviction,
-  getRuleScores, getParameters
+  getRuleScores, getParameters, onWeekSaveStatus
 } from '../data/storage.js';
 import { scoreParamMap, scoreVerdict } from '../data/rules.js';
 
@@ -114,6 +114,18 @@ function RemarksModal({ trade, onClose }) {
     return () => document.removeEventListener('keydown', fn);
   }, [onClose]);
 
+  // Scan fix #3: same "Save failed" warning as the detail header — a
+  // failed remarks write shows red in the modal until a later write
+  // succeeds, instead of the old always-"Saved ✓".
+  useEffect(() => onWeekSaveStatus((failed) => {
+    if (failed.length > 0) {
+      if (timeoutRef.current) clearTimeout(timeoutRef.current);
+      setSaveStatus('Save failed');
+    } else {
+      setSaveStatus((prev) => (prev === 'Save failed' ? '' : prev));
+    }
+  }), []);
+
   const weekLabel = getWeekLabel(trade.id) ?? { weekStart: trade.weekStart, weekEnd: trade.weekEnd };
 
   return (
@@ -136,7 +148,7 @@ function RemarksModal({ trade, onClose }) {
             <span className="font-label-md text-label-md text-on-surface">Remarks</span>
             
             <div className="ml-4 w-16 text-left">
-              <span className={`text-[11px] font-label-md transition-opacity duration-300 ${saveStatus === 'Saving...' ? 'text-on-surface-variant' : 'text-primary'}`}>
+              <span className={`text-[11px] font-label-md transition-opacity duration-300 ${saveStatus === 'Save failed' ? 'text-[#dc2626]' : saveStatus === 'Saving...' ? 'text-on-surface-variant' : 'text-primary'}`}>
                 {saveStatus}
               </span>
             </div>
@@ -178,6 +190,12 @@ const OutcomeBadge = memo(function OutcomeBadge({ outcome }) {
 /* ═══════════════════════════════════════════
    DayCell
 ═══════════════════════════════════════════ */
+// Scan fix #22: navigation epoch shared by every DayCell — a double-click
+// starts an async full-image preload before navigating, and a second
+// double-click on another cell must win. Each cell has its own refs, so
+// the epoch has to live at module level (the journal is a singleton).
+let detailNavEpoch = 0;
+
 const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks, search, matchesSearch = false, thumbsVersion, evaluation = false }) {
   const navigate = useNavigate();
   // Synchronous, zero-latency retrieval from pre-cached memory!
@@ -260,11 +278,28 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
     // Blob losslessly and generates the grid thumbnail separately.
     // (Previously this went through fileToDataUrl() -> browser-image-
     // compression, max 1920px / 1MB, before storage.)
-    const url = await setStoredImg(weekId, day.day, file);
+    // Scan fix #24: a failed drop/paste used to fail silently — the
+    // setStoredImg throw became an unhandled rejection and the cell
+    // just stayed empty. Say so.
+    let url = null;
+    try {
+      url = await setStoredImg(weekId, day.day, file);
+    } catch (e) {
+      console.warn('Chart drop/paste failed:', e);
+      alert('Could not save the chart. Please try again.');
+      return;
+    }
+    if (!url) return;
     setCellImg(getStoredThumb(weekId, day.day) || url);
   }, [weekId, day.day]);
 
   const goToDetail = useCallback(async () => {
+    // Scan fix #22: two rapid double-clicks on different cells used to
+    // race — the first cell's full-image preload could resolve after
+    // the second cell's navigation and open the WRONG cell. The
+    // navigation epoch (module-level, shared by all cells) makes a
+    // superseded navigation a no-op.
+    const epoch = ++detailNavEpoch;
     const container = document.querySelector('[data-testid="main-scroll-container"]');
     if (container) {
       sessionStorage.setItem('sb_scroll_top', container.scrollTop.toString());
@@ -282,6 +317,7 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
     // navigation; if it fails we still navigate with the thumbnail.
     const fullImg = await getStoredImgAsync(weekId, day.day).catch(() => null);
 
+    if (epoch !== detailNavEpoch) return; // superseded by a newer double-click
     navigate(`/trade/${weekId}`, {
       state: {
         weekId,
@@ -330,7 +366,11 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
         // the whole app away to the raw image. Same handlers as the empty
         // branch — the drop replaces the chart (saveFile overwrites it).
         onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
-        onDragLeave={() => setDragging(false)}
+        // Scan fix #12: dragleave also fires when the pointer crosses
+        // into a CHILD element (the overlay, the badge), which used to
+        // flick the "Drop to replace" overlay off and on. Only clear
+        // when the pointer really leaves the cell.
+        onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setDragging(false); }}
         onDrop={handleDrop}
         onPaste={handlePaste}
         onClick={() => cellRef.current?.focus()}
@@ -369,7 +409,9 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
       onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
-      onDragLeave={() => setDragging(false)}
+      // Scan fix #12: see the image branch — dragleave fires when the
+      // pointer crosses into a child element too.
+      onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setDragging(false); }}
       onDrop={handleDrop}
       onPaste={handlePaste}
       onClick={() => cellRef.current?.focus()}
@@ -964,10 +1006,13 @@ function GoToModal({ onClose, onApply }) {
             // Bug 10: the button used to close the modal even when the
             // form was incomplete, silently applying nothing. It stays
             // disabled until the active tab's form is complete.
-            disabled={tab === 'date' ? !dateVal : !(rangeFrom && rangeTo)}
+            // Scan fix #10: an inverted range (From after To) used to
+            // pass the completeness check and empty the journal. ISO
+            // date strings compare correctly as strings.
+            disabled={tab === 'date' ? !dateVal : !(rangeFrom && rangeTo && rangeFrom <= rangeTo)}
             onClick={() => {
               if (tab === 'date' && dateVal) onApply({ type: 'date', date: dateVal });
-              else if (tab === 'range' && rangeFrom && rangeTo) onApply({ type: 'range', from: rangeFrom, to: rangeTo });
+              else if (tab === 'range' && rangeFrom && rangeTo && rangeFrom <= rangeTo) onApply({ type: 'range', from: rangeFrom, to: rangeTo });
               onClose();
             }}
             className="px-4 py-2 rounded-lg bg-surface-variant text-on-surface font-label-md hover:bg-surface-bright transition-colors shadow-sm disabled:opacity-40 disabled:cursor-not-allowed"
@@ -1158,7 +1203,10 @@ export default function WeeklyJournal() {
   const [tableZoom, setTableZoom] = useState(() => {
     const saved = sessionStorage.getItem('sb_zoom');
     const parsed = saved ? parseFloat(saved) : 1.0;
-    return !isNaN(parsed) && parsed >= 0.5 && parsed <= 4.0 ? parsed : 1.0;
+    // Scan fix #31: the clamp here used to accept up to 4.0 while
+    // zoomIn caps at 3.0 (and '+' disables at >= 4.0) — a saved 3.5
+    // left the zoom stuck above the button's own ceiling. One ceiling.
+    return !isNaN(parsed) && parsed >= 0.5 && parsed <= 3.0 ? parsed : 1.0;
   });
 
   const gridBottomRef = useRef(null);
@@ -1225,6 +1273,11 @@ export default function WeeklyJournal() {
   const targetDay = location.state?.returnDay || sessionStorage.getItem('sb_last_day');
 
   const isRestoringRef = useRef(Boolean(sessionStorage.getItem('sb_scroll_left') || sessionStorage.getItem('sb_scroll_top') || targetWeekId));
+  // Scan fix #25: epoch for the scroll-restore loop below — a dataset
+  // switch bumps it to cancel an in-flight restore of the OLD list's
+  // position (the loop reads its targets once, so removing the
+  // sessionStorage keys alone would not stop it).
+  const restoreEpochRef = useRef(0);
 
   // No Lenis here: the journal grid uses NATIVE scrolling. Virtuoso is
   // built for native scroll, and Lenis smoothing the same container was
@@ -1259,6 +1312,14 @@ export default function WeeklyJournal() {
       sessionStorage.removeItem('sb_date_filter');
       sessionStorage.removeItem('sb_last_week_id');
       sessionStorage.removeItem('sb_last_day');
+      // Scan fix #25: the old dataset's scroll position must not be
+      // restored onto the new one. Remove the saved keys AND cancel
+      // the in-flight restore loop (it captured its targets when it
+      // started, so the key removal alone would not stop it).
+      sessionStorage.removeItem('sb_scroll_top');
+      sessionStorage.removeItem('sb_scroll_left');
+      restoreEpochRef.current++;
+      isRestoringRef.current = false;
       scrollContainerRef.current?.scrollTo({ top: 0, left: 0 });
     } finally {
       setSwitchingDataset(false);
@@ -1279,6 +1340,10 @@ export default function WeeklyJournal() {
       return;
     }
 
+    // Scan fix #25: captured epoch — if a dataset switch bumps
+    // restoreEpochRef while this loop is running, the loop stops
+    // instead of restoring the old list's position onto the new one.
+    const epoch = restoreEpochRef.current;
     let attempts = 0;
     const maxAttempts = 15; // ~250ms at 60fps — enough for Virtuoso's initial render
     let animationFrameId = null;
@@ -1288,6 +1353,7 @@ export default function WeeklyJournal() {
     };
 
     const tryRestore = () => {
+      if (epoch !== restoreEpochRef.current) return;
       attempts++;
       const container = scrollParent;
       if (!container) return;
@@ -1426,11 +1492,17 @@ export default function WeeklyJournal() {
     setAllTrades([...trades, ...extras]);
     await saved;
 
+    // Scan fix #7: adding a row while searching used to silently show
+    // nothing — the new empty week fails the search filter, so the
+    // journal looked unchanged. Clear the search first (same as a
+    // dataset switch, bug 9) so the new row is visible.
+    clearSearch();
+
     // Scroll the new row into view
     setTimeout(() => {
       gridBottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }, 80);
-  }, []);
+  }, [clearSearch]);
 
   /* ── Insert a row above / below a given row ── */
   const insertRow = useCallback(async (weekId, position) => {
@@ -1446,12 +1518,17 @@ export default function WeeklyJournal() {
     setAllTrades([...trades, ...next]);
     await saved;
 
+    // Scan fix #7: same as addRow — an inserted row is empty, so while
+    // searching it would be filtered out and the journal would look
+    // unchanged. Clear the search so the new row is visible.
+    clearSearch();
+
     // The new row sits next to the clicked row, which is already
     // visible, so only scroll when it landed off-screen.
     requestAnimationFrame(() => {
       document.querySelector(`[data-testid="week-row-${newWeek.id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     });
-  }, []);
+  }, [clearSearch]);
 
   /* ── Delete row ── */
   const deleteRow = useCallback(async (weekId) => {
@@ -1523,6 +1600,9 @@ export default function WeeklyJournal() {
 
       // Ctrl+N — add new row
       if (e.key.toLowerCase() === 'n') {
+        // Scan fix #23: holding Ctrl+N used to add a week per key
+        // repeat (a held key fires many keydowns). One press, one row.
+        if (e.repeat) return;
         e.preventDefault();
         addRow();
         return;
@@ -1548,15 +1628,37 @@ export default function WeeklyJournal() {
 
   /* ── Ctrl+Wheel to Zoom ── */
   useEffect(() => {
+    // Scan fix #6: a Ctrl+wheel flick fires many wheel events (one per
+    // tick), and every tick used to change tableZoom — which remounts
+    // the whole virtualised list (key={tableZoom}) and re-runs the zoom
+    // scroll-restore. Coalesce into at most one 0.1 step per 120ms,
+    // accumulating the direction of the ticks in between.
+    let lastStepAt = 0;
+    let pendingDir = 0;
+    let timer = null;
+    const step = () => {
+      timer = null;
+      lastStepAt = performance.now();
+      const dir = pendingDir;
+      pendingDir = 0;
+      if (dir > 0) zoomOut();
+      else if (dir < 0) zoomIn();
+    };
     const handleWheel = (e) => {
       if (e.ctrlKey) {
         e.preventDefault();
-        if (e.deltaY > 0) zoomOut();
-        else zoomIn();
+        pendingDir += e.deltaY > 0 ? 1 : -1;
+        if (!timer) {
+          const wait = Math.max(0, 120 - (performance.now() - lastStepAt));
+          timer = setTimeout(step, wait);
+        }
       }
     };
     window.addEventListener('wheel', handleWheel, { passive: false });
-    return () => window.removeEventListener('wheel', handleWheel);
+    return () => {
+      window.removeEventListener('wheel', handleWheel);
+      if (timer) clearTimeout(timer);
+    };
   }, [zoomIn, zoomOut]);
 
   /* ── Search filter & Date filter (Memoized for high performance) ── */
@@ -1805,7 +1907,7 @@ export default function WeeklyJournal() {
                   onClick={zoomIn}
                   data-testid="zoom-in-btn"
                   aria-label="Zoom In"
-                  disabled={tableZoom >= 4.0}
+                  disabled={tableZoom >= 3.0}
                   className="w-8 h-8 flex items-center justify-center rounded text-white font-bold leading-none hover:bg-surface-bright transition-colors disabled:opacity-30 disabled:cursor-not-allowed select-none"
                   title={`Zoom in (${Math.round(tableZoom * 100)}%)`}
                   style={{ fontSize: '22px', fontWeight: 900 }}
@@ -1925,7 +2027,10 @@ export default function WeeklyJournal() {
                         />
                       ) : (
                         <div className="py-16 text-center text-on-surface-variant font-label-md text-label-md">
-                          {search ? `No rows matched "${search}"` : 'No entries yet — click + to add a week'}
+                          {/* Scan fix #11: a date filter hiding every row
+                              used to say "No entries yet", which reads as
+                              an empty journal. Name the filter instead. */}
+                          {search ? `No rows matched "${search}"` : dateFilter ? 'No rows in this date range — clear the date filter to see all weeks' : 'No entries yet — click + to add a week'}
                         </div>
                       )}
                       <div ref={gridBottomRef} />

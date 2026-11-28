@@ -461,16 +461,19 @@ test.describe('Chart annotations (v4.5)', () => {
     await page.mouse.click(box.x + box.width * 0.3, box.y + box.height * 0.3);
     const textarea = page.getByTestId('ann-comment-text');
     await expect(textarea).toBeVisible();
-    await textarea.fill('breakout above 25,100');
+    await textarea.fill('alpha beta gamma');
     // Click empty chart first so the box is not focused, then double-click
-    // on the text: the caret lands inside and a word is selected.
+    // on the FIRST word: the caret lands inside and that word is selected.
+    // (Scan fix #9: the old code always selected the LAST word, because
+    // the shadow-DOM contains() guard rejected the caret range.)
     await page.mouse.click(box.x + box.width * 0.8, box.y + box.height * 0.8);
     await expect(textarea).not.toBeFocused();
     const tbox = await textarea.boundingBox();
-    await page.mouse.click(tbox.x + tbox.width / 2, tbox.y + tbox.height / 2, { clickCount: 2 });
+    await page.mouse.click(tbox.x + 8, tbox.y + tbox.height / 2, { clickCount: 2 });
     await expect(textarea).toBeFocused();
-    const sel = await textarea.evaluate((el) => ({ start: el.selectionStart, end: el.selectionEnd }));
+    const sel = await textarea.evaluate((el) => ({ start: el.selectionStart, end: el.selectionEnd, word: el.value.slice(el.selectionStart, el.selectionEnd) }));
     expect(sel.end).toBeGreaterThan(sel.start);
+    expect(sel.word).toBe('alpha');
     // The box did not move.
     const comment = page.locator('[data-testid="ann-mark"][data-ann-type="comment"]');
     const left = await comment.evaluate((el) => parseFloat(el.style.left));

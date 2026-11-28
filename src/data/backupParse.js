@@ -95,6 +95,24 @@ export const parseBackup = async (
 
   if (hasRegistry) {
     wipeAll = true;
+    // Scan fix #2: the registry used to pass through unvalidated — a
+    // non-array or empty sb_datasets, or a sb_current_dataset naming no
+    // dataset, made initStorage throw on every launch after the import
+    // (a permanent lockout: the old DB was already wiped). Validate
+    // BEFORE anything is wiped.
+    const registryEntry = data.find(([k]) => k === 'sb_datasets');
+    const currentEntry = data.find(([k]) => k === 'sb_current_dataset');
+    const registry = registryEntry?.[1];
+    const isDatasetEntry = (d) => d && typeof d === 'object' && typeof d.id === 'string' && d.id !== '' && typeof d.index === 'string' && d.index !== '' && Number.isFinite(d.year);
+    if (!Array.isArray(registry) || registry.length === 0 || !registry.every(isDatasetEntry)) {
+      throw new Error('Invalid backup: the dataset list (sb_datasets) is missing, empty, or malformed.');
+    }
+    if (currentEntry !== undefined) {
+      const cur = currentEntry[1];
+      if (typeof cur !== 'string' || !registry.some((d) => d.id === cur)) {
+        throw new Error('Invalid backup: the current dataset (sb_current_dataset) does not name a dataset in the list.');
+      }
+    }
     for (const [k, v] of data) {
       if (k === 'sb_dataset' || typeof k !== 'string' || !k.startsWith('sb_')) continue;
       if (k === 'sb_datasets' || k === 'sb_current_dataset' || k.startsWith('sb_ds_')) {
@@ -104,6 +122,14 @@ export const parseBackup = async (
       }
     }
   } else {
+    // Scan fix #2: a malformed dataset marker would register a broken
+    // dataset; validate it the same way as the whole-DB registry above.
+    if (marker !== undefined) {
+      const m = marker[1];
+      if (!m || typeof m !== 'object' || typeof m.id !== 'string' || m.id === '' || typeof m.index !== 'string' || m.index === '' || !Number.isFinite(m.year)) {
+        throw new Error('Invalid backup: the dataset marker (sb_dataset) is malformed.');
+      }
+    }
     const target = marker?.[1]?.id
       ? { id: marker[1].id, index: marker[1].index, year: marker[1].year }
       : currentDataset;

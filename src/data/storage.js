@@ -324,9 +324,28 @@ const buildWeekDoc = (weekId) => {
 // synchronously (below) — so a fast reload or navigation cannot lose
 // the last keystrokes.
 const WEEK_SAVE_DEBOUNCE_MS = 500;
-const weekSaveState = new Map(); // weekId -> { queued, chain }
+const weekSaveState = new Map(); // weekId -> { queued, chain, inflight, failed }
 const weekSaveTimers = new Map(); // weekId -> timeout id (pending debounce)
 const weekSaveDead = new Set(); // weekIds deleted while a save was queued
+// Scan fix #3: a failed week-doc write used to vanish silently — the
+// chain's .catch only logged it, nothing recorded the failure, and the
+// UI had already said "Saved ✓". Failed weeks are now tracked, the
+// unload stash includes them, and listeners (the detail header /
+// remarks modal save status) are told so the user sees "Save failed"
+// until a later write succeeds.
+const weekSaveStatusListeners = new Set();
+const notifyWeekSaveStatus = () => {
+  const failed = [...weekSaveState.entries()].filter(([, st]) => st.failed).map(([id]) => id);
+  for (const fn of weekSaveStatusListeners) {
+    try { fn(failed); } catch { /* a listener must not break the save path */ }
+  }
+};
+/** Subscribe to week-doc save failures; fn receives the failed week ids (empty = recovered). Returns an unsubscribe. */
+export const onWeekSaveStatus = (fn) => {
+  weekSaveStatusListeners.add(fn);
+  return () => { weekSaveStatusListeners.delete(fn); };
+};
+export const getFailedWeekSaves = () => [...weekSaveState.entries()].filter(([, st]) => st.failed).map(([id]) => id);
 const writeWeekDoc = async (weekId) => {
   if (weekSaveDead.has(weekId)) return;
   const doc = buildWeekDoc(weekId);
@@ -341,15 +360,28 @@ const firePendingSave = (weekId) => {
   if (weekSaveDead.has(weekId)) return;
   let st = weekSaveState.get(weekId);
   if (!st) {
-    st = { queued: false, chain: Promise.resolve() };
+    st = { queued: false, chain: Promise.resolve(), inflight: false, failed: false };
     weekSaveState.set(weekId, st);
   }
   if (st.queued) return; // one already queued — it reads the latest state
   st.queued = true;
   st.chain = st.chain.then(async () => {
     st.queued = false;
-    await writeWeekDoc(weekId);
-  }).catch((e) => console.warn('week-doc save failed:', e));
+    // Scan fix #3: track in-flight saves (the unload stash must include
+    // them) and record failures instead of only logging them. A failed
+    // week is retried by the next firePendingSave (a later edit, or
+    // flushAllWeekDocs, queues a fresh step that re-reads memCache).
+    st.inflight = true;
+    try {
+      await writeWeekDoc(weekId);
+      if (st.failed) { st.failed = false; notifyWeekSaveStatus(); }
+    } catch (e) {
+      console.warn('week-doc save failed:', e);
+      if (!st.failed) { st.failed = true; notifyWeekSaveStatus(); }
+    } finally {
+      st.inflight = false;
+    }
+  });
 };
 const scheduleWeekSave = (weekId) => {
   if (weekSaveDead.has(weekId)) return;
@@ -395,7 +427,11 @@ const stashPendingWeekSavesSync = () => {
     let any = false;
     for (const weekId of new Set([...weekSaveTimers.keys(), ...weekSaveState.keys()])) {
       const st = weekSaveState.get(weekId);
-      if (!weekSaveTimers.has(weekId) && !st?.queued) continue;
+      // Scan fix #3: the old condition only stashed weeks with a pending
+      // timer or a queued step — a week whose write had FAILED, or one
+      // whose write was IN FLIGHT at unload, was skipped, so the edit
+      // lived only in memCache and vanished on close. Stash those too.
+      if (!weekSaveTimers.has(weekId) && !st?.queued && !st?.inflight && !st?.failed) continue;
       if (weekSaveDead.has(weekId)) continue;
       entries[wkKey(weekId)] = buildWeekDoc(weekId); // null = delete the doc
       any = true;
@@ -585,6 +621,15 @@ const callWorker = (payload, timeoutMs = 10000, transfer) => new Promise((resolv
   const id = ++workerSeq;
   const timer = setTimeout(() => {
     workerPending.delete(id);
+    // Scan fix #28: a hung/dead worker used to stay alive — every later
+    // call was posted to the same dead worker and paid the full timeout
+    // again. Discard it (the next call spawns a fresh one) and fail
+    // every pending call now, so callers fall back to the main thread
+    // instead of each waiting out their own timeout.
+    for (const [, entry] of workerPending) { clearTimeout(entry.timer); entry.reject(new Error('worker timeout')); }
+    workerPending.clear();
+    try { imageWorker?.terminate(); } catch { /* already gone */ }
+    imageWorker = null;
     reject(new Error('worker timeout'));
   }, timeoutMs);
   workerPending.set(id, { resolve, reject, timer });
@@ -807,7 +852,21 @@ export const initStorage = async (onProgress) => {
     await set('sb_datasets', datasets);
     await set('sb_current_dataset', DEFAULT_DATASET.id);
   }
-  const datasets = (await get('sb_datasets')) ?? [DEFAULT_DATASET];
+  // Scan fix #2 (belt and braces for the parseBackup validation above):
+  // a stored registry damaged by any route used to make initStorage
+  // throw on every launch — datasets.some on a non-array, datasets[0].id
+  // on an empty array — a permanent lockout. Keep the well-shaped
+  // entries and fall back to the default dataset when none survive, so
+  // the app opens instead. (Re-adding a dropped index/year recreates
+  // the same id, so its data keys — still in IndexedDB — reappear.)
+  const storedDatasets = await get('sb_datasets');
+  const isDatasetEntry = (d) => d && typeof d === 'object' && typeof d.id === 'string' && d.id !== '' && typeof d.index === 'string' && d.index !== '' && Number.isFinite(d.year);
+  let datasets = Array.isArray(storedDatasets) ? storedDatasets.filter(isDatasetEntry) : [];
+  if (datasets.length === 0) {
+    datasets = [DEFAULT_DATASET];
+    await set('sb_datasets', datasets);
+    await set('sb_current_dataset', DEFAULT_DATASET.id);
+  }
   currentDatasetId = savedCurrent && datasets.some(d => d.id === savedCurrent)
     ? savedCurrent
     : datasets[0].id;
@@ -886,6 +945,10 @@ export const loadThumbnails = async (onProgress, generation = thumbGeneration) =
     if (generation !== thumbGeneration) return;
     await Promise.all(thumbKeys.slice(i, i + 8).map(async (key) => {
       const val = await get(key);
+      // Scan fix #30: the generation was only checked between batches —
+      // a dataset switch mid-batch used to still write the batch's
+      // thumbs into the cache. Re-check before writing.
+      if (generation !== thumbGeneration) return;
       // Cache the BLOB, not an object URL (perf step 7): the URL is
       // created lazily by getStoredThumb for visible rows only.
       if (val) {
@@ -914,15 +977,23 @@ export const loadThumbnails = async (onProgress, generation = thumbGeneration) =
       runBatched(imgKeysWithoutThumb, async (key) => {
         if (generation !== thumbGeneration) return;
         const tKey = key.replace(`${p}img_`, `${p}thumb_`);
+        // Scan fix #1: capture the cell's image epoch before the reads —
+        // a delete/replace for this cell during generation must drop the
+        // backfilled tiers instead of resurrecting them.
+        const epoch = imgEpochs.get(key) ?? 0;
         const val = await get(key);
         if (!val) return;
+        // Scan fix #30: same re-check as the batch loop above — a
+        // dataset switch during this read must not write the old
+        // dataset's tiers back into the cache.
+        if (generation !== thumbGeneration) return;
         const url = val instanceof Blob ? URL.createObjectURL(val) : val;
         // Only use the full image as a thumb if no thumb arrived meanwhile.
         if (!memCache.has(tKey)) memCache.set(key, url);
         if (!memCache.has(tKey)) memCache.set(tKey, url);
         try {
           const tBlob = await createThumbnail(val);
-          if (tBlob && tBlob instanceof Blob) {
+          if (tBlob && tBlob instanceof Blob && !imgEpochStaleByKey(key, epoch)) {
             // Cache the blob (perf step 7); the old URL for this cell, if
             // any, is revoked so it doesn't linger after replacement.
             revokeThumbUrlByKey(tKey);
@@ -940,7 +1011,7 @@ export const loadThumbnails = async (onProgress, generation = thumbGeneration) =
             const existingMed = await get(mKey);
             if (!existingMed) {
               const mBlob = await createMedium(val);
-              if (mBlob && mBlob instanceof Blob && mBlob !== val) {
+              if (mBlob && mBlob instanceof Blob && mBlob !== val && !imgEpochStaleByKey(key, epoch)) {
                 memCache.set(mKey, URL.createObjectURL(mBlob));
                 set(mKey, mBlob).catch(() => {});
               }
@@ -1025,6 +1096,51 @@ export const getStoredImgAsync = async (weekId, dayName) => {
   return url;
 };
 
+/** Re-read a stored chart's tiers from IndexedDB, ignoring the in-memory
+ *  'DELETED' sentinels. The delete path writes those sentinels (and
+ *  revokes the URLs) before the IndexedDB dels, so a delete that fails
+ *  halfway leaves the sentinels in place while the blobs are still
+ *  stored — getStoredImgAsync would then return null even though the
+ *  chart is still there. Used by the detail page to show the chart
+ *  again after a failed delete (scan fix #5). Returns the full-res
+ *  object URL, or null if the image row is really gone. */
+export const reloadStoredImg = async (weekId, dayName) => {
+  const val = await get(imgKey(weekId, dayName));
+  if (!val) return null;
+  const blob = typeof val === 'string' && val.startsWith('data:image')
+    ? dataURLtoBlob(val)
+    : val;
+  if (!(blob instanceof Blob)) return null;
+  const url = URL.createObjectURL(blob);
+  memCache.set(imgKey(weekId, dayName), url);
+  // The thumb and medium rows were not deleted either — put them back
+  // so the grid and the inline chart pick them up again.
+  const thumb = await get(thumbKey(weekId, dayName)).catch(() => null);
+  if (thumb instanceof Blob) {
+    memCache.set(thumbKey(weekId, dayName), thumb);
+    thumbKnown.add(thumbKey(weekId, dayName));
+  }
+  const med = await get(medKey(weekId, dayName)).catch(() => null);
+  if (med instanceof Blob) cacheMediumUrl(weekId, dayName, URL.createObjectURL(med));
+  // The delete path dropped the image meta from memCache and queued a
+  // week-document save — re-derive it from the blob so the Original
+  // badge comes back too, and queue the save again so the restored meta
+  // is what lands. (The file name is not recoverable here; it is not
+  // shown anywhere.)
+  const dims = await getImageDimensions(blob).catch(() => null);
+  if (dims) {
+    memCache.set(metaKey(weekId, dayName), {
+      width: dims.width ?? null,
+      height: dims.height ?? null,
+      size: blob.size,
+      type: blob.type,
+      name: null,
+    });
+    scheduleWeekSave(weekId);
+  }
+  return url;
+};
+
 /* ─── Medium-URL LRU cap + detail unmount eviction (perf 2) ───
  * Medium (1600px) and full-res object URLs used to accumulate in
  * memCache with no eviction at all: ~15–30 MB over 30 detail visits.
@@ -1099,6 +1215,16 @@ export const getStoredMediumAsync = async (weekId, dayName) => {
   }
   const val = await get(medKey(weekId, dayName));
   if (!val) return null;
+  // Scan fix #27: re-check after the await — a concurrent load may have
+  // populated the cache while this read was in flight. Reusing its URL
+  // avoids creating (and leaking) a second object URL for the same blob;
+  // a 'DELETED' sentinel means a delete landed meanwhile, so return null.
+  const raced = memCache.get(medKey(weekId, dayName));
+  if (raced === 'DELETED') return null;
+  if (raced) {
+    touchMediumKey(medKey(weekId, dayName));
+    return raced;
+  }
   const blob = typeof val === 'string' && val.startsWith('data:image') ? dataURLtoBlob(val) : val;
   const url = blob instanceof Blob ? URL.createObjectURL(blob) : blob;
   cacheMediumUrl(weekId, dayName, url);
@@ -1115,8 +1241,15 @@ export const ensureMedium = async (weekId, dayName) => {
   if (!fullVal) return null;
   const blob = typeof fullVal === 'string' && fullVal.startsWith('data:image') ? dataURLtoBlob(fullVal) : fullVal;
   try {
+    // Capture the epoch just before generating: a delete/replace for
+    // this cell during the generation must drop the result (scan fix #1).
+    const epoch = imgEpochs.get(imgKey(weekId, dayName)) ?? 0;
     const mBlob = await createMedium(blob);
-    if (mBlob && mBlob instanceof Blob && mBlob !== blob) {
+    if (mBlob && mBlob instanceof Blob && mBlob !== blob && !imgEpochStale(weekId, dayName, epoch)) {
+      // Scan fix #27: a concurrent generation may have landed first —
+      // reuse its URL instead of creating (and leaking) a second one.
+      const raced = getStoredMedium(weekId, dayName);
+      if (raced) return raced;
       const url = URL.createObjectURL(mBlob);
       cacheMediumUrl(weekId, dayName, url);
       set(medKey(weekId, dayName), mBlob).catch(() => {});
@@ -1126,10 +1259,26 @@ export const ensureMedium = async (weekId, dayName) => {
   return null;
 };
 
+// Scan fix #27: concurrent medium loads (hover preload + detail open,
+// or two neighbours) used to duplicate the generation and leak one
+// object URL per race. One in-flight promise per cell — later callers
+// share it. (Mirrors thumbLoadInflight for thumbnails.)
+const mediumLoadInflight = new Map(); // medKey -> Promise<url|null>
 export const resolveMediumAsync = async (weekId, dayName) => {
-  const med = await getStoredMediumAsync(weekId, dayName);
-  if (med) return med;
-  return ensureMedium(weekId, dayName);
+  const key = medKey(weekId, dayName);
+  const inflight = mediumLoadInflight.get(key);
+  if (inflight) return inflight;
+  const p = (async () => {
+    const med = await getStoredMediumAsync(weekId, dayName);
+    if (med) return med;
+    return ensureMedium(weekId, dayName);
+  })();
+  mediumLoadInflight.set(key, p);
+  try {
+    return await p;
+  } finally {
+    if (mediumLoadInflight.get(key) === p) mediumLoadInflight.delete(key);
+  }
 };
 
 /** Idle-preload the neighbouring days' medium images so opening the next
@@ -1153,6 +1302,30 @@ export const preloadNeighbourImages = (weekId, dayName) => {
   }
 };
 
+// Image-tier epoch (scan fix #1): a chart deleted or replaced while its
+// derivatives were still generating used to come back — the upload's
+// post-await writes (meta, thumb, medium, week-doc save) landed after
+// the delete's dels and resurrected the chart at thumb/medium quality.
+// The UI epoch (imgGenRef, bug 7) guards React state only, not these
+// storage writes. A per-cell epoch, bumped by the delete path and by
+// every new upload for the same cell, is captured at the top of each
+// async image path and re-checked after every await before any write.
+// A bail is harmless: the original is already saved (its put precedes
+// the derivatives), and a missing thumb/medium is regenerated on demand
+// or by the next startup's backfill.
+const imgEpochs = new Map(); // imgKey(weekId, dayName) -> number
+const bumpImgEpoch = (weekId, dayName) => {
+  const k = imgKey(weekId, dayName);
+  const next = (imgEpochs.get(k) ?? 0) + 1;
+  imgEpochs.set(k, next);
+  return next;
+};
+const imgEpochStale = (weekId, dayName, epoch) => (imgEpochs.get(imgKey(weekId, dayName)) ?? 0) !== epoch;
+// Same check keyed by the full img key (the startup backfill only has
+// the key, not the week/day). A cell that was never uploaded in this
+// session has no entry — that is epoch 0, not "stale".
+const imgEpochStaleByKey = (key, epoch) => (imgEpochs.get(key) ?? 0) !== epoch;
+
 export const setStoredImg = async (weekId, dayName, val) => {
   const kImg = imgKey(weekId, dayName);
   const kThumb = thumbKey(weekId, dayName);
@@ -1160,7 +1333,10 @@ export const setStoredImg = async (weekId, dayName, val) => {
   const kMeta = metaKey(weekId, dayName);
 
   // Delete path: null, undefined, or the 'DELETED' sentinel used by callers.
+  // Bump the epoch FIRST: any upload for this cell still deriving must
+  // not write its tiers back once it resolves (scan fix #1).
   if (val == null || val === 'DELETED') {
+    bumpImgEpoch(weekId, dayName);
     revokeBlobUrl(memCache.get(kImg));
     revokeBlobUrl(memCache.get(kThumb));
     revokeBlobUrl(memCache.get(kMed));
@@ -1187,6 +1363,10 @@ export const setStoredImg = async (weekId, dayName, val) => {
     : (typeof val === 'string' && val.startsWith('data:image') ? dataURLtoBlob(val) : null);
   if (!blob) return null;
 
+  // A new upload for this cell invalidates any earlier upload still
+  // deriving for it (scan fix #1): its post-await writes must not land.
+  const epoch = bumpImgEpoch(weekId, dayName);
+
   revokeBlobUrl(memCache.get(kImg));
   // The old thumbnail URL for this cell, if one was created for a
   // visible row, is revoked here — a fresh URL is made lazily from the
@@ -1201,7 +1381,20 @@ export const setStoredImg = async (weekId, dayName, val) => {
   // Save original image (Blob, lossless). Awaited — the old fire-and-forget
   // write could still be in flight when the user navigated away / reloaded,
   // silently losing the upload.
-  await set(kImg, blob);
+  // Scan fix #5: if this put throws (IDB/quota), the image never landed
+  // — drop the in-memory URL too, or the cell would show a phantom chart
+  // (a valid blob URL with nothing behind it) until the next reload.
+  try {
+    await set(kImg, blob);
+  } catch (e) {
+    revokeBlobUrl(displayUrl);
+    memCache.delete(kImg);
+    memCache.delete(kThumb);
+    throw e;
+  }
+  // The cell may have been deleted or replaced while the put was in
+  // flight: the original is saved, but no derivatives may follow.
+  if (imgEpochStale(weekId, dayName, epoch)) return null;
 
   // One decode, three outputs: thumbnail + medium + dimensions from a
   // single worker pass (perf step 5). Previously this was three separate
@@ -1213,6 +1406,7 @@ export const setStoredImg = async (weekId, dayName, val) => {
   } catch {
     all = null;
   }
+  if (imgEpochStale(weekId, dayName, epoch)) return null;
   if (all) {
     // Original metadata (dimensions / size / type) so the UI can reserve
     // layout and show "Original · 2560×1440 · 4.2 MB" without decoding
@@ -1242,8 +1436,9 @@ export const setStoredImg = async (weekId, dayName, val) => {
 
     // Medium tier (1600px, detail page) — stored in the background, as
     // before; the detail page falls back to the full image until it
-    // lands, and generates it on demand if it is still missing.
-    if (all.medium !== blob) {
+    // lands, and generates it on demand if it is still missing. A delete
+    // may have landed during the thumbnail put above — check again.
+    if (all.medium !== blob && !imgEpochStale(weekId, dayName, epoch)) {
       const url = URL.createObjectURL(all.medium);
       cacheMediumUrl(weekId, dayName, url);
       set(kMed, all.medium).catch(() => {});
@@ -1256,6 +1451,7 @@ export const setStoredImg = async (weekId, dayName, val) => {
     // the original only — it never changes the pixels.
     try {
       const dims = await getImageDimensions(blob);
+      if (imgEpochStale(weekId, dayName, epoch)) return null;
       const meta = {
         width: dims?.width ?? null,
         height: dims?.height ?? null,
@@ -1274,7 +1470,7 @@ export const setStoredImg = async (weekId, dayName, val) => {
     // visible rows (perf step 7).
     try {
       const thumb = await createThumbnail(blob);
-      if (thumb && thumb instanceof Blob) {
+      if (thumb && thumb instanceof Blob && !imgEpochStale(weekId, dayName, epoch)) {
         memCache.set(kThumb, thumb);
         await set(kThumb, thumb);
         thumbKnown.add(kThumb); // round-2 improvement 4
@@ -1289,7 +1485,7 @@ export const setStoredImg = async (weekId, dayName, val) => {
     // falls back to the full image until it lands, and generates it on
     // demand if it is still missing.
     createMedium(blob).then((mBlob) => {
-      if (mBlob && mBlob instanceof Blob && mBlob !== blob) {
+      if (mBlob && mBlob instanceof Blob && mBlob !== blob && !imgEpochStale(weekId, dayName, epoch)) {
         const url = URL.createObjectURL(mBlob);
         cacheMediumUrl(weekId, dayName, url);
         set(kMed, mBlob).catch(() => {});
@@ -1301,6 +1497,7 @@ export const setStoredImg = async (weekId, dayName, val) => {
 };
 
 export const clearStoredImg = async (weekId, dayName) => {
+  bumpImgEpoch(weekId, dayName); // scan fix #1: same delete shape as setStoredImg
   revokeBlobUrl(memCache.get(imgKey(weekId, dayName)));
   revokeThumbUrl(weekId, dayName);
   revokeBlobUrl(memCache.get(medKey(weekId, dayName)));
@@ -1382,16 +1579,16 @@ export const getRemarksText = (weekId, fallback = '') => {
 export const getRemarksPreview = (weekId, fallback = '', maxLines = 5) => {
   const html = getRemarks(weekId) ?? fallback;
   if (!html) return '';
-  const lines = html
+  // Scan fix #29: the entity decoding here used to run in a different
+  // order than the shared decodeHtmlEntities (&amp; before &lt;), so
+  // '&amp;lt;' previewed as '<' while search saw '&lt;'. Strip tags
+  // first (so a literal '&lt;div&gt;' in the text never becomes a tag),
+  // then decode with the shared helper.
+  const lines = decodeHtmlEntities(html
     .replace(/<(p|div|li|h[1-6]|blockquote)[^>]*>/gi, '\n')
     .replace(/<\/(p|div|li|h[1-6]|blockquote)>/gi, '\n')
     .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<[^>]+>/g, '')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&quot;/g, '"')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
+    .replace(/<[^>]+>/g, ''))
     .split('\n')
     .map((l) => l.replace(/\s+/g, ' ').trim())
     .filter(Boolean)
@@ -1410,7 +1607,13 @@ export const setWeekLabel = (weekId, obj) => {
 };
 
 /* ─── User-added extra weeks ─── */
-export const getExtraWeeks = () => memCache.get(extraWeeksKey()) ?? [];
+// Scan fix #2: a non-array stored value (damaged storage/import) used
+// to throw in getTradeById's .find and the journal's spread — treat it
+// as "no extra weeks" instead of crashing the render.
+export const getExtraWeeks = () => {
+  const v = memCache.get(extraWeeksKey());
+  return Array.isArray(v) ? v : [];
+};
 export const setExtraWeeks = async (weeks) => {
   memCache.set(extraWeeksKey(), weeks);
   // Awaited: adding a week then reloading in the same instant used to
@@ -1442,6 +1645,12 @@ export const deleteWeekData = async (weekId) => {
   days.forEach(dayName => {
     memCache.delete(notesKey(weekId, dayName));
     dels.push(del(notesKey(weekId, dayName)));
+    bumpImgEpoch(weekId, dayName); // scan fix #1: an in-flight upload for this day must not resurrect its tiers
+    // Scan fix #26: revoke the full-res and medium object URLs before
+    // dropping the cache entries (mirror setStoredImg's delete path) —
+    // the thumb was already revoked, but these two leaked one URL per
+    // deleted chart.
+    revokeBlobUrl(memCache.get(imgKey(weekId, dayName)));
     memCache.delete(imgKey(weekId, dayName));
     dels.push(del(imgKey(weekId, dayName)));
     revokeThumbUrl(weekId, dayName);
@@ -1449,6 +1658,7 @@ export const deleteWeekData = async (weekId) => {
     dels.push(del(thumbKey(weekId, dayName)));
     thumbKnown.delete(thumbKey(weekId, dayName)); // round-2 improvement 4
     cancelThumbEviction(weekId, dayName);
+    revokeBlobUrl(memCache.get(medKey(weekId, dayName)));
     memCache.delete(medKey(weekId, dayName));
     mediumLru.delete(medKey(weekId, dayName)); // perf 2
     dels.push(del(medKey(weekId, dayName)));
@@ -1614,7 +1824,13 @@ export const getSearchIndex = (trades) => {
     return searchIndexCache.index;
   }
   const index = trades.map((t) => {
-    const lbl = getWeekLabel(t.id) ?? { weekStart: t.weekStart, weekEnd: t.weekEnd };
+    // Scan fix #2: a non-object stored label (damaged storage) used to
+    // throw on lbl.weekStart.toLowerCase() during render — with no error
+    // boundary, a blank page. Fall back to the trade's own dates.
+    const rawLbl = getWeekLabel(t.id);
+    const lbl = rawLbl && typeof rawLbl === 'object' ? rawLbl : {};
+    const labelStart = (typeof lbl.weekStart === 'string' ? lbl.weekStart : t.weekStart ?? '').toLowerCase();
+    const labelEnd = (typeof lbl.weekEnd === 'string' ? lbl.weekEnd : t.weekEnd ?? '').toLowerCase();
     const days = {};
     for (const d of t.days) {
       days[d.day] = {
@@ -1624,8 +1840,8 @@ export const getSearchIndex = (trades) => {
     }
     return {
       id: t.id,
-      labelStart: lbl.weekStart.toLowerCase(),
-      labelEnd: lbl.weekEnd.toLowerCase(),
+      labelStart,
+      labelEnd,
       remarks: getRemarksText(t.id, t.remarks ?? '').toLowerCase(),
       days,
     };
