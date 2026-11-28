@@ -8,7 +8,7 @@ import { ensureNotesEditor } from './helpers/notes-editor.js';
 // the only match — vanished on return. Two fixes: getNotesText /
 // getRemarksText decode entities for the search index, and the editors
 // no longer persist Quill's mount echo. The marking is deep blue
-// (ring-blue-700) since this round.
+// (ring-[#2962ff]) since this round.
 
 async function addWeeks(page, n) {
   for (let i = 0; i < n; i++) await page.getByTestId('add-week-btn').click();
@@ -23,7 +23,7 @@ async function searchState(page) {
     rows: [...document.querySelectorAll('[data-testid^="week-row-"]')]
       .map((r) => r.getAttribute('data-testid').replace('week-row-', '')),
     outlined: [...document.querySelectorAll('[data-testid^="day-cell-"], [data-testid^="remarks-cell-"]')]
-      .filter((el) => el.className.includes('ring-blue-700'))
+      .filter((el) => el.className.includes('ring-[#2962ff]'))
       .map((el) => el.getAttribute('data-testid')),
   }));
 }
@@ -44,7 +44,7 @@ test('phrase notes search keeps its outline — and its row — after visiting t
   let st = await searchState(page);
   expect(st.rows).toEqual([A]);
   expect(st.outlined).toEqual([`day-cell-${A}-Monday`]);
-  await expect(page.getByTestId(`day-cell-${A}-Monday`)).toHaveClass(/ring-blue-700/);
+  await expect(page.getByTestId(`day-cell-${A}-Monday`)).toHaveClass(/ring-\[#2962ff\]/);
 
   // Open the cell's detail page and let the notes editor mount — the
   // mount is what used to re-serialise (and rewrite) the notes.
@@ -62,7 +62,7 @@ test('phrase notes search keeps its outline — and its row — after visiting t
   expect(st.input).toBe('loss here');
   expect(st.rows).toEqual([A]);
   expect(st.outlined).toEqual([`day-cell-${A}-Monday`]);
-  await expect(page.getByTestId(`day-cell-${A}-Monday`)).toHaveClass(/ring-blue-700/);
+  await expect(page.getByTestId(`day-cell-${A}-Monday`)).toHaveClass(/ring-\[#2962ff\]/);
   const notesA = await page.evaluate(async ([a]) => {
     const s = await import('/src/data/storage.js');
     return s.getNotes(a, 'Monday');

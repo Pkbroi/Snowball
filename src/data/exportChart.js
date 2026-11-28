@@ -35,10 +35,15 @@ const ARROW_POINTS = {
 function drawLine(ctx, ann, W, H, scale) {
   const y = (ann.y / 100) * H;
   const thickness = 2 * scale;
+  // Same as the on-screen line: a wider white edge under the black core,
+  // so the line stays visible on dark charts in the download too.
+  const edge = 6 * scale;
   ctx.save();
   ctx.shadowColor = 'rgba(0,0,0,0.65)';
   ctx.shadowBlur = 4 * scale;
   ctx.shadowOffsetY = 1 * scale;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, y - edge / 2, W, edge);
   ctx.fillStyle = '#000000';
   ctx.fillRect(0, y - thickness / 2, W, thickness);
   ctx.restore();

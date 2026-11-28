@@ -1607,7 +1607,9 @@ export default function TradeDetail() {
                       onPointerMove={onAnnPointerMove}
                       onPointerUp={onAnnPointerUp}
                     >
-                      <div className={`absolute left-0 right-0 top-1/2 -translate-y-1/2 ${selected ? 'h-[3px] bg-amber-400' : 'h-[2px] bg-black'}`} style={{ boxShadow: '0 1px 4px rgba(0,0,0,0.65)' }} />
+                      <div className="absolute left-0 right-0 top-1/2 -translate-y-1/2 h-[6px] bg-white" style={{ boxShadow: '0 1px 4px rgba(0,0,0,0.65)' }}>
+                        <div className={`absolute left-0 right-0 top-1/2 -translate-y-1/2 ${selected ? 'h-[3px] bg-amber-400' : 'h-[2px] bg-black'}`} />
+                      </div>
                       {selected && (
                         <>
                           <div className="absolute left-0 top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-2.5 bg-amber-400 rounded-sm" />
@@ -1772,7 +1774,7 @@ export default function TradeDetail() {
                         // with focus:[box-shadow:none], so focus adds no
                         // second outline either. The amber dotted border
                         // stays for the right-click resize state.)
-                        className={`block w-full ${a.h ? 'h-full max-h-none min-h-0' : 'min-h-[48px] max-h-[200px]'} overflow-y-auto resize-none rounded-full bg-black/85 ${annMenuId === a.id ? 'border-2 border-dotted border-amber-400 focus:border-amber-400' : selected ? 'border border-[#2563eb]' : 'border border-white/40 focus:border-[#2563eb]'} focus:[box-shadow:none] p-2 text-[13px] font-bold text-white outline-none placeholder:text-white/40 placeholder:font-bold`}
+                        className={`block w-full ${a.h ? 'h-full max-h-none min-h-0' : 'min-h-[48px] max-h-[200px]'} overflow-y-auto resize-none rounded-full bg-black/85 ${annMenuId === a.id ? 'border-2 border-dotted border-amber-400 focus:border-amber-400' : selected ? 'border border-[#2962ff] focus:border-[#2962ff]' : 'border border-white/40 focus:border-[#2962ff]'} focus:[box-shadow:none] p-2 text-[13px] font-bold text-white outline-none placeholder:text-white/40 placeholder:font-bold`}
                       />
                       {annDeleteBtn(a, 'right-3 top-0 -translate-y-1/2')}
                       {annMenuId === a.id && (
@@ -2028,7 +2030,9 @@ export default function TradeDetail() {
                           className="absolute left-0 right-0"
                           style={{ top: `${a.y}%`, height: 12, transform: 'translateY(-50%)' }}
                         >
-                          <div className="absolute left-0 right-0 top-1/2 -translate-y-1/2 h-[2px] bg-black" style={{ boxShadow: '0 1px 4px rgba(0,0,0,0.65)' }} />
+                          <div className="absolute left-0 right-0 top-1/2 -translate-y-1/2 h-[6px] bg-white" style={{ boxShadow: '0 1px 4px rgba(0,0,0,0.65)' }}>
+                            <div className="absolute left-0 right-0 top-1/2 -translate-y-1/2 h-[2px] bg-black" />
+                          </div>
                         </div>
                       );
                     }

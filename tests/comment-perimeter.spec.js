@@ -55,7 +55,7 @@ test.describe('Comment box single perimeter', () => {
 
     // Typing: focused + selected — one blue border, no focus ring, no wrapper ring.
     expect(await perimeterOf(textarea)).toEqual({
-      border: '1px solid rgb(37, 99, 235)',
+      border: '1px solid rgb(41, 98, 255)',
       shadow: 'none',
     });
     expect((await perimeterOf(wrapper)).shadow).toBe('none');
@@ -64,7 +64,7 @@ test.describe('Comment box single perimeter', () => {
     await page.keyboard.press('Escape');
     await expect(textarea).not.toBeFocused();
     expect(await perimeterOf(textarea)).toEqual({
-      border: '1px solid rgb(37, 99, 235)',
+      border: '1px solid rgb(41, 98, 255)',
       shadow: 'none',
     });
     expect((await perimeterOf(wrapper)).shadow).toBe('none');
