@@ -1,28 +1,26 @@
 import { test, expect } from '@playwright/test';
+import { createDatasetViaMenu, switchToDataset, expectCurrentIndex, closeMenu } from './helpers/datasets.js';
 
 test.describe('Index / Year datasets', () => {
   test.beforeEach(async ({ page }) => {
     await page.goto('/');
   });
 
-  test('defaults to Nifty 50 / 2026 and shows the selectors between search and zoom', async ({ page }) => {
-    const indexSelect = page.getByTestId('dataset-index-select');
-    const yearSelect = page.getByTestId('dataset-year-select');
-    await expect(indexSelect).toBeVisible();
-    await expect(yearSelect).toBeVisible();
-    await expect(indexSelect).toHaveValue('Nifty 50');
-    await expect(yearSelect).toHaveValue('2026');
-    // Placement: after the search input, before the zoom-out button.
+  test('defaults to Nifty 50 / 2026 with the index list in the header button', async ({ page }) => {
+    await expectCurrentIndex(page, 'Nifty 50');
+    await expect(page.getByTestId('dataset-year-select')).toHaveValue('2026');
+    // The dataset button sits between the search bar and the year pill.
     const searchBox = await page.getByTestId('search-input').boundingBox();
-    const selectorBox = await page.getByTestId('dataset-selector').boundingBox();
-    const zoomBox = await page.getByTestId('zoom-out-btn').boundingBox();
-    expect(selectorBox.x).toBeGreaterThan(searchBox.x + searchBox.width);
-    expect(selectorBox.x + selectorBox.width).toBeLessThanOrEqual(zoomBox.x);
-    // Adding goes through the index list now: '+ New' is its last line,
-    // and the header '+' button is gone.
-    const indexOptions = await page.getByTestId('dataset-index-select').locator('option').allTextContents();
-    expect(indexOptions[indexOptions.length - 1]).toBe('+ New');
-    await expect(page.getByTestId('add-dataset-btn')).toHaveCount(0);
+    const menuBtnBox = await page.getByTestId('dataset-menu-btn').boundingBox();
+    const yearBox = await page.getByTestId('dataset-year-select').boundingBox();
+    expect(menuBtnBox.x).toBeGreaterThan(searchBox.x + searchBox.width);
+    expect(menuBtnBox.x + menuBtnBox.width).toBeLessThanOrEqual(yearBox.x);
+    // Its dropdown holds the index list: open it and check the rows.
+    await page.getByTestId('dataset-menu-btn').click();
+    await expect(page.getByTestId('dataset-menu')).toBeVisible();
+    await expect(page.getByTestId('dataset-menu')).toContainText('INDICES');
+    await expect(page.getByTestId('menu-index-nifty-50')).toHaveCount(1);
+    await expect(page.getByTestId('menu-new-index')).toBeVisible();
   });
 
   test('adding a week, switching dataset, and switching back keeps each dataset separate', async ({ page }) => {
@@ -30,28 +28,26 @@ test.describe('Index / Year datasets', () => {
     const row = page.locator('div[data-testid^="week-row-week-custom-"]').first();
     await expect(row).toBeVisible();
 
-    // Create Bank Nifty / 2026 via '+ New' at the end of the index list.
-    await page.getByTestId('dataset-index-select').selectOption('__add_new__');
-    await page.getByTestId('add-dataset-index-input').fill('Bank Nifty');
-    await page.getByTestId('add-dataset-year-input').fill('2026');
-    await page.getByTestId('add-dataset-submit').click();
+    // Create Bank Nifty / 2026 via '+ New index' in the menu.
+    await createDatasetViaMenu(page, 'Bank Nifty', 2026);
 
-    // New dataset: empty journal, selectors show Bank Nifty / 2026.
-    await expect(page.getByTestId('dataset-index-select')).toHaveValue('Bank Nifty');
+    // New dataset: empty journal, menu button shows Bank Nifty / 2026.
+    await expectCurrentIndex(page, 'Bank Nifty');
     await expect(page.getByTestId('dataset-year-select')).toHaveValue('2026');
-    // The newly added index appears in the index dropdown list…
-    const indexOptions = await page.getByTestId('dataset-index-select').locator('option').allTextContents();
-    expect(indexOptions).toContain('Bank Nifty');
-    expect(indexOptions).toContain('Nifty 50');
-    // …and its year appears in the year dropdown list.
+    // The newly added index appears in the menu list…
+    await page.getByTestId('dataset-menu-btn').click();
+    await expect(page.getByTestId('menu-index-bank-nifty')).toHaveCount(1);
+    await expect(page.getByTestId('menu-index-nifty-50')).toHaveCount(1);
+    await closeMenu(page);
+    // …and its year appears in the year pill list.
     const yearOptions = await page.getByTestId('dataset-year-select').locator('option').allTextContents();
     expect(yearOptions).toContain('2026');
     await expect(row).not.toBeVisible();
     await expect(page.locator('div[data-testid^="week-row-week-custom-"]')).toHaveCount(0);
 
     // Switch back to Nifty 50 / 2026: the week is back.
-    await page.getByTestId('dataset-index-select').selectOption('Nifty 50');
-    await expect(page.getByTestId('dataset-index-select')).toHaveValue('Nifty 50');
+    await switchToDataset(page, 'Nifty 50', 2026);
+    await expectCurrentIndex(page, 'Nifty 50');
     await expect(page.locator('div[data-testid^="week-row-week-custom-"]')).toHaveCount(1);
   });
 
@@ -59,13 +55,10 @@ test.describe('Index / Year datasets', () => {
     await page.getByTestId('add-week-btn').click();
     await expect(page.locator('div[data-testid^="week-row-week-custom-"]')).toHaveCount(1);
 
-    await page.getByTestId('dataset-index-select').selectOption('__add_new__');
-    await page.getByTestId('add-dataset-index-input').fill('Nifty 50');
-    await page.getByTestId('add-dataset-year-input').fill('2025');
-    await page.getByTestId('add-dataset-submit').click();
+    await createDatasetViaMenu(page, 'Nifty 50', 2025);
 
     await expect(page.getByTestId('dataset-year-select')).toHaveValue('2025');
-    // The newly added year appears in the year dropdown list.
+    // The newly added year appears in the year pill list.
     const yearOptions = await page.getByTestId('dataset-year-select').locator('option').allTextContents();
     expect(yearOptions).toContain('2025');
     expect(yearOptions).toContain('2026');
@@ -82,19 +75,16 @@ test.describe('Index / Year datasets', () => {
     for (let i = 0; i < 6; i++) await page.getByTestId('add-week-btn').click();
     await expect(page.locator('div[data-testid^="week-row-week-custom-"]')).toHaveCount(6);
 
-    await page.getByTestId('dataset-index-select').selectOption('__add_new__');
-    await page.getByTestId('add-dataset-index-input').fill('Bank Nifty');
-    await page.getByTestId('add-dataset-year-input').fill('2026');
-    await page.getByTestId('add-dataset-submit').click();
-    await expect(page.getByTestId('dataset-index-select')).toHaveValue('Bank Nifty');
+    await createDatasetViaMenu(page, 'Bank Nifty', 2026);
+    await expectCurrentIndex(page, 'Bank Nifty');
 
     const t1 = Date.now();
-    await page.getByTestId('dataset-index-select').selectOption('Nifty 50');
+    await switchToDataset(page, 'Nifty 50', 2026);
     await expect(page.locator('div[data-testid^="week-row-week-custom-"]')).toHaveCount(6);
     const switchBackMs = Date.now() - t1;
 
     const t2 = Date.now();
-    await page.getByTestId('dataset-index-select').selectOption('Bank Nifty');
+    await switchToDataset(page, 'Bank Nifty', 2026);
     await expect(page.locator('div[data-testid^="week-row-week-custom-"]')).toHaveCount(0);
     const switchAwayMs = Date.now() - t2;
 
@@ -105,13 +95,11 @@ test.describe('Index / Year datasets', () => {
   });
 
   test('adding an existing combination just switches to it', async ({ page }) => {
-    await page.getByTestId('dataset-index-select').selectOption('__add_new__');
-    await page.getByTestId('add-dataset-index-input').fill('Nifty 50');
-    await page.getByTestId('add-dataset-year-input').fill('2026');
-    await page.getByTestId('add-dataset-submit').click();
-    // No duplicate: the index select still lists Nifty 50 once.
-    const options = await page.getByTestId('dataset-index-select').locator('option').allTextContents();
-    expect(options.filter((o) => o === 'Nifty 50')).toHaveLength(1);
-    await expect(page.getByTestId('dataset-index-select')).toHaveValue('Nifty 50');
+    await createDatasetViaMenu(page, 'Nifty 50', 2026);
+    // No duplicate: the menu lists Nifty 50 once.
+    await page.getByTestId('dataset-menu-btn').click();
+    await expect(page.getByTestId('menu-index-nifty-50')).toHaveCount(1);
+    await closeMenu(page);
+    await expectCurrentIndex(page, 'Nifty 50');
   });
 });

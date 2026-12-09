@@ -9,6 +9,7 @@ close
 delete
 delete_sweep
 download
+edit
 expand_more
 file_upload
 horizontal_rule

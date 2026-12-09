@@ -1,6 +1,7 @@
 import { get, set, del, keys, entries, clear } from 'idb-keyval';
 import { dataURLtoBlob, parseBackup } from './backupParse.js';
 import { DEFAULT_PARAMS } from './rules.js';
+import { dayMatchesQuery } from './searchQuery.js';
 
 /**
  * Snowball persistence helpers using idb-keyval (IndexedDB)
@@ -229,6 +230,130 @@ export const switchDataset = async (id) => {
   await initStorage();
   return getCurrentDataset();
 };
+
+/* ─── Chart groups: saved property queries across every dataset ───
+ * A group is a name plus a query in the same search language the
+ * search bar speaks (tag=(gapup+loss) + loss, rem=…, bare notes
+ * words). Groups live in ONE global key, sb_groups — never under a
+ * dataset prefix — because a group spans indexes and years by design.
+ * Membership is never stored: it is computed live by scanning every
+ * dataset's week documents (scanGroupMatches below), so a group stays
+ * correct as tags and notes are edited, and deleting a dataset simply
+ * stops its days matching. The backup export includes sb_groups (see
+ * exportDatabase) and the import keeps it global (see backupParse),
+ * so groups survive backup/restore.
+ */
+const isGroupEntry = (g) => g && typeof g === 'object' && typeof g.id === 'string' && g.id !== '' && typeof g.name === 'string' && g.name !== '' && typeof g.query === 'string' && g.query !== '';
+export const getGroups = () => {
+  const raw = memCache.get('sb_groups');
+  return Array.isArray(raw) ? raw.filter(isGroupEntry) : [];
+};
+export const createGroup = async (name, query) => {
+  const cleanName = String(name ?? '').trim();
+  const cleanQuery = String(query ?? '').trim();
+  if (!cleanName) throw new Error('Group name is required.');
+  if (!cleanQuery) throw new Error('Group query is required.');
+  const group = { id: `grp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, name: cleanName, query: cleanQuery };
+  const next = [...getGroups(), group];
+  memCache.set('sb_groups', next);
+  await set('sb_groups', next);
+  return group;
+};
+export const renameGroup = async (id, name) => {
+  const cleanName = String(name ?? '').trim();
+  if (!cleanName) throw new Error('Group name is required.');
+  const next = getGroups().map((g) => (g.id === id ? { ...g, name: cleanName } : g));
+  memCache.set('sb_groups', next);
+  await set('sb_groups', next);
+  return next.find((g) => g.id === id) ?? null;
+};
+export const deleteGroup = async (id) => {
+  const next = getGroups().filter((g) => g.id !== id);
+  memCache.set('sb_groups', next);
+  await set('sb_groups', next);
+};
+
+/* ─── Events: freeform grids for very specific events ───
+ * An event is NOT an Index × Year dataset — it is a freeform grid of
+ * plain boxes (text, numbers, pictures) for one specific event, e.g.
+ * a budget day or an expiry. So it lives in a DIFFERENT format:
+ *   sb_events            = [{ id, name, index, createdAt }] (global registry)
+ *   sb_ev_<eventId>      = { v: 1, cols: [{ id, w }], rows: [{ id, h, cells: { [colId]: cell } }] }
+ *   sb_ev_<id>__img_<rowId>_<colId> = original image Blob for an image cell
+ * A cell is { t: 'text', v: '...' } or { t: 'image', key: '<imgKey>' }.
+ * The grid starts 7 columns wide and 2 rows tall; rows always span
+ * every column, and columns are added by right-clicking a cell.
+ * Like groups, events are global (never under a sb_ds_ prefix), so
+ * Format (wipe dataset / delete index) never touches them, and the
+ * backup export includes sb_events + sb_ev_* (see exportDatabase and
+ * backupParse).
+ */
+const eventGridKey = (eventId) => `sb_ev_${eventId}`;
+const eventImgKey = (eventId, rowId, colId) => `sb_ev_${eventId}__img_${rowId}_${colId}`;
+const isEventEntry = (e) => e && typeof e === 'object' && typeof e.id === 'string' && e.id !== '' && typeof e.name === 'string' && e.name !== '' && typeof e.index === 'string' && e.index !== '';
+export const getEvents = () => {
+  const raw = memCache.get('sb_events');
+  return Array.isArray(raw) ? raw.filter(isEventEntry) : [];
+};
+export const createEvent = async (name, index) => {
+  const cleanName = String(name ?? '').trim();
+  const cleanIndex = String(index ?? '').trim();
+  if (!cleanName) throw new Error('Event name is required.');
+  if (!cleanIndex) throw new Error('Index name is required.');
+  const ev = { id: `ev-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, name: cleanName, index: cleanIndex, createdAt: Date.now() };
+  const next = [...getEvents(), ev];
+  memCache.set('sb_events', next);
+  await set('sb_events', next);
+  await set(eventGridKey(ev.id), defaultEventGrid());
+  return ev;
+};
+export const renameEvent = async (id, name) => {
+  const cleanName = String(name ?? '').trim();
+  if (!cleanName) throw new Error('Event name is required.');
+  const next = getEvents().map((e) => (e.id === id ? { ...e, name: cleanName } : e));
+  memCache.set('sb_events', next);
+  await set('sb_events', next);
+  return next.find((e) => e.id === id) ?? null;
+};
+export const deleteEvent = async (id) => {
+  const next = getEvents().filter((e) => e.id !== id);
+  memCache.set('sb_events', next);
+  await set('sb_events', next);
+  await del(eventGridKey(id));
+  const all = await keys();
+  await Promise.all(all.filter((k) => typeof k === 'string' && k.startsWith(`sb_ev_${id}__`)).map((k) => del(k)));
+  for (const [cacheKey] of eventImgUrlCache) if (cacheKey.startsWith(`${id}|`)) { URL.revokeObjectURL(eventImgUrlCache.get(cacheKey)); eventImgUrlCache.delete(cacheKey); }
+};
+export const defaultEventGrid = () => ({
+  v: 1,
+  cols: Array.from({ length: 7 }, (_, i) => ({ id: `c${i + 1}`, w: 180 })),
+  rows: [0, 1].map((i) => ({ id: `r${i + 1}`, h: 120, cells: {} })),
+});
+export const getEventGrid = async (eventId) => {
+  const g = await get(eventGridKey(eventId));
+  return g && Array.isArray(g.cols) && Array.isArray(g.rows) ? g : defaultEventGrid();
+};
+export const saveEventGrid = async (eventId, grid) => {
+  await set(eventGridKey(eventId), grid);
+};
+const eventImgUrlCache = new Map(); // `${eventId}|${rowId}|${colId}` -> blob: URL
+export const setEventCellImage = async (eventId, rowId, colId, file) => {
+  const key = eventImgKey(eventId, rowId, colId);
+  await set(key, file);
+  const url = URL.createObjectURL(file);
+  eventImgUrlCache.set(`${eventId}|${rowId}|${colId}`, url);
+  return url;
+};
+export const getEventCellImage = async (eventId, rowId, colId) => {
+  const cacheKey = `${eventId}|${rowId}|${colId}`;
+  if (eventImgUrlCache.has(cacheKey)) return eventImgUrlCache.get(cacheKey);
+  const blob = await get(eventImgKey(eventId, rowId, colId));
+  if (!blob) return null;
+  const url = URL.createObjectURL(blob);
+  eventImgUrlCache.set(cacheKey, url);
+  return url;
+};
+export const getEventCellBlob = async (eventId, rowId, colId) => get(eventImgKey(eventId, rowId, colId));
 
 /* ─── Cell chart images (Two-Tier Engine: Full-Res + Ultra-Fast Thumbnail) ─── */
 const imgKey = (weekId, dayName) => `${dsPrefix()}img_${weekId}_${dayName}`;
@@ -827,6 +952,11 @@ export const createThumbnail = (source) => createDerivative(source, { maxDim: TH
 export const createMedium = (source) => createDerivative(source, { maxDim: MEDIUM_MAX_DIM, quality: 0.85 });
 
 export const initStorage = async (onProgress) => {
+  // Event image URLs are object URLs for Blobs read earlier. A fresh
+  // load — including after a backup import, which reloads the app —
+  // may hold different pictures under the same cell, so drop the cache.
+  for (const url of eventImgUrlCache.values()) URL.revokeObjectURL(url);
+  eventImgUrlCache.clear();
   setupWeekSaveFlush(); // perf 3: a pending debounced save must survive a reload
   await replayPendingWeekSaves(); // perf 3: apply any unload stash first
   // 0. Dataset registry (global keys, never namespaced). First run with
@@ -890,6 +1020,13 @@ export const initStorage = async (onProgress) => {
   thumbKnown.clear(); // repopulated by the thumbnail load below (round-2 improvement 4)
   cancelAllThumbEvictions();
   memCache.set('sb_datasets', datasets);
+
+  // Groups registry (global key): a damaged value falls back to an
+  // empty list, same guard as the dataset registry above.
+  const storedGroups = await get('sb_groups');
+  memCache.set('sb_groups', Array.isArray(storedGroups) ? storedGroups.filter(isGroupEntry) : []);
+  const storedEvents = await get('sb_events');
+  memCache.set('sb_events', Array.isArray(storedEvents) ? storedEvents.filter(isEventEntry) : []);
 
   // 1. Load metadata, notes, tags, remarks, and extra weeks — current
   //    dataset only. Other datasets' keys stay in IndexedDB untouched.
@@ -1076,6 +1213,29 @@ export const getStoredImg = (weekId, dayName) => {
   const img = memCache.get(imgKey(weekId, dayName));
   if (img === 'DELETED') return null;
   return img ?? null;
+};
+
+/** Thumbnail for a day in ANY dataset (group view). The grid's
+ *  getStoredThumb only knows the current dataset; group cells come
+ *  from every year, so this reads the thumb Blob straight from
+ *  IndexedDB by full key and caches the object URL per key. Falls
+ *  back to the full-res image when no thumb exists yet.
+ */
+const groupThumbUrlCache = new Map();
+export const getStoredThumbFor = async (datasetId, weekId, dayName) => {
+  const tKey = `sb_ds_${datasetId}__thumb_${weekId}_${dayName}`;
+  if (groupThumbUrlCache.has(tKey)) return groupThumbUrlCache.get(tKey);
+  let url = null;
+  const thumb = await get(tKey).catch(() => null);
+  if (thumb instanceof Blob) url = URL.createObjectURL(thumb);
+  else if (typeof thumb === 'string' && thumb) url = thumb;
+  if (!url) {
+    const img = await get(`sb_ds_${datasetId}__img_${weekId}_${dayName}`).catch(() => null);
+    if (img instanceof Blob) url = URL.createObjectURL(img);
+    else if (typeof img === 'string' && img.startsWith('data:image')) url = img;
+  }
+  if (url) groupThumbUrlCache.set(tKey, url);
+  return url;
 };
 
 export const getStoredImgAsync = async (weekId, dayName) => {
@@ -1850,6 +2010,109 @@ export const getSearchIndex = (trades) => {
   return index;
 };
 
+/** Plain searchable text from a week document's stored notes HTML —
+ *  same strip-tags-then-decode as getNotesText, but pure (the scan
+ *  reads other datasets' documents straight from IndexedDB, never
+ *  from the current dataset's memCache).
+ */
+const plainTextFromHtml = (html) =>
+  decodeHtmlEntities(String(html ?? '').replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim().toLowerCase();
+
+/**
+ * Every day in the database matching a parsed search query (or every
+ * day at all when parsed is null), grouped by dataset + week, most
+ * recent first. Reads each dataset's week documents straight from
+ * IndexedDB (other datasets are never in memCache) and matches with
+ * the same dayMatchesQuery the search bar uses, so a group, a search
+ * and the All-years view mean exactly the same thing.
+ *   scanDays({ index })           — every day of one index, all years
+ *   scanDays({ parsed })          — every day matching a query, all indexes
+ *   scanDays({ index, parsed })   — matching days of one index
+ * With no query, each week expands to all five days (missing days are
+ * empty), and weeks that hold no metadata yet (a fresh empty week)
+ * are included from the dataset's extra_weeks list — otherwise the
+ * All-years view would hide a week the moment it is added. Returns:
+ *   [{ dataset, datasetId, weekId, label, days: [{ day, tags, date, hasChart }] }]
+ */
+export const scanDays = async ({ index = null, parsed = null } = {}) => {
+  const allKeys = await keys();
+  const wkKeys = allKeys.filter((k) => typeof k === 'string' && /^sb_ds_.+__wk_.+$/.test(k));
+  const datasets = getDatasets();
+  const datasetFor = (id) => datasets.find((d) => d.id === id) ?? { id, index: id, year: '' };
+  const byWeek = new Map();
+  for (const k of wkKeys) {
+    const m = /^sb_ds_(.+)__wk_(.+)$/.exec(k);
+    if (!m) continue;
+    const [, datasetId, weekId] = m;
+    const ds = datasetFor(datasetId);
+    if (index !== null && ds.index !== index) continue;
+    const doc = await get(k).catch(() => null);
+    if (!doc || typeof doc !== 'object') continue;
+    const lbl = doc.label && typeof doc.label === 'object' ? doc.label : {};
+    const label = `${lbl.weekStart ?? ''}${lbl.weekEnd ? ` – ${lbl.weekEnd}` : ''}`;
+    const remarks = plainTextFromHtml(doc.remarks ?? '');
+    const days = doc.days && typeof doc.days === 'object' ? doc.days : {};
+    const entry = {
+      dataset: ds,
+      datasetId,
+      weekId,
+      label,
+      days: [],
+    };
+    for (const [dayName, d] of Object.entries(days)) {
+      if (!d || typeof d !== 'object') continue;
+      const dayEntry = {
+        tags: Array.isArray(d.tags) ? d.tags.map((t) => String(t).toLowerCase()) : [],
+        notes: plainTextFromHtml(d.notes ?? ''),
+        remarks,
+      };
+      if (parsed && !dayMatchesQuery(parsed, dayEntry)) continue;
+      entry.days.push({
+        day: dayName,
+        tags: Array.isArray(d.tags) ? d.tags : [],
+        date: typeof d.date === 'string' ? d.date : '',
+        hasChart: d.meta != null,
+      });
+    }
+    if (entry.days.length > 0) byWeek.set(`${datasetId}|${weekId}`, entry);
+  }
+  if (!parsed) {
+    // No query: include fresh empty weeks (no week document yet) from
+    // each dataset's extra_weeks, and expand every week to all five
+    // days, so the All-years view looks like the grid.
+    for (const ds of datasets) {
+      if (index !== null && ds.index !== index) continue;
+      const extra = await get(`sb_ds_${ds.id}__extra_weeks`).catch(() => null);
+      if (!Array.isArray(extra)) continue;
+      for (const w of extra) {
+        if (!w || typeof w !== 'object' || typeof w.id !== 'string') continue;
+        if (byWeek.has(`${ds.id}|${w.id}`)) continue;
+        const lbl = w.weekStart || w.weekEnd ? `${w.weekStart ?? ''}${w.weekEnd ? ` – ${w.weekEnd}` : ''}` : '';
+        byWeek.set(`${ds.id}|${w.id}`, {
+          dataset: ds,
+          datasetId: ds.id,
+          weekId: w.id,
+          label: lbl,
+          days: DAYS.map((day) => ({ day, tags: [], date: '', hasChart: false })),
+        });
+      }
+    }
+    for (const entry of byWeek.values()) {
+      const seen = new Map(entry.days.map((d) => [d.day, d]));
+      entry.days = DAYS.map((day) => seen.get(day) ?? { day, tags: [], date: '', hasChart: false });
+    }
+  }
+  const weeks = [...byWeek.values()];
+  const weekDate = (w) => {
+    const dates = w.days.map((d) => d.date).filter(Boolean).sort();
+    return dates.length ? dates[dates.length - 1] : '';
+  };
+  return weeks.sort((a, b) => weekDate(b).localeCompare(weekDate(a)));
+};
+
+/** Group membership: every day in every dataset matching a saved query. */
+export const scanGroupMatches = (parsed) => scanDays({ parsed });
+
 /* ─── Export / Import helpers ─── */
 
 /**
@@ -1888,7 +2151,7 @@ export const exportDatabase = async (onProgress) => {
   const exportable = allEntries
     .filter(([k]) =>
       typeof k === 'string' &&
-      (k === 'sb_datasets' || k === 'sb_current_dataset' || k.startsWith('sb_ds_')) &&
+      (k === 'sb_datasets' || k === 'sb_current_dataset' || k === 'sb_groups' || k === 'sb_events' || k.startsWith('sb_ds_') || k.startsWith('sb_ev_')) &&
       !isDerived(k))
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 

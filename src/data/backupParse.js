@@ -115,7 +115,7 @@ export const parseBackup = async (
     }
     for (const [k, v] of data) {
       if (k === 'sb_dataset' || typeof k !== 'string' || !k.startsWith('sb_')) continue;
-      if (k === 'sb_datasets' || k === 'sb_current_dataset' || k.startsWith('sb_ds_')) {
+      if (k === 'sb_datasets' || k === 'sb_current_dataset' || k === 'sb_groups' || k === 'sb_events' || k.startsWith('sb_ds_') || k.startsWith('sb_ev_')) {
         normalised.push([k, v]);
       } else {
         normalised.push([`${dsPrefixFor(defaultDatasetId)}${k.slice(3)}`, v]);

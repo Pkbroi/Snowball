@@ -1,0 +1,279 @@
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { getEventCellImage, getEventGrid, saveEventGrid, setEventCellImage } from '../data/storage.js';
+
+/* ── Event grid ──
+   The freeform grid for one event: plain boxes, no names, no day
+   headers, no Week/Remarks columns. Rows always span every column
+   (the grid starts 7 columns wide, 2 rows tall). The header + button
+   adds a row; right-click a cell to add a column to its left or
+   right; drag a grid line — the right edge of a cell, or the bottom
+   edge of a row — to resize that column or row; click a cell to type
+   text or numbers into it; drop a picture onto a cell to store it
+   there. Cell images are stored as original Blobs, never re-encoded.
+   The search bar highlights matching text cells (same blue as search
+   marking elsewhere). The grid owns its own state and persists each
+   change; the parent only opens/closes the event. */
+
+const MIN_COL_W = 60;
+const MIN_ROW_H = 40;
+
+const setCellIn = (g, rowId, colId, cell) => ({
+  ...g,
+  rows: g.rows.map((r) => {
+    if (r.id !== rowId) return r;
+    const cells = { ...r.cells };
+    if (cell) cells[colId] = cell;
+    else delete cells[colId];
+    return { ...r, cells };
+  }),
+});
+
+const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
+  const [grid, setGrid] = useState(null); // null = loading
+  const [editing, setEditing] = useState(null); // { rowId, colId }
+  const [menu, setMenu] = useState(null); // { x, y, rowId, colId }
+  const [dragOver, setDragOver] = useState(null); // `${rowId}|${colId}`
+  const [imgUrls, setImgUrls] = useState({});
+  const gridRef = useRef(null);
+  gridRef.current = grid;
+
+  useImperativeHandle(ref, () => ({
+    addRow() {
+      const g = gridRef.current;
+      if (!g) return;
+      const next = { ...g, rows: [...g.rows, { id: `r${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, h: 120, cells: {} }] };
+      setGrid(next);
+      saveEventGrid(event.id, next);
+    },
+  }), [event.id]);
+
+  // A different event opened: load its grid, clear editing/menu/images.
+  useEffect(() => {
+    let cancelled = false;
+    setGrid(null);
+    setEditing(null);
+    setMenu(null);
+    setImgUrls({});
+    getEventGrid(event.id).then((g) => { if (!cancelled) setGrid(g); });
+    return () => { cancelled = true; };
+  }, [event.id]);
+
+  // Load the stored picture for every image cell that has none yet.
+  useEffect(() => {
+    if (!grid) return;
+    let cancelled = false;
+    const needed = [];
+    for (const row of grid.rows) {
+      for (const col of grid.cols) {
+        if (row.cells[col.id]?.t === 'image' && !imgUrls[`${row.id}|${col.id}`]) needed.push([row.id, col.id]);
+      }
+    }
+    if (!needed.length) return;
+    (async () => {
+      const entries = await Promise.all(needed.map(async ([r, c]) => [`${r}|${c}`, await getEventCellImage(event.id, r, c)]));
+      if (!cancelled) setImgUrls((prev) => ({ ...prev, ...Object.fromEntries(entries.filter(([, u]) => u)) }));
+    })();
+    return () => { cancelled = true; };
+    // imgUrls intentionally not a dep: the check above is the guard, and
+    // getEventCellImage caches by module Map, so a repeat load is cheap.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [grid, event.id]);
+
+  // Escape closes the context menu.
+  useEffect(() => {
+    if (!menu) return;
+    const fn = (e) => { if (e.key === 'Escape') setMenu(null); };
+    document.addEventListener('keydown', fn);
+    return () => document.removeEventListener('keydown', fn);
+  }, [menu]);
+
+  const update = (next) => {
+    setGrid(next);
+    saveEventGrid(event.id, next);
+  };
+
+  const addColumn = (side) => {
+    if (!menu) return;
+    const g = gridRef.current;
+    if (!g) return;
+    const idx = g.cols.findIndex((c) => c.id === menu.colId);
+    const at = side === 'left' ? idx : idx + 1;
+    const cols = [...g.cols];
+    cols.splice(at, 0, { id: `c${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, w: 180 });
+    setMenu(null);
+    update({ ...g, cols });
+  };
+
+  const startResize = (e, kind, id) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const g = gridRef.current;
+    if (!g) return;
+    const startPos = kind === 'col' ? e.clientX : e.clientY;
+    const startSize = kind === 'col'
+      ? (g.cols.find((c) => c.id === id)?.w ?? 180)
+      : (g.rows.find((r) => r.id === id)?.h ?? 120);
+    let moved = false;
+    const onMove = (ev) => {
+      const d = ((kind === 'col' ? ev.clientX : ev.clientY) - startPos) / (zoom || 1);
+      if (Math.abs(d) > 1) moved = true;
+      const size = Math.max(kind === 'col' ? MIN_COL_W : MIN_ROW_H, Math.round(startSize + d));
+      setGrid((prev) => {
+        if (!prev) return prev;
+        return kind === 'col'
+          ? { ...prev, cols: prev.cols.map((c) => (c.id === id ? { ...c, w: size } : c)) }
+          : { ...prev, rows: prev.rows.map((r) => (r.id === id ? { ...r, h: size } : r)) };
+      });
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      if (moved && gridRef.current) saveEventGrid(event.id, gridRef.current);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  const onCellContextMenu = (e, rowId, colId) => {
+    e.preventDefault();
+    setMenu({
+      x: Math.min(e.clientX, window.innerWidth - 220),
+      y: Math.min(e.clientY, window.innerHeight - 120),
+      rowId,
+      colId,
+    });
+  };
+
+  const onCellDrop = async (e, rowId, colId) => {
+    e.preventDefault();
+    setDragOver(null);
+    const file = [...(e.dataTransfer.files ?? [])].find((f) => f.type.startsWith('image/'));
+    if (!file) return;
+    const url = await setEventCellImage(event.id, rowId, colId, file);
+    setImgUrls((prev) => ({ ...prev, [`${rowId}|${colId}`]: url }));
+    const g = gridRef.current;
+    if (g) update(setCellIn(g, rowId, colId, { t: 'image' }));
+  };
+
+  const q = (search ?? '').trim().toLowerCase();
+
+  return (
+    <div
+      data-testid="event-grid"
+      className="bg-[#212121] border border-[#424242] rounded-xl shadow-sm flex flex-col w-full"
+      style={{ minWidth: 'calc(1481px * var(--tz, 1))' }}
+    >
+      <div className="flex items-center gap-3 px-4 py-3 border-b border-[#424242] flex-wrap">
+        <span className="font-bold text-white text-[15px]">{event.name}</span>
+        <span className="text-white/50 text-[12px] font-bold">{event.index}</span>
+        <span className="text-white/50 text-[12px]">
+          {grid ? `${grid.rows.length} rows · ${grid.cols.length} columns` : 'Loading…'}
+        </span>
+      </div>
+      {grid === null ? (
+        <div className="py-16 text-center text-on-surface-variant font-label-md text-label-md">Loading event…</div>
+      ) : (
+        <div className="overflow-auto p-4">
+          <div style={{ zoom: zoom || 1 }} className="inline-block">
+            {grid.rows.map((row) => (
+              <div key={row.id} data-testid={`event-row-${row.id}`} className="flex relative" style={{ height: row.h }}>
+                {grid.cols.map((col) => {
+                  const cell = row.cells[col.id];
+                  const key = `${row.id}|${col.id}`;
+                  const isEditing = editing?.rowId === row.id && editing?.colId === col.id;
+                  const matches = q !== '' && cell?.t === 'text' && cell.v.toLowerCase().includes(q);
+                  return (
+                    <div
+                      key={col.id}
+                      data-testid={`event-cell-${row.id}-${col.id}`}
+                      className={`relative shrink-0 border border-[#424242] bg-black overflow-hidden ${matches ? 'ring-2 ring-[#2962ff] z-10' : ''} ${dragOver === key ? 'ring-2 ring-[#2962ff] z-10' : ''}`}
+                      style={{ width: col.w }}
+                      onClick={() => { if (cell?.t === 'image') return; setEditing({ rowId: row.id, colId: col.id }); }}
+                      onContextMenu={(e) => onCellContextMenu(e, row.id, col.id)}
+                      onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; setDragOver(key); }}
+                      onDragLeave={() => setDragOver((k) => (k === key ? null : k))}
+                      onDrop={(e) => onCellDrop(e, row.id, col.id)}
+                    >
+                      {isEditing ? (
+                        <textarea
+                          autoFocus
+                          data-testid={`event-cell-input-${row.id}-${col.id}`}
+                          value={cell?.t === 'text' ? cell.v : ''}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            setGrid((prev) => (prev ? setCellIn(prev, row.id, col.id, v === '' ? undefined : { t: 'text', v }) : prev));
+                          }}
+                          onBlur={() => { setEditing(null); if (gridRef.current) saveEventGrid(event.id, gridRef.current); }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.currentTarget.blur(); }
+                            if (e.key === 'Escape') e.currentTarget.blur();
+                          }}
+                          className="w-full h-full bg-transparent resize-none outline-none text-white font-bold text-[13px] p-2 block"
+                        />
+                      ) : cell?.t === 'image' ? (
+                        <img
+                          src={imgUrls[key]}
+                          alt=""
+                          draggable={false}
+                          className="w-full h-full object-contain pointer-events-none select-none"
+                        />
+                      ) : cell?.t === 'text' ? (
+                        <div className="w-full h-full p-2 text-white font-bold text-[13px] whitespace-pre-wrap break-words overflow-hidden">
+                          {cell.v}
+                        </div>
+                      ) : null}
+                      {/* Column resize: drag this cell's right edge. */}
+                      <div
+                        className="absolute top-0 right-0 w-[6px] h-full cursor-col-resize z-20 hover:bg-white/20"
+                        onPointerDown={(e) => startResize(e, 'col', col.id)}
+                        onClick={(e) => e.stopPropagation()}
+                      />
+                      {/* Row resize: drag this cell's bottom edge. */}
+                      <div
+                        className="absolute bottom-0 left-0 h-[6px] w-full cursor-row-resize z-20 hover:bg-white/20"
+                        onPointerDown={(e) => startResize(e, 'row', row.id)}
+                        onClick={(e) => e.stopPropagation()}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Cell context menu — add a column to the left or right of this cell */}
+      {menu && (
+        <>
+          <div className="fixed inset-0 z-40" onClick={() => setMenu(null)} />
+          <div
+            data-testid="ev-ctx-menu"
+            className="fixed z-50 rounded-lg border border-[#424242] bg-black px-1.5 py-1 shadow-2xl"
+            style={{ left: menu.x, top: menu.y }}
+          >
+            <button
+              data-testid="ev-ctx-add-left"
+              onClick={() => addColumn('left')}
+              className="flex w-full items-center rounded-full border border-[#424242] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap"
+              style={{ fontSize: '14px' }}
+            >
+              Add column left
+            </button>
+            <div className="mx-2 h-px bg-[#424242]" />
+            <button
+              data-testid="ev-ctx-add-right"
+              onClick={() => addColumn('right')}
+              className="flex w-full items-center rounded-full border border-[#424242] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap"
+              style={{ fontSize: '14px' }}
+            >
+              Add column right
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+});
+
+export default EventGrid;

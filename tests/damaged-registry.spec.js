@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { expectCurrentIndex } from './helpers/datasets.js';
 
 // Scan fix #2 (MEDIUM): a damaged backup registry used to lock the app
 // out permanently — parseBackup passed sb_datasets / sb_current_dataset
@@ -50,7 +51,7 @@ test.describe('Damaged registry / stored shapes (scan fix #2)', () => {
     // on the default dataset.
     await expect(page.getByTestId('startup-error')).toHaveCount(0);
     await expect(page.locator(firstCell).first()).toBeVisible({ timeout: 15000 });
-    await expect(page.getByTestId('dataset-index-select')).toHaveValue('Nifty 50');
+    await expectCurrentIndex(page, 'Nifty 50');
     // The week survived the recovery (its keys were never touched).
     expect(await page.locator(`[data-testid="week-row-${weekId}"]`).count()).toBe(1);
   });
@@ -72,7 +73,7 @@ test.describe('Damaged registry / stored shapes (scan fix #2)', () => {
     await page.reload();
     await expect(page.getByTestId('startup-error')).toHaveCount(0);
     await expect(page.locator(firstCell).first()).toBeVisible({ timeout: 15000 });
-    await expect(page.getByTestId('dataset-index-select')).toHaveValue('Nifty 50');
+    await expectCurrentIndex(page, 'Nifty 50');
   });
 
   test('importing a backup with a damaged registry is rejected and the journal is untouched', async ({ page }) => {

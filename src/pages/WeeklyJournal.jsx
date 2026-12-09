@@ -16,10 +16,13 @@ import {
   getExtraWeeks, setExtraWeeks, deleteWeekData,
   exportDatabase, importDatabase, formatDatabase, deleteDataset, deleteIndex, getTradeDate,
   getDatasets, getCurrentDataset, createDataset, switchDataset, datasetIdFor, datasetLabel,
+  getGroups, createGroup, deleteGroup, renameGroup, scanGroupMatches, scanDays, getStoredThumbFor,
+  getEvents, createEvent, deleteEvent, renameEvent,
   subscribeThumbs, resolveMediumAsync, getSearchIndex, flushWeekDoc, normalizeRichTextHtml,
   hasStoredThumb, hasThumbBlob, loadThumb, scheduleThumbEviction, cancelThumbEviction,
   getRuleScores, getParameters, onWeekSaveStatus
 } from '../data/storage.js';
+import EventGrid from './EventGrid.jsx';
 import { scoreParamMap, scoreVerdict } from '../data/rules.js';
 
 /* ── Evaluation report face ──
@@ -1109,6 +1112,367 @@ function AddDatasetModal({ onClose, onCreated }) {
   );
 }
 
+/* ── Group day cell ──
+   One matching day inside the group view. It looks like a DayCell
+   (same border, aspect, hover edge) but its chart comes from ANY
+   dataset via getStoredThumbFor — the group spans years, so the
+   current-dataset thumbnail cache cannot serve it. The caption names
+   the day, its date and the tags that made it match. */
+function fmtGroupDate(iso) {
+  if (!iso) return '';
+  const d = new Date(`${iso}T12:00:00`);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+}
+function GroupDayCell({ week, day, onOpen }) {
+  const [thumb, setThumb] = useState(null);
+  useEffect(() => {
+    let cancelled = false;
+    getStoredThumbFor(week.datasetId, week.weekId, day.day).then((u) => { if (!cancelled) setThumb(u); });
+    return () => { cancelled = true; };
+  }, [week.datasetId, week.weekId, day.day]);
+  return (
+    <div
+      data-testid={`group-cell-${week.datasetId}-${week.weekId}-${day.day}`}
+      onDoubleClick={() => onOpen(week, day)}
+      className="relative border border-[#424242] rounded overflow-hidden aspect-[1916/1000] cursor-pointer bg-black hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] transition-shadow"
+      title="Double-click to open"
+    >
+      {thumb ? (
+        <img alt={`${day.day} chart`} src={thumb} decoding="async" loading="lazy" draggable={false}
+          className="w-full h-full object-cover opacity-90" />
+      ) : (
+        <div className="w-full h-full flex items-center justify-center">
+          <span className="text-white/40 font-label-md text-[11px] uppercase tracking-wide">No Trade</span>
+        </div>
+      )}
+      <div className="absolute bottom-0 left-0 right-0 bg-black/70 px-2 py-1">
+        <div className="text-white text-[12px] font-bold leading-tight">{day.day}{day.date ? ` · ${fmtGroupDate(day.date)}` : ''}</div>
+        {day.tags.length > 0 && (
+          <div className="text-white/60 text-[11px] leading-tight truncate">{day.tags.join(' · ')}</div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ── Cross-year view ──
+   The panel shared by the group view and the All-years view: one
+   section per week (dataset + week label on the header line), days as
+   GroupDayCells. The group view passes the group's matches; the
+   All-years view passes every day of the index — or the search matches
+   when a search is active. */
+function CrossYearView({ testid, title, subtitle, totalText, emptyText, weeks, onOpen, actionLabel, onAction }) {
+  return (
+    <div
+      data-testid={testid}
+      className="bg-[#212121] border border-[#424242] rounded-xl shadow-sm flex flex-col w-full"
+      style={{ minWidth: 'calc(1481px * var(--tz, 1))' }}
+    >
+      <div className="flex items-center gap-3 px-4 py-3 border-b border-[#424242] flex-wrap">
+        <span className="font-bold text-white text-[15px]">{title}</span>
+        {subtitle && <span className="text-white/50 text-[12px] font-bold">{subtitle}</span>}
+        <span className="text-white/50 text-[12px]">{totalText}</span>
+        <button
+          onClick={onAction}
+          className="ml-auto rounded-full bg-black border border-black px-3 py-1.5 text-[12px] font-bold text-white hover:bg-[#1a1a1a] transition-colors"
+        >
+          {actionLabel}
+        </button>
+      </div>
+      {weeks === null ? (
+        <div className="py-16 text-center text-on-surface-variant font-label-md text-label-md">Loading matches…</div>
+      ) : weeks.length === 0 ? (
+        <div className="py-16 text-center text-on-surface-variant font-label-md text-label-md">{emptyText}</div>
+      ) : (
+        weeks.map((week) => (
+          <div key={`${week.datasetId}|${week.weekId}`} className="border-b border-[#424242] last:border-b-0 px-4 py-3">
+            <div className="font-bold text-white text-[13px] mb-2">
+              {datasetLabel(week.dataset)}{week.label ? ` — ${week.label}` : ''}
+            </div>
+            <div className="grid grid-cols-5 gap-2">
+              {week.days.map((day) => (
+                <GroupDayCell key={day.day} week={week} day={day} onOpen={onOpen} />
+              ))}
+            </div>
+          </div>
+        ))
+      )}
+    </div>
+  );
+}
+
+/* ── Dataset menu: the index list, split into Indices and Events ──
+   The header button shows the current index (or the open event's
+   name); its dropdown is the top-down list. INDICES lists every
+   index; each index expands to its years (its data), "All" (every
+   year) and "Evaluations". EVENTS lists the event grids. Each
+   section ends with its own New option, inside the same dropdown —
+   there is no sidebar taking margin space. */
+const idxSlug = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+
+function DatasetMenu({ datasets, currentDataset, allYears, viewMode, activeEventId, events, onOpenDataset, onOpenAllYears, onOpenEvaluations, onOpenEvent, onNewIndex, onNewEvent }) {
+  const [open, setOpen] = useState(false);
+  const indices = [...new Set(datasets.map((d) => d.index))];
+  const [expanded, setExpanded] = useState(() => new Set([currentDataset.index]));
+  useEffect(() => {
+    setExpanded((prev) => new Set(prev).add(currentDataset.index));
+  }, [currentDataset.index]);
+  const toggle = (idx) => setExpanded((prev) => {
+    const next = new Set(prev);
+    if (next.has(idx)) next.delete(idx);
+    else next.add(idx);
+    return next;
+  });
+  const rowCls = (active) => `flex w-full items-center gap-2 px-2 py-1.5 rounded-lg text-[13px] font-bold text-left transition-colors ${active ? 'bg-white/10 text-white' : 'text-white/70 hover:bg-white/5 hover:text-white'}`;
+  const activeEvent = events.find((e) => e.id === activeEventId);
+  const label = activeEvent ? activeEvent.name : currentDataset.index;
+  const pick = (fn) => () => { fn(); setOpen(false); };
+  return (
+    <div className="relative shrink-0">
+      <button
+        data-testid="dataset-menu-btn"
+        aria-label="Index and events"
+        onClick={() => setOpen((o) => !o)}
+        className="appearance-none bg-black border border-black rounded-full pl-3 pr-7 py-1.5 text-[13px] font-label-md font-bold text-white focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer max-w-[200px] flex items-center gap-1"
+      >
+        <span data-testid="dataset-menu-btn-label" className="truncate">{label}</span>
+        <span className="material-symbols-outlined absolute right-2 top-1/2 -translate-y-1/2 text-[16px] text-white pointer-events-none">expand_more</span>
+      </button>
+      {open && (
+        <>
+          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          <div
+            data-testid="dataset-menu"
+            className="absolute left-0 top-[calc(100%+8px)] z-50 w-[300px] max-h-[70vh] overflow-y-auto custom-scrollbar rounded-lg border border-[#424242] bg-[#212121] shadow-2xl py-2 px-1"
+          >
+            <div className="text-[11px] font-bold tracking-wider text-white/50 px-2 pt-1 pb-2">INDICES</div>
+            {indices.map((idx) => {
+              const years = datasets.filter((d) => d.index === idx).map((d) => d.year).sort((a, b) => b - a);
+              const isCurrent = idx === currentDataset.index;
+              const isOpen = expanded.has(idx);
+              return (
+                <div key={idx}>
+                  <button
+                    data-testid={`menu-index-${idxSlug(idx)}`}
+                    aria-current={isCurrent && !activeEventId ? 'true' : undefined}
+                    onClick={() => toggle(idx)}
+                    className={rowCls(isCurrent && !activeEventId)}
+                  >
+                    <span className="material-symbols-outlined text-[18px] shrink-0">{isOpen ? 'expand_more' : 'chevron_right'}</span>
+                    <span className="truncate">{idx}</span>
+                  </button>
+                  {isOpen && (
+                    <div className="ml-7 flex flex-col gap-0.5 pb-1">
+                      {years.map((y) => (
+                        <button
+                          key={y}
+                          data-testid={`menu-year-${idxSlug(idx)}-${y}`}
+                          onClick={pick(() => onOpenDataset(idx, y))}
+                          className={rowCls(isCurrent && !allYears && !activeEventId && currentDataset.year === y)}
+                        >
+                          {y}
+                        </button>
+                      ))}
+                      <button
+                        data-testid={`menu-all-${idxSlug(idx)}`}
+                        onClick={pick(() => onOpenAllYears(idx))}
+                        className={rowCls(isCurrent && allYears && !activeEventId)}
+                      >
+                        All
+                      </button>
+                      <button
+                        data-testid={`menu-eval-${idxSlug(idx)}`}
+                        onClick={pick(() => onOpenEvaluations(idx))}
+                        className={rowCls(isCurrent && viewMode === 'evaluation' && !activeEventId)}
+                      >
+                        Evaluations
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+            <button data-testid="menu-new-index" onClick={pick(onNewIndex)} className={rowCls(false)}>
+              <span className="text-[16px] font-black leading-none shrink-0 w-[18px] text-center">+</span>
+              <span>New index</span>
+            </button>
+            <div className="text-[11px] font-bold tracking-wider text-white/50 px-2 pt-3 pb-2">EVENTS</div>
+            {events.map((ev) => (
+              <button
+                key={ev.id}
+                data-testid={`menu-event-${ev.id}`}
+                onClick={pick(() => onOpenEvent(ev))}
+                className={`${rowCls(activeEventId === ev.id)} flex-col !items-start !gap-0 py-2`}
+              >
+                <span className="truncate w-full">{ev.name}</span>
+                <span className="text-white/50 text-[11px] font-bold">{ev.index}</span>
+              </button>
+            ))}
+            <button data-testid="menu-new-event" onClick={pick(onNewEvent)} className={rowCls(false)}>
+              <span className="text-[16px] font-black leading-none shrink-0 w-[18px] text-center">+</span>
+              <span>New event</span>
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+/* ── New event modal ──
+   The space to fill in the name of the event, then the index name,
+   then Save. Same popup style as Add index / year. Saving creates
+   the event (in the separate events format) and opens its grid. */
+function NewEventModal({ onClose, onCreated }) {
+  const [eventName, setEventName] = useState('');
+  const [indexName, setIndexName] = useState('');
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const existingIndexes = [...new Set(getDatasets().map((d) => d.index))];
+
+  useEffect(() => {
+    const fn = (e) => { if (e.key === 'Escape' && !saving) onClose(); };
+    document.addEventListener('keydown', fn);
+    return () => document.removeEventListener('keydown', fn);
+  }, [onClose, saving]);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    setError('');
+    setSaving(true);
+    try {
+      const ev = await createEvent(eventName, indexName);
+      await onCreated(ev);
+      onClose();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-[60] bg-black/50 flex items-center justify-center p-4" onClick={(e) => { if (e.target === e.currentTarget && !saving) onClose(); }}>
+      <form onSubmit={handleSubmit} className="bg-surface-container-high border border-[#424242] rounded-xl p-6 w-[340px] shadow-2xl flex flex-col gap-4 animate-expand">
+        <div className="flex justify-between items-center">
+          <h2 className="font-headline-sm text-on-surface font-bold">New event</h2>
+          <button type="button" onClick={onClose} disabled={saving} className="bg-black text-white hover:bg-[#1a1a1a] transition-colors p-1.5 rounded-full disabled:opacity-30">
+            <span className="material-symbols-outlined text-[20px]">close</span>
+          </button>
+        </div>
+        <p className="text-on-surface-variant text-[13px]">
+          An event is a freeform grid of plain boxes — text, numbers or pictures — for one specific event. It is stored separately from your index journals.
+        </p>
+        <label className="flex flex-col gap-1.5">
+          <span className="text-[12px] font-label-md text-on-surface-variant">Event name</span>
+          <input
+            data-testid="new-event-name-input"
+            value={eventName}
+            onChange={(e) => setEventName(e.target.value)}
+            placeholder="e.g. Budget Day 2026"
+            autoFocus
+            className="w-full bg-[#2f2f2f] rounded-full border border-[#424242] px-4 py-2 text-on-surface placeholder:text-on-surface-variant focus:outline-none focus:ring-2 focus:ring-primary text-[13px]"
+          />
+        </label>
+        <label className="flex flex-col gap-1.5">
+          <span className="text-[12px] font-label-md text-on-surface-variant">Index</span>
+          <input
+            data-testid="new-event-index-input"
+            list="new-event-index-list"
+            value={indexName}
+            onChange={(e) => setIndexName(e.target.value)}
+            placeholder="e.g. Nifty 50"
+            className="w-full bg-[#2f2f2f] rounded-full border border-[#424242] px-4 py-2 text-on-surface placeholder:text-on-surface-variant focus:outline-none focus:ring-2 focus:ring-primary text-[13px]"
+          />
+          <datalist id="new-event-index-list">
+            {existingIndexes.map((idx) => <option key={idx} value={idx} />)}
+          </datalist>
+        </label>
+        {error && <p className="text-error text-[13px]" data-testid="new-event-error">{error}</p>}
+        <button
+          type="submit"
+          data-testid="new-event-save-btn"
+          disabled={saving || !eventName.trim() || !indexName.trim()}
+          className="w-full bg-black text-white font-bold rounded-full py-2 hover:bg-[#1a1a1a] transition-colors disabled:opacity-30"
+        >
+          {saving ? 'Saving…' : 'Save event'}
+        </button>
+      </form>
+    </div>
+  );
+}
+
+/* ── Event settings ──
+   In event mode the settings button opens this instead of the
+   dataset Settings panel (wipe/delete-index mean nothing for an
+   event): rename the event, or delete it with the red data-loss
+   confirmation. */
+function EventSettingsPanel({ event, onClose, onRenamed, onDeleted }) {
+  const [name, setName] = useState(event.name);
+  const [confirming, setConfirming] = useState(false);
+  const [saving, setSaving] = useState(false);
+  return (
+    <div data-testid="event-settings" className="fixed right-4 top-[60px] z-50 w-[320px] rounded-lg border border-[#424242] bg-black shadow-2xl p-4 flex flex-col gap-3">
+      <div className="flex justify-between items-center">
+        <span className="font-bold text-white text-[14px]">Event settings</span>
+        <button onClick={onClose} aria-label="Close settings" className="w-7 h-7 flex items-center justify-center rounded-full text-white/60 hover:text-white hover:bg-[#2f2f2f] transition-colors">
+          <span className="material-symbols-outlined text-[18px]">close</span>
+        </button>
+      </div>
+      <label className="flex flex-col gap-1.5">
+        <span className="text-[12px] font-label-md text-white/50">Event name</span>
+        <input
+          data-testid="event-rename-input"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          className="w-full bg-[#212121] border border-[#424242] rounded px-2 py-1.5 text-[13px] font-bold text-white focus:outline-none focus:border-white"
+        />
+      </label>
+      <button
+        data-testid="event-rename-btn"
+        disabled={saving || !name.trim() || name.trim() === event.name}
+        onClick={async () => {
+          setSaving(true);
+          const ev = await renameEvent(event.id, name);
+          setSaving(false);
+          if (ev) onRenamed(ev);
+        }}
+        className="w-full bg-black border border-black text-white font-bold rounded-full py-2 hover:bg-[#1a1a1a] transition-colors disabled:opacity-30"
+      >
+        Rename
+      </button>
+      {!confirming ? (
+        <button
+          data-testid="event-delete-btn"
+          onClick={() => setConfirming(true)}
+          className="w-full bg-black border border-[#dc2626] text-[#dc2626] font-bold rounded-full py-2 hover:bg-[#dc2626]/10 transition-colors"
+        >
+          Delete event
+        </button>
+      ) : (
+        <div className="flex flex-col gap-2">
+          <p className="text-[#dc2626] text-[13px] font-bold">Delete “{event.name}”? The grid and its pictures are gone for good.</p>
+          <div className="flex gap-2">
+            <button
+              data-testid="event-delete-confirm-btn"
+              onClick={async () => { await deleteEvent(event.id); onDeleted(); }}
+              className="flex-1 bg-[#dc2626] text-white font-bold rounded-full py-2 hover:opacity-90 transition-colors"
+            >
+              Delete
+            </button>
+            <button
+              onClick={() => setConfirming(false)}
+              className="flex-1 bg-black border border-[#424242] text-white font-bold rounded-full py-2 hover:bg-[#1a1a1a] transition-colors"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /* ═══════════════════════════════════════════
    WeeklyJournal Page
 ═══════════════════════════════════════════ */
@@ -1116,6 +1480,7 @@ export default function WeeklyJournal() {
   const [allTrades, setAllTrades] = useState(() => [...trades, ...getExtraWeeks()]);
   const [searchParams, setSearchParams] = useSearchParams();
   const location = useLocation();
+  const navigate = useNavigate();
   const search = searchParams.get('q') || '';
   const setSearch = useCallback((val) => {
     if (val) {
@@ -1190,6 +1555,24 @@ export default function WeeklyJournal() {
   const [currentDataset, setCurrentDataset] = useState(() => getCurrentDataset());
   const [showAddDataset, setShowAddDataset] = useState(false);
   const [switchingDataset, setSwitchingDataset] = useState(false);
+
+  // Chart groups — saved property queries across every index/year.
+  const [groups, setGroups] = useState(() => getGroups());
+  const [groupsOpen, setGroupsOpen] = useState(false);
+  const [activeGroupId, setActiveGroupId] = useState(null);
+  const [groupMatches, setGroupMatches] = useState(null); // null = not scanned yet
+  const [groupCounts, setGroupCounts] = useState({});
+  const [showNewGroup, setShowNewGroup] = useState(false);
+  const [newGroupName, setNewGroupName] = useState('');
+  const [newGroupQuery, setNewGroupQuery] = useState('');
+  const [renamingGroupId, setRenamingGroupId] = useState(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const activeGroup = groups.find((g) => g.id === activeGroupId) ?? null;
+
+  // Year = All: every chart of the index, all years, in the cross-year view.
+  // Group starts at None on open — no group selected until one is picked.
+  const [allYears, setAllYears] = useState(false);
+  const [allYearsMatches, setAllYearsMatches] = useState(null); // null = not scanned yet
 
   const [dateFilter, setDateFilter] = useState(() => {
     try {
@@ -1325,6 +1708,124 @@ export default function WeeklyJournal() {
       setSwitchingDataset(false);
     }
   }, [switchingDataset, clearSearch]);
+
+  // ── Chart groups ──
+  const refreshGroups = useCallback(() => setGroups(getGroups()), []);
+  const clearGroup = useCallback(() => { setActiveGroupId(null); setGroupMatches(null); }, []);
+
+  // ── Events: freeform grids, separate from Index × Year datasets ──
+  const [events, setEvents] = useState(() => getEvents());
+  const [activeEventId, setActiveEventId] = useState(null);
+  const [showNewEvent, setShowNewEvent] = useState(false);
+  const activeEvent = events.find((e) => e.id === activeEventId) ?? null;
+  const eventMode = activeEvent !== null;
+  const eventGridRef = useRef(null);
+  const refreshEvents = useCallback(() => setEvents(getEvents()), []);
+  const openEvent = useCallback((ev) => {
+    setActiveGroupId(null);
+    setAllYears(false);
+    setActiveEventId(ev.id);
+  }, []);
+  const closeEvent = useCallback(() => setActiveEventId(null), []);
+  const openDatasetFromMenu = useCallback((index, year) => {
+    closeEvent();
+    handleSwitchDataset(datasetIdFor(index, year));
+  }, [closeEvent, handleSwitchDataset]);
+  const openAllYearsFromMenu = useCallback(async (index) => {
+    closeEvent();
+    const years = datasets.filter((d) => d.index === index).map((d) => d.year);
+    const targetId = datasetIdFor(index, Math.max(...years));
+    await switchDataset(targetId);
+    setDatasets(getDatasets());
+    setCurrentDataset(getCurrentDataset());
+    setAllTrades([...trades, ...getExtraWeeks()]);
+    setAllYears(true);
+  }, [closeEvent, datasets, trades]);
+  const openEvaluationsFromMenu = useCallback((index) => {
+    closeEvent();
+    const years = datasets.filter((d) => d.index === index).map((d) => d.year);
+    handleSwitchDataset(datasetIdFor(index, Math.max(...years)));
+    setViewMode('evaluation');
+  }, [closeEvent, datasets, handleSwitchDataset]);
+  const addEventRow = useCallback(() => { eventGridRef.current?.addRow(); }, []);
+  // Scan the active group's matches across every dataset.
+  useEffect(() => {
+    if (!activeGroupId) { setGroupMatches(null); return; }
+    const group = groups.find((g) => g.id === activeGroupId);
+    if (!group) { setGroupMatches(null); return; }
+    let cancelled = false;
+    scanGroupMatches(parseSearchQuery(group.query)).then((m) => { if (!cancelled) setGroupMatches(m); });
+    return () => { cancelled = true; };
+  }, [activeGroupId, groups]);
+  // All-years view: every day of the index, or the search matches when
+  // a search is active — the search then runs across all years, which
+  // is what a group gets made from. allTrades is a dep so a week added
+  // with + rescans into the view.
+  useEffect(() => {
+    if (!allYears || activeGroupId) { setAllYearsMatches(null); return; }
+    let cancelled = false;
+    scanDays({ index: currentDataset.index, parsed: parseSearchQuery(search) || null }).then((m) => { if (!cancelled) setAllYearsMatches(m); });
+    return () => { cancelled = true; };
+  }, [allYears, activeGroupId, currentDataset.index, search, allTrades]);
+  // Match counts for the dropdown — scanned when it opens, so the list
+  // shows how many days each group holds across all years.
+  useEffect(() => {
+    if (!groupsOpen) return;
+    let cancelled = false;
+    (async () => {
+      const counts = {};
+      for (const g of groups) {
+        const m = await scanGroupMatches(parseSearchQuery(g.query));
+        if (cancelled) return;
+        counts[g.id] = m.reduce((n, w) => n + w.days.length, 0);
+      }
+      if (!cancelled) setGroupCounts(counts);
+    })();
+    return () => { cancelled = true; };
+  }, [groupsOpen, groups]);
+  const saveNewGroup = useCallback(async () => {
+    const g = await createGroup(newGroupName, newGroupQuery);
+    refreshGroups();
+    setShowNewGroup(false);
+    setNewGroupName('');
+    setNewGroupQuery('');
+    setActiveGroupId(g.id);
+    setGroupsOpen(false);
+  }, [newGroupName, newGroupQuery, refreshGroups]);
+  const removeGroup = useCallback(async (id) => {
+    await deleteGroup(id);
+    refreshGroups();
+    if (id === activeGroupId) { setActiveGroupId(null); setGroupMatches(null); }
+  }, [activeGroupId, refreshGroups]);
+  const saveRename = useCallback(async () => {
+    if (renamingGroupId && renameDraft.trim()) {
+      await renameGroup(renamingGroupId, renameDraft.trim());
+      refreshGroups();
+    }
+    setRenamingGroupId(null);
+  }, [renamingGroupId, renameDraft, refreshGroups]);
+  // Open a group cell: the detail page only knows the current dataset,
+  // so switch first when the cell lives in another year, then navigate
+  // the way DayCell does (full-res image preloaded).
+  const openGroupCell = useCallback(async (week, dayEntry) => {
+    if (week.datasetId !== currentDataset.id) {
+      await handleSwitchDataset(week.datasetId);
+    }
+    const fullImg = await getStoredImgAsync(week.weekId, dayEntry.day).catch(() => null);
+    sessionStorage.setItem('sb_last_week_id', week.weekId);
+    sessionStorage.setItem('sb_last_day', dayEntry.day);
+    const [weekStart = '', weekEnd = ''] = (week.label || '').split(' – ');
+    navigate(`/trade/${week.weekId}`, {
+      state: {
+        weekId: week.weekId,
+        weekStart,
+        weekEnd,
+        remarks: '',
+        search,
+        day: { day: dayEntry.day, img: fullImg || getStoredImg(week.weekId, dayEntry.day) || null },
+      },
+    });
+  }, [currentDataset.id, handleSwitchDataset, navigate, search]);
 
   // Multi-frame restoration to ensure Virtuoso and layout dimensions have settled
   useEffect(() => {
@@ -1743,8 +2244,18 @@ export default function WeeklyJournal() {
       )}
 
       {/* ── Settings modal ── */}
-      {showSettings && <SettingsModal onClose={() => setShowSettings(false)} />}
-      {showAddDataset && <AddDatasetModal onClose={() => setShowAddDataset(false)} onCreated={handleSwitchDataset} />}
+      {showSettings && (eventMode ? (
+        <EventSettingsPanel
+          event={activeEvent}
+          onClose={() => setShowSettings(false)}
+          onRenamed={() => refreshEvents()}
+          onDeleted={() => { refreshEvents(); closeEvent(); setShowSettings(false); }}
+        />
+      ) : (
+        <SettingsModal onClose={() => setShowSettings(false)} />
+      ))}
+      {showAddDataset && <AddDatasetModal onClose={() => setShowAddDataset(false)} onCreated={(id) => { closeEvent(); handleSwitchDataset(id); }} />}
+      {showNewEvent && <NewEventModal onClose={() => setShowNewEvent(false)} onCreated={(ev) => { refreshEvents(); openEvent(ev); }} />}
       
       {/* ── GoTo modal ── */}
       {showGoTo && <GoToModal onClose={() => setShowGoTo(false)} onApply={setDateFilter} />}
@@ -1804,7 +2315,7 @@ export default function WeeklyJournal() {
                   </button>
                 )}
               </div>
-              {search && (
+              {search && !allYears && !eventMode && (
                 <span className="text-[11px] font-label-sm text-on-surface-variant shrink-0 whitespace-nowrap">
                   {filtered.length} matched
                 </span>
@@ -1828,49 +2339,183 @@ export default function WeeklyJournal() {
               )}
             </div>
 
-            {/* Centre: index + year — between the search bar and the zoom controls */}
+            {/* Centre: index + year — between the search bar and the zoom controls.
+                The dataset button shows the current index (or the open
+                event's name); its dropdown is the top-down list, split
+                into Indices and Events, each with its own New option.
+                The year pill is a quick switcher for the open index, and
+                it hides in event mode, where there is no year. */}
             <div className="flex items-center gap-2 shrink-0" data-testid="dataset-selector">
-              <div className="relative">
-                <select
-                  data-testid="dataset-index-select"
-                  aria-label="Index"
-                  value={currentDataset.index}
-                  disabled={switchingDataset}
-                  onChange={(e) => {
-                    const idx = e.target.value;
-                    if (idx === '__add_new__') { setShowAddDataset(true); return; }
-                    const years = datasets.filter((d) => d.index === idx).map((d) => d.year);
-                    handleSwitchDataset(datasetIdFor(idx, Math.max(...years)));
-                  }}
-                  className="appearance-none bg-black border border-black rounded-full pl-3 pr-7 py-1.5 text-[13px] font-label-md font-bold text-white focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer disabled:opacity-50"
-                >
-                  {[...new Set(datasets.map((d) => d.index))].map((idx) => (
-                    <option key={idx} value={idx}>{idx}</option>
-                  ))}
-                  <option value="__add_new__">+ New</option>
-                </select>
-                <span className="material-symbols-outlined absolute right-2 top-1/2 -translate-y-1/2 text-[16px] text-white pointer-events-none">expand_more</span>
-              </div>
+              <DatasetMenu
+                datasets={datasets}
+                currentDataset={currentDataset}
+                allYears={allYears}
+                viewMode={viewMode}
+                activeEventId={activeEventId}
+                events={events}
+                onOpenDataset={openDatasetFromMenu}
+                onOpenAllYears={openAllYearsFromMenu}
+                onOpenEvaluations={openEvaluationsFromMenu}
+                onOpenEvent={openEvent}
+                onNewIndex={() => setShowAddDataset(true)}
+                onNewEvent={() => setShowNewEvent(true)}
+              />
+              {!eventMode && (
               <div className="relative">
                 <select
                   data-testid="dataset-year-select"
                   aria-label="Year"
-                  value={currentDataset.year}
+                  value={allYears ? '__all__' : currentDataset.year}
                   disabled={switchingDataset}
-                  onChange={(e) => handleSwitchDataset(datasetIdFor(currentDataset.index, Number(e.target.value)))}
+                  onChange={(e) => {
+                    if (e.target.value === '__all__') { setAllYears(true); return; }
+                    setAllYears(false);
+                    handleSwitchDataset(datasetIdFor(currentDataset.index, Number(e.target.value)));
+                  }}
                   className="appearance-none bg-black border border-black rounded-full pl-3 pr-7 py-1.5 text-[13px] font-label-md font-bold text-white focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer disabled:opacity-50"
                 >
+                  <option value="__all__">All</option>
                   {datasets.filter((d) => d.index === currentDataset.index).map((d) => d.year).sort((a, b) => b - a).map((y) => (
                     <option key={y} value={y}>{y}</option>
                   ))}
                 </select>
                 <span className="material-symbols-outlined absolute right-2 top-1/2 -translate-y-1/2 text-[16px] text-white pointer-events-none">expand_more</span>
               </div>
+              )}
+            </div>
+
+            {/* Groups — saved property queries across every index/year */}
+            <div className="relative shrink-0" data-testid="groups-selector">
+              <div className="flex items-center gap-1">
+                <button
+                  data-testid="groups-btn"
+                  aria-label="Chart groups"
+                  onClick={() => setGroupsOpen((o) => !o)}
+                  className="appearance-none bg-black border border-black rounded-full pl-3 pr-7 py-1.5 text-[13px] font-label-md font-bold text-white focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer max-w-[180px] truncate"
+                >
+                  {activeGroup ? activeGroup.name : 'None'}
+                </button>
+                <span className="material-symbols-outlined absolute right-2 top-1/2 -translate-y-1/2 text-[16px] text-white pointer-events-none">expand_more</span>
+              </div>
+              {groupsOpen && (
+                <>
+                  <div className="fixed inset-0 z-40" onClick={() => setGroupsOpen(false)} />
+                  <div
+                    data-testid="groups-menu"
+                    className="absolute right-0 top-[calc(100%+8px)] z-50 w-[320px] rounded-lg border border-[#424242] bg-black shadow-2xl py-1"
+                  >
+                    <button
+                      data-testid="groups-none"
+                      onClick={() => { clearGroup(); setGroupsOpen(false); }}
+                      className="flex w-full items-center px-3 py-2 text-left text-[13px] font-bold text-white hover:bg-[#2f2f2f] transition-colors"
+                    >
+                      {!activeGroupId && <span className="mr-1">✓</span>}None
+                    </button>
+                    {groups.map((g) => (
+                      <div key={g.id} className="flex items-center px-1 hover:bg-[#2f2f2f] transition-colors">
+                        {renamingGroupId === g.id ? (
+                          <input
+                            autoFocus
+                            data-testid="group-rename-input"
+                            value={renameDraft}
+                            onChange={(e) => setRenameDraft(e.target.value)}
+                            onKeyDown={(e) => { if (e.key === 'Enter') saveRename(); if (e.key === 'Escape') setRenamingGroupId(null); }}
+                            onBlur={saveRename}
+                            className="flex-1 min-w-0 my-1 mx-2 bg-[#212121] border border-[#424242] rounded px-2 py-1 text-[13px] font-bold text-white focus:outline-none focus:border-white"
+                          />
+                        ) : (
+                          <>
+                            <button
+                              data-testid={`group-item-${g.id}`}
+                              onClick={() => { setActiveGroupId(g.id); setGroupsOpen(false); }}
+                              className={`flex-1 min-w-0 flex items-center gap-2 px-2 py-2 text-left text-[13px] font-bold ${g.id === activeGroupId ? 'text-white' : 'text-white/80'}`}
+                            >
+                              {g.id === activeGroupId && <span className="shrink-0">✓</span>}
+                              <span className="truncate">{g.name}</span>
+                              <span className="ml-auto shrink-0 text-[11px] font-bold text-white/50 tabular-nums">
+                                {groupCounts[g.id] ?? '…'}
+                              </span>
+                            </button>
+                            <button
+                              onClick={() => { setRenamingGroupId(g.id); setRenameDraft(g.name); }}
+                              aria-label={`Rename ${g.name}`}
+                              className="w-7 h-7 shrink-0 flex items-center justify-center rounded-full text-white/50 hover:text-white transition-colors"
+                            >
+                              <span className="material-symbols-outlined text-[16px]">edit</span>
+                            </button>
+                            <button
+                              data-testid={`group-delete-${g.id}`}
+                              onClick={() => removeGroup(g.id)}
+                              aria-label={`Delete ${g.name}`}
+                              className="w-7 h-7 shrink-0 flex items-center justify-center rounded-full text-white/50 hover:text-[#ef4444] transition-colors"
+                            >
+                              <span className="material-symbols-outlined text-[16px]">close</span>
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    ))}
+                    <div className="mx-2 my-1 h-px bg-[#424242]" />
+                    {searchDraft.trim() && (
+                      <button
+                        data-testid="groups-save-search"
+                        onClick={() => { setNewGroupQuery(searchDraft.trim()); setShowNewGroup(true); }}
+                        className="flex w-full items-center px-3 py-2 text-left text-[13px] font-bold text-white hover:bg-[#2f2f2f] transition-colors"
+                      >
+                        Save current search as group
+                      </button>
+                    )}
+                    <button
+                      data-testid="groups-new"
+                      onClick={() => { setNewGroupQuery(searchDraft.trim()); setShowNewGroup(true); }}
+                      className="flex w-full items-center px-3 py-2 text-left text-[13px] font-bold text-white hover:bg-[#2f2f2f] transition-colors"
+                    >
+                      + New group
+                    </button>
+                    {showNewGroup && (
+                      <div className="px-3 py-2 border-t border-[#424242] space-y-2">
+                        <input
+                          data-testid="group-name-input"
+                          value={newGroupName}
+                          onChange={(e) => setNewGroupName(e.target.value)}
+                          placeholder="Group name"
+                          className="w-full bg-[#212121] border border-[#424242] rounded px-2 py-1.5 text-[13px] font-bold text-white placeholder:text-white/40 focus:outline-none focus:border-white"
+                        />
+                        <input
+                          data-testid="group-query-input"
+                          value={newGroupQuery}
+                          onChange={(e) => setNewGroupQuery(e.target.value)}
+                          placeholder="tag=(gapup+loss) + loss"
+                          className="w-full bg-[#212121] border border-[#424242] rounded px-2 py-1.5 text-[13px] text-white placeholder:text-white/40 focus:outline-none focus:border-white"
+                        />
+                        <div className="flex gap-2">
+                          <button
+                            data-testid="group-save-btn"
+                            onClick={saveNewGroup}
+                            disabled={!newGroupName.trim() || !newGroupQuery.trim()}
+                            className="flex-1 rounded-full bg-white px-3 py-1.5 text-[12px] font-bold text-black disabled:opacity-30"
+                          >
+                            Save group
+                          </button>
+                          <button
+                            onClick={() => setShowNewGroup(false)}
+                            className="rounded-full bg-[#2f2f2f] px-3 py-1.5 text-[12px] font-bold text-white"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
 
             {/* Right: zoom + add-row + settings */}
             <div className="flex items-center gap-2 text-on-surface-variant shrink-0">
-              {/* Charts / Evaluation switch — the current grid stays the charts page */}
+              {/* Charts / Evaluation switch — hidden in event mode, where
+                  there is no chart grid to evaluate. */}
+              {!eventMode && (
               <div className="flex items-center bg-black border border-black rounded-full p-0.5" data-testid="view-mode-toggle">
                 <button
                   onClick={() => setViewMode('charts')}
@@ -1887,6 +2532,7 @@ export default function WeeklyJournal() {
                   Evaluation
                 </button>
               </div>
+              )}
               {/* Zoom controls */}
               <div className="flex items-center gap-1 bg-black border border-black rounded-full px-1 py-0.5">
                 <button
@@ -1916,14 +2562,14 @@ export default function WeeklyJournal() {
                 </button>
               </div>
 
-              {/* Add new week row */}
+              {/* Add new week row — in event mode it adds a 7-column row to the event grid */}
               <button
-                onClick={addRow}
+                onClick={eventMode ? addEventRow : addRow}
                 data-testid="add-week-btn"
-                aria-label="Add new week"
+                aria-label={eventMode ? 'Add row to event' : 'Add new week'}
                 className="flex items-center justify-center w-9 h-9 rounded-full border border-black transition-colors hover:opacity-90 active:scale-95"
                 style={{ backgroundColor: '#000000', color: '#ffffff', fontSize: '22px', fontWeight: 900, lineHeight: 1 }}
-                title="Add new week (Ctrl+N)"
+                title={eventMode ? 'Add row to event' : 'Add new week (Ctrl+N)'}
               >
                 +
               </button>
@@ -1945,7 +2591,35 @@ export default function WeeklyJournal() {
 
               {/* Grid */}
               <div className="w-full">
-              {(() => {
+              {eventMode ? (
+                <EventGrid ref={eventGridRef} event={activeEvent} search={search} zoom={tableZoom} />
+              ) : activeGroup ? (
+                <CrossYearView
+                  testid="group-view"
+                  title={activeGroup.name}
+                  subtitle={activeGroup.query}
+                  totalText={`${(groupMatches ?? []).reduce((n, w) => n + w.days.length, 0)} matched`}
+                  emptyText={`No days match “${activeGroup.query}” yet`}
+                  weeks={groupMatches}
+                  onOpen={openGroupCell}
+                  actionLabel="Show all charts"
+                  onAction={clearGroup}
+                />
+              ) : allYears ? (
+                <CrossYearView
+                  testid="all-years-view"
+                  title={`${currentDataset.index} · All years`}
+                  subtitle={search || 'Every chart, every year'}
+                  totalText={search
+                    ? `${(allYearsMatches ?? []).reduce((n, w) => n + w.days.length, 0)} matched`
+                    : `${(allYearsMatches ?? []).reduce((n, w) => n + w.days.length, 0)} days`}
+                  emptyText={search ? `No days match “${search}” in any year` : 'No weeks yet — click + to add a week'}
+                  weeks={allYearsMatches}
+                  onOpen={openGroupCell}
+                  actionLabel={`Show ${currentDataset.year} only`}
+                  onAction={() => setAllYears(false)}
+                />
+              ) : (() => {
                 // Zoom is REAL layout scaling, not CSS `zoom`: the grid
                 // carries a --tz variable and every size is calc(Npx *
                 // var(--tz)). CSS `zoom` made Virtuoso measure rows in
