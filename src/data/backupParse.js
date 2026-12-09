@@ -40,6 +40,7 @@ const dsPrefixFor = (id) => `sb_ds_${id}__`;
  *   otherEntries   — non-image [key, value] pairs, already normalised
  *   imageBlobs     — Map<key, Blob> for the image entries (thumbs excluded;
  *                    initStorage regenerates them from the full images)
+ *   skippedEmptyImages — keys of 0-byte images skipped, not stored (L6)
  *   importTargetId — the dataset the backup targets (single-dataset /
  *                    legacy only; null for a whole-database backup)
  *   wipeAll        — true for a whole-database backup (wipe everything)
@@ -173,6 +174,7 @@ export const parseBackup = async (
   // a half-restored database. The Blobs are held in memory and written
   // after the wipe, so each image is decoded exactly once.
   const imageBlobs = new Map();
+  const skippedEmptyImages = [];
   for (let i = 0; i < imageEntries.length; i++) {
     const [k, v] = imageEntries[i];
     let blob;
@@ -182,7 +184,11 @@ export const parseBackup = async (
       throw new Error(`Invalid backup: the image stored under "${k}" is corrupted (bad base64 data). Nothing was changed.`);
     }
     if (blob.size === 0) {
-      throw new Error(`Invalid backup: the image stored under "${k}" is empty. Nothing was changed.`);
+      // L6: a 0-byte image used to fail the WHOLE import, even though
+      // the rest of the backup was fine. Skip it (the cell keeps its
+      // metadata but no picture) and report it, so the import succeeds.
+      skippedEmptyImages.push(k);
+      continue;
     }
     imageBlobs.set(k, blob);
     // Yield periodically so a huge backup doesn't freeze the UI while
@@ -191,5 +197,5 @@ export const parseBackup = async (
     if ((i + 1) % 20 === 0) await new Promise((r) => setTimeout(r, 0));
   }
 
-  return { otherEntries, imageBlobs, importTargetId, wipeAll, wipePrefix };
+  return { otherEntries, imageBlobs, importTargetId, wipeAll, wipePrefix, skippedEmptyImages };
 };

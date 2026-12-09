@@ -1,7 +1,7 @@
 import { get, set, del, keys, entries, clear } from 'idb-keyval';
 import { dataURLtoBlob, parseBackup } from './backupParse.js';
 import { DEFAULT_PARAMS } from './rules.js';
-import { dayMatchesQuery } from './searchQuery.js';
+import { dayMatchesQuery, parseSearchQuery } from './searchQuery.js';
 
 /**
  * Snowball persistence helpers using idb-keyval (IndexedDB)
@@ -51,6 +51,27 @@ const revokeThumbUrlByKey = (key) => {
 const revokeAllThumbUrls = () => {
   for (const url of thumbUrlCache.values()) revokeBlobUrl(url);
   thumbUrlCache.clear();
+};
+
+/** Cross-year thumbnail URLs (group / All-years view) — one object URL
+ *  per thumb key, created by getStoredThumbFor. Unlike the main
+ *  thumbnail cache above, this one had no invalidation at all (M1):
+ *  deleting or replacing a chart left the old chart showing in every
+ *  group / All-years view opened later in the same session, and the
+ *  URLs leaked until reload. Revoked per cell on delete/replace and
+ *  cleared wholesale on initStorage, next to the event image cache. */
+const groupThumbUrlCache = new Map(); // `${dsPrefix}thumb_${weekId}_${dayName}` -> blob: URL
+const revokeGroupThumbFor = (weekId, dayName) => {
+  const tKey = `${dsPrefix()}thumb_${weekId}_${dayName}`;
+  const url = groupThumbUrlCache.get(tKey);
+  if (url) {
+    revokeBlobUrl(url);
+    groupThumbUrlCache.delete(tKey);
+  }
+};
+const clearGroupThumbCache = () => {
+  for (const url of groupThumbUrlCache.values()) revokeBlobUrl(url);
+  groupThumbUrlCache.clear();
 };
 
 /* ─── Off-screen thumbnail eviction (round-2 improvement 4) ───
@@ -322,7 +343,7 @@ export const deleteEvent = async (id) => {
   await del(eventGridKey(id));
   const all = await keys();
   await Promise.all(all.filter((k) => typeof k === 'string' && k.startsWith(`sb_ev_${id}__`)).map((k) => del(k)));
-  for (const [cacheKey] of eventImgUrlCache) if (cacheKey.startsWith(`${id}|`)) { URL.revokeObjectURL(eventImgUrlCache.get(cacheKey)); eventImgUrlCache.delete(cacheKey); }
+  revokeEventCellImages(id);
 };
 export const defaultEventGrid = () => ({
   v: 1,
@@ -334,14 +355,136 @@ export const getEventGrid = async (eventId) => {
   return g && Array.isArray(g.cols) && Array.isArray(g.rows) ? g : defaultEventGrid();
 };
 export const saveEventGrid = async (eventId, grid) => {
-  await set(eventGridKey(eventId), grid);
+  // Record the latest grid first: if this write is still in flight (or
+  // fails) when the page unloads, the unload stash below still has it.
+  pendingEventGrids.set(eventId, grid);
+  const t = eventSaveTimers.get(eventId);
+  if (t != null) { clearTimeout(t); eventSaveTimers.delete(eventId); }
+  // L5: a failed grid save used to vanish silently (fire-and-forget,
+  // no catch) — the cell showed the new content but it never persisted.
+  // Record failures and notify listeners, the way week-doc saves do
+  // (scan fix #3); a later successful save clears the failure.
+  try {
+    await set(eventGridKey(eventId), grid);
+    // A newer grid may have been recorded while this write was in flight;
+    // only clear the entry this write actually persisted.
+    if (pendingEventGrids.get(eventId) === grid) pendingEventGrids.delete(eventId);
+    const st = eventSaveState.get(eventId);
+    if (st?.failed) { st.failed = false; notifyEventSaveStatus(); }
+  } catch (e) {
+    console.warn('event grid save failed:', e);
+    let st = eventSaveState.get(eventId);
+    if (!st) { st = { failed: false }; eventSaveState.set(eventId, st); }
+    if (!st.failed) { st.failed = true; notifyEventSaveStatus(); }
+  }
+};
+const eventSaveState = new Map(); // eventId -> { failed: bool }
+const eventSaveStatusListeners = new Set();
+const notifyEventSaveStatus = () => {
+  const failed = [...eventSaveState.entries()].filter(([, st]) => st.failed).map(([id]) => id);
+  for (const fn of eventSaveStatusListeners) {
+    try { fn(failed); } catch { /* a listener must not break the save path */ }
+  }
+};
+/** Subscribe to event-grid save failures; fn receives the failed event ids (empty = recovered). Returns an unsubscribe. */
+export const onEventSaveStatus = (fn) => {
+  eventSaveStatusListeners.add(fn);
+  return () => { eventSaveStatusListeners.delete(fn); };
+};
+export const getFailedEventSaves = () => [...eventSaveState.entries()].filter(([, st]) => st.failed).map(([id]) => id);
+/* ─── Event grid saves (M2) ───
+ * Text edits in an event cell used to live only in EventGrid's local
+ * state until blur/Enter/Escape, and saveEventGrid was fire-and-forget
+ * with no unload protection — closing the window mid-edit lost the
+ * text silently. This mirrors the week-doc save discipline (perf 3):
+ * text edits debounce-save while typing, and the latest grid of every
+ * event with a pending write is stashed to localStorage (synchronous)
+ * on beforeunload / visibilitychange and replayed into IndexedDB on
+ * the next initStorage. */
+const EVENT_SAVE_DEBOUNCE_MS = 500;
+const eventSaveTimers = new Map(); // eventId -> timeout id
+const pendingEventGrids = new Map(); // eventId -> latest grid awaiting write
+/** Debounced event-grid save for text typing: writes once, 500ms after the last keystroke. */
+export const scheduleEventGridSave = (eventId, grid) => {
+  pendingEventGrids.set(eventId, grid);
+  const prev = eventSaveTimers.get(eventId);
+  if (prev != null) clearTimeout(prev);
+  eventSaveTimers.set(eventId, setTimeout(() => {
+    eventSaveTimers.delete(eventId);
+    saveEventGrid(eventId, grid).catch(() => {});
+  }, EVENT_SAVE_DEBOUNCE_MS));
+};
+const PENDING_EVENT_SAVES_KEY = 'sb_pending_event_saves';
+const stashPendingEventGridsSync = () => {
+  try {
+    if (typeof localStorage === 'undefined' || pendingEventGrids.size === 0) return;
+    const entries = {};
+    for (const [id, grid] of pendingEventGrids) entries[id] = grid;
+    localStorage.setItem(PENDING_EVENT_SAVES_KEY, JSON.stringify(entries));
+  } catch { /* best effort — the IndexedDB write below is the primary path */ }
+};
+const flushPendingEventGridsSync = () => {
+  stashPendingEventGridsSync();
+  for (const [id, grid] of pendingEventGrids) {
+    set(eventGridKey(id), grid).catch(() => {});
+  }
+};
+/** Replay the unload stash into IndexedDB (runs in initStorage, before
+ *  any grid is read). The key is removed only after a successful
+ *  replay, so a failure retries next load. */
+const replayPendingEventGrids = async () => {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const raw = localStorage.getItem(PENDING_EVENT_SAVES_KEY);
+    if (!raw) return;
+    let entries;
+    try {
+      entries = JSON.parse(raw);
+    } catch {
+      localStorage.removeItem(PENDING_EVENT_SAVES_KEY);
+      return;
+    }
+    for (const [id, grid] of Object.entries(entries)) {
+      if (grid && Array.isArray(grid.cols) && Array.isArray(grid.rows)) await set(eventGridKey(id), grid);
+    }
+    localStorage.removeItem(PENDING_EVENT_SAVES_KEY);
+  } catch (e) {
+    console.warn('pending event-save replay failed:', e);
+  }
+};
+let eventSaveFlushRegistered = false;
+const setupEventSaveFlush = () => {
+  if (eventSaveFlushRegistered || typeof window === 'undefined' || typeof document === 'undefined') return;
+  eventSaveFlushRegistered = true;
+  window.addEventListener('beforeunload', flushPendingEventGridsSync);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushPendingEventGridsSync();
+  });
 };
 const eventImgUrlCache = new Map(); // `${eventId}|${rowId}|${colId}` -> blob: URL
+/** Revoke every cached picture URL of one event and drop the entries.
+ *  EventGrid calls this on unmount so reopening the event re-reads the
+ *  Blobs instead of reusing a revoked URL (L4); deleteEvent uses it too. */
+export const revokeEventCellImages = (eventId) => {
+  for (const [cacheKey, url] of eventImgUrlCache) {
+    if (cacheKey.startsWith(`${eventId}|`)) {
+      try { URL.revokeObjectURL(url); } catch { /* already revoked */ }
+      eventImgUrlCache.delete(cacheKey);
+    }
+  }
+};
 export const setEventCellImage = async (eventId, rowId, colId, file) => {
+  // L6: same as setStoredImg — a 0-byte file is not a picture.
+  if (file instanceof Blob && file.size === 0) throw new Error('Empty image file: the file has no data.');
   const key = eventImgKey(eventId, rowId, colId);
   await set(key, file);
+  const cacheKey = `${eventId}|${rowId}|${colId}`;
+  // L4: a re-drop used to orphan the previous object URL — revoke it
+  // before the cache entry is overwritten.
+  const prev = eventImgUrlCache.get(cacheKey);
+  if (prev) revokeBlobUrl(prev);
   const url = URL.createObjectURL(file);
-  eventImgUrlCache.set(`${eventId}|${rowId}|${colId}`, url);
+  eventImgUrlCache.set(cacheKey, url);
   return url;
 };
 export const getEventCellImage = async (eventId, rowId, colId) => {
@@ -957,8 +1100,12 @@ export const initStorage = async (onProgress) => {
   // may hold different pictures under the same cell, so drop the cache.
   for (const url of eventImgUrlCache.values()) URL.revokeObjectURL(url);
   eventImgUrlCache.clear();
+  // M1: same treatment for the cross-year thumbnail cache.
+  clearGroupThumbCache();
   setupWeekSaveFlush(); // perf 3: a pending debounced save must survive a reload
   await replayPendingWeekSaves(); // perf 3: apply any unload stash first
+  setupEventSaveFlush(); // M2: same unload protection for event grids
+  await replayPendingEventGrids(); // M2: apply any event unload stash first
   // 0. Dataset registry (global keys, never namespaced). First run with
   //    datasets: index the existing database to Nifty 50 / 2026 by moving
   //    every legacy flat key (sb_img_*, sb_extra_weeks, …) under that
@@ -967,9 +1114,16 @@ export const initStorage = async (onProgress) => {
   const savedCurrent = await get('sb_current_dataset');
   if (!savedDatasets) {
     const preKeys = await keys();
+    // Global keys are never namespaced under a dataset: the groups and
+    // events registries and the event grids live outside every dataset.
+    // (They postdate this migration; without the exclusion a reload
+    // with a missing registry would move an event grid under the
+    // default dataset's prefix, where getEventGrid would never find
+    // it — including a grid just replayed from the unload stash.)
     const legacyKeys = preKeys.filter(k =>
       typeof k === 'string' && k.startsWith('sb_') && !k.startsWith('sb_ds_') &&
-      k !== 'sb_datasets' && k !== 'sb_current_dataset');
+      k !== 'sb_datasets' && k !== 'sb_current_dataset' &&
+      k !== 'sb_groups' && k !== 'sb_events' && !k.startsWith('sb_ev_'));
     const datasets = [DEFAULT_DATASET];
     if (legacyKeys.length > 0) {
       const target = dsPrefix(DEFAULT_DATASET.id);
@@ -1221,7 +1375,6 @@ export const getStoredImg = (weekId, dayName) => {
  *  IndexedDB by full key and caches the object URL per key. Falls
  *  back to the full-res image when no thumb exists yet.
  */
-const groupThumbUrlCache = new Map();
 export const getStoredThumbFor = async (datasetId, weekId, dayName) => {
   const tKey = `sb_ds_${datasetId}__thumb_${weekId}_${dayName}`;
   if (groupThumbUrlCache.has(tKey)) return groupThumbUrlCache.get(tKey);
@@ -1506,6 +1659,7 @@ export const setStoredImg = async (weekId, dayName, val) => {
     mediumLru.delete(kMed); // perf 2: the deleted medium is no longer cached
     memCache.delete(kMeta);
     thumbKnown.delete(kThumb); // round-2 improvement 4
+    revokeGroupThumbFor(weekId, dayName); // M1: the group / All-years view must not keep showing the deleted chart
     cancelThumbEviction(weekId, dayName);
     scheduleWeekSave(weekId); // image meta lives in the week document now
     // Awaited: the old fire-and-forget dels could still be in flight when
@@ -1523,6 +1677,11 @@ export const setStoredImg = async (weekId, dayName, val) => {
     : (typeof val === 'string' && val.startsWith('data:image') ? dataURLtoBlob(val) : null);
   if (!blob) return null;
 
+  // L6: a 0-byte file is not a picture — storing it used to poison the
+  // database (every later backup containing it failed to import). Reject
+  // it before anything is mutated, so the callers' failure alerts fire.
+  if (blob.size === 0) throw new Error('Empty image file: the file has no data.');
+
   // A new upload for this cell invalidates any earlier upload still
   // deriving for it (scan fix #1): its post-await writes must not land.
   const epoch = bumpImgEpoch(weekId, dayName);
@@ -1532,6 +1691,7 @@ export const setStoredImg = async (weekId, dayName, val) => {
   // visible row, is revoked here — a fresh URL is made lazily from the
   // new blob on the next getStoredThumb (perf step 7).
   revokeThumbUrl(weekId, dayName);
+  revokeGroupThumbFor(weekId, dayName); // M1: same for the cross-year thumbnail cache
   revokeBlobUrl(memCache.get(kMed));
   memCache.delete(kMed);
   const displayUrl = URL.createObjectURL(blob);
@@ -1817,6 +1977,7 @@ export const deleteWeekData = async (weekId) => {
     memCache.delete(thumbKey(weekId, dayName));
     dels.push(del(thumbKey(weekId, dayName)));
     thumbKnown.delete(thumbKey(weekId, dayName)); // round-2 improvement 4
+    revokeGroupThumbFor(weekId, dayName); // M1: the group / All-years view must not keep showing the deleted chart
     cancelThumbEviction(weekId, dayName);
     revokeBlobUrl(memCache.get(medKey(weekId, dayName)));
     memCache.delete(medKey(weekId, dayName));
@@ -2032,7 +2193,9 @@ const plainTextFromHtml = (html) =>
  * empty), and weeks that hold no metadata yet (a fresh empty week)
  * are included from the dataset's extra_weeks list — otherwise the
  * All-years view would hide a week the moment it is added. Returns:
- *   [{ dataset, datasetId, weekId, label, days: [{ day, tags, date, hasChart }] }]
+ *   [{ dataset, datasetId, weekId, label, days: [{ day, tags, date, hasChart, notes, remarks }] }]
+ * The notes/remarks fields (lowercased plain text) are what scanGroupCounts
+ * buckets on (L8); the All-years/group views ignore them.
  */
 export const scanDays = async ({ index = null, parsed = null } = {}) => {
   const allKeys = await keys();
@@ -2072,6 +2235,8 @@ export const scanDays = async ({ index = null, parsed = null } = {}) => {
         tags: Array.isArray(d.tags) ? d.tags : [],
         date: typeof d.date === 'string' ? d.date : '',
         hasChart: d.meta != null,
+        notes: dayEntry.notes,
+        remarks: dayEntry.remarks,
       });
     }
     if (entry.days.length > 0) byWeek.set(`${datasetId}|${weekId}`, entry);
@@ -2093,13 +2258,13 @@ export const scanDays = async ({ index = null, parsed = null } = {}) => {
           datasetId: ds.id,
           weekId: w.id,
           label: lbl,
-          days: DAYS.map((day) => ({ day, tags: [], date: '', hasChart: false })),
+          days: DAYS.map((day) => ({ day, tags: [], date: '', hasChart: false, notes: '', remarks: '' })),
         });
       }
     }
     for (const entry of byWeek.values()) {
       const seen = new Map(entry.days.map((d) => [d.day, d]));
-      entry.days = DAYS.map((day) => seen.get(day) ?? { day, tags: [], date: '', hasChart: false });
+      entry.days = DAYS.map((day) => seen.get(day) ?? { day, tags: [], date: '', hasChart: false, notes: '', remarks: '' });
     }
   }
   const weeks = [...byWeek.values()];
@@ -2112,6 +2277,36 @@ export const scanDays = async ({ index = null, parsed = null } = {}) => {
 
 /** Group membership: every day in every dataset matching a saved query. */
 export const scanGroupMatches = (parsed) => scanDays({ parsed });
+
+/**
+ * Match counts for every group, from a single database scan (L8).
+ * The dropdown used to run one full scan per group; this scans once
+ * and buckets each day against every group's query, with exactly the
+ * same dayMatchesQuery the per-group scans use. A day with no tags,
+ * notes or remarks never matches a non-empty query, and an empty query
+ * (parsed null) matches every day — so the counts are identical to
+ * running scanGroupMatches once per group.
+ *   scanGroupCounts(groups) → { [groupId]: dayCount }
+ */
+export const scanGroupCounts = async (groups) => {
+  const weeks = await scanDays({ parsed: null });
+  const parsed = groups.map((g) => parseSearchQuery(g.query));
+  const counts = {};
+  for (const g of groups) counts[g.id] = 0;
+  for (const w of weeks) {
+    for (const d of w.days) {
+      const dayEntry = {
+        tags: d.tags.map((t) => String(t).toLowerCase()),
+        notes: d.notes ?? '',
+        remarks: d.remarks ?? '',
+      };
+      for (let i = 0; i < groups.length; i++) {
+        if (dayMatchesQuery(parsed[i], dayEntry)) counts[groups[i].id] += 1;
+      }
+    }
+  }
+  return counts;
+};
 
 /* ─── Export / Import helpers ─── */
 
@@ -2269,7 +2464,7 @@ export const importDatabase = async (input, onProgress) => {
   } else {
     throw new Error('Invalid backup input: expected a backup file or JSON text');
   }
-  const { otherEntries, imageBlobs, importTargetId, wipeAll, wipePrefix } = parsed;
+  const { otherEntries, imageBlobs, importTargetId, wipeAll, wipePrefix, skippedEmptyImages = [] } = parsed;
   // The write phase below iterates imageEntries and looks each Blob up
   // in imageBlobs by key, as before (imageEntries used to carry the
   // data-URL strings; it now carries the decoded Blobs' keys).
@@ -2313,6 +2508,9 @@ export const importDatabase = async (input, onProgress) => {
 
     // Re-initialize: warms the memory cache and regenerates any missing thumbnails
     await initStorage(onProgress);
+    // L6: report the skipped 0-byte images so the UI can warn the user
+    // (the import itself succeeded).
+    return { skippedEmptyImages };
   } catch (err) {
     err.wiped = true;
     throw err;

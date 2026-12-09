@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { getEventCellImage, getEventGrid, saveEventGrid, setEventCellImage } from '../data/storage.js';
+import { getEventCellImage, getEventGrid, saveEventGrid, scheduleEventGridSave, revokeEventCellImages, setEventCellImage, onEventSaveStatus, getFailedEventSaves } from '../data/storage.js';
 
 /* ── Event grid ──
    The freeform grid for one event: plain boxes, no names, no day
@@ -34,8 +34,10 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   const [menu, setMenu] = useState(null); // { x, y, rowId, colId }
   const [dragOver, setDragOver] = useState(null); // `${rowId}|${colId}`
   const [imgUrls, setImgUrls] = useState({});
+  const [saveFailed, setSaveFailed] = useState(false);
   const gridRef = useRef(null);
   gridRef.current = grid;
+  const resizeCleanupRef = useRef(null); // L7: active resize-drag listener cleanup
 
   useImperativeHandle(ref, () => ({
     addRow() {
@@ -56,6 +58,25 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     setImgUrls({});
     getEventGrid(event.id).then((g) => { if (!cancelled) setGrid(g); });
     return () => { cancelled = true; };
+  }, [event.id]);
+
+  // L4: leaving the event frees its picture URLs (the module cache is
+  // cleared too, so reopening the event re-reads the Blobs instead of
+  // reusing a revoked URL).
+  useEffect(() => () => revokeEventCellImages(event.id), [event.id]);
+
+  // L7: a resize drag interrupted by pointercancel (or an unmount
+  // mid-drag) used to leave its window listeners attached, so later
+  // pointer moves kept resizing. The cancel listener and this cleanup
+  // remove them.
+  useEffect(() => () => { resizeCleanupRef.current?.(); }, []);
+
+  // L5: surface a failed grid save in the header, like the week-doc
+  // "Save failed" indicator — the cell already shows the new content,
+  // so without this a failed write looks saved.
+  useEffect(() => {
+    setSaveFailed(getFailedEventSaves().includes(event.id));
+    return onEventSaveStatus((failed) => setSaveFailed(failed.includes(event.id)));
   }, [event.id]);
 
   // Load the stored picture for every image cell that has none yet.
@@ -126,12 +147,23 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       });
     };
     const onUp = () => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
+      removeListeners();
       if (moved && gridRef.current) saveEventGrid(event.id, gridRef.current);
     };
+    const onCancel = () => {
+      removeListeners();
+      if (moved && gridRef.current) saveEventGrid(event.id, gridRef.current);
+    };
+    const removeListeners = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      if (resizeCleanupRef.current === removeListeners) resizeCleanupRef.current = null;
+    };
+    resizeCleanupRef.current = removeListeners;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
   };
 
   const onCellContextMenu = (e, rowId, colId) => {
@@ -149,7 +181,16 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     setDragOver(null);
     const file = [...(e.dataTransfer.files ?? [])].find((f) => f.type.startsWith('image/'));
     if (!file) return;
-    const url = await setEventCellImage(event.id, rowId, colId, file);
+    // L6: a failed drop used to be an unhandled rejection and the cell
+    // just stayed empty. Say so (covers the empty-file rejection too).
+    let url;
+    try {
+      url = await setEventCellImage(event.id, rowId, colId, file);
+    } catch (err) {
+      console.warn('Event picture drop failed:', err);
+      alert('Could not save the picture. Please try again.');
+      return;
+    }
     setImgUrls((prev) => ({ ...prev, [`${rowId}|${colId}`]: url }));
     const g = gridRef.current;
     if (g) update(setCellIn(g, rowId, colId, { t: 'image' }));
@@ -169,6 +210,9 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         <span className="text-white/50 text-[12px]">
           {grid ? `${grid.rows.length} rows · ${grid.cols.length} columns` : 'Loading…'}
         </span>
+        {saveFailed && (
+          <span data-testid="event-save-failed" className="text-[#ef4444] text-[12px] font-bold">Save failed</span>
+        )}
       </div>
       {grid === null ? (
         <div className="py-16 text-center text-on-surface-variant font-label-md text-label-md">Loading event…</div>
@@ -201,7 +245,13 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
                           value={cell?.t === 'text' ? cell.v : ''}
                           onChange={(e) => {
                             const v = e.target.value;
-                            setGrid((prev) => (prev ? setCellIn(prev, row.id, col.id, v === '' ? undefined : { t: 'text', v }) : prev));
+                            // M2: save while typing (debounced in storage),
+                            // not only on blur — closing the window
+                            // mid-edit used to lose the un-blurred text.
+                            const next = gridRef.current ? setCellIn(gridRef.current, row.id, col.id, v === '' ? undefined : { t: 'text', v }) : null;
+                            if (!next) return;
+                            setGrid(next);
+                            scheduleEventGridSave(event.id, next);
                           }}
                           onBlur={() => { setEditing(null); if (gridRef.current) saveEventGrid(event.id, gridRef.current); }}
                           onKeyDown={(e) => {

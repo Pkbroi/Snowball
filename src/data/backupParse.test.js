@@ -105,11 +105,17 @@ describe('parseBackup', () => {
     await expect(parseBackup(json, OPTS)).rejects.toThrow('mixes data from multiple');
   });
 
-  it('rejects a corrupt image (bad base64) and an empty image', async () => {
+  it('rejects a corrupt image (bad base64) but skips an empty image (L6)', async () => {
     const bad = JSON.stringify([['sb_datasets', [CURRENT]], [`${P}img_w1_Monday`, 'data:image/png;base64,!!!not-base64!!!']]);
     await expect(parseBackup(bad, OPTS)).rejects.toThrow('is corrupted (bad base64 data)');
+    // A 0-byte image used to fail the whole import; now it is skipped
+    // (the cell keeps its metadata but no picture) and reported.
     const empty = JSON.stringify([['sb_datasets', [CURRENT]], [`${P}img_w1_Monday`, 'data:image/png;base64,']]);
-    await expect(parseBackup(empty, OPTS)).rejects.toThrow('is empty');
+    const out = await parseBackup(empty, OPTS);
+    expect(out.imageBlobs.has(`${P}img_w1_Monday`)).toBe(false);
+    expect(out.skippedEmptyImages).toEqual([`${P}img_w1_Monday`]);
+    // And the entry is dropped entirely — not stored as a metadata row.
+    expect(out.otherEntries.some(([k]) => k === `${P}img_w1_Monday`)).toBe(false);
   });
 
   it('skips thumbnails (they are regenerated after import)', async () => {

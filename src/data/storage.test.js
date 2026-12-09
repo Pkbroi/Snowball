@@ -88,6 +88,18 @@ describe('Storage utility (Image quality — regression tests)', () => {
     expect(full).toBeTruthy();
     expect(full).not.toBe(storage.getStoredThumb('week-q', 'Tuesday'));
   });
+
+  it('setStoredImg rejects a 0-byte file instead of storing it (L6)', async () => {
+    const storage = await import('./storage');
+    const empty = new File([], 'empty.png', { type: 'image/png' });
+    await expect(storage.setStoredImg('week-q', 'Monday', empty)).rejects.toThrow('Empty image file');
+    // Nothing was stored and nothing was mutated for the cell.
+    expect(storage.getStoredImg('week-q', 'Monday')).toBeNull();
+    const { get } = await import('idb-keyval');
+    expect(await get('sb_ds_nifty-50_2026__img_week-q_Monday')).toBeUndefined();
+    // An empty data-URL string is rejected the same way.
+    await expect(storage.setStoredImg('week-q', 'Monday', 'data:image/png;base64,')).rejects.toThrow('Empty image file');
+  });
 });
 
 describe('Storage utility (Three-tier images + metadata)', () => {
@@ -373,7 +385,7 @@ describe('Import validation (bug fix: corrupt backup must not wipe the database)
     expect(storage.getCurrentDataset().id).toBe('nifty-50_2026');
   });
 
-  it('empty image payload throws before wiping', async () => {
+  it('empty image payload is skipped and reported, and the rest imports (L6)', async () => {
     const storage = await import('./storage');
     storage.setTags('week-1', 'Monday', ['KeepMe']);
     await storage.flushAllWeekDocs();
@@ -382,8 +394,12 @@ describe('Import validation (bug fix: corrupt backup must not wipe the database)
       ['sb_current_dataset', 'nifty-50_2026'],
       ['sb_ds_nifty-50_2026__img_week-9_Monday', 'data:image/png;base64,'],
     ]);
-    await expect(storage.importDatabase(empty)).rejects.toThrow(/empty.*Nothing was changed/);
-    expect(storage.getTags('week-1', 'Monday')).toEqual(['KeepMe']);
+    // L6: a 0-byte image no longer fails the whole import — it is
+    // skipped and reported, and the rest of the backup still lands.
+    const result = await storage.importDatabase(empty);
+    expect(result.skippedEmptyImages).toEqual(['sb_ds_nifty-50_2026__img_week-9_Monday']);
+    const { get } = await import('idb-keyval');
+    expect(await get('sb_ds_nifty-50_2026__img_week-9_Monday')).toBeUndefined();
   });
 
   it('non-iterable backup element throws a friendly error before wiping', async () => {

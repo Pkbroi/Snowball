@@ -16,7 +16,7 @@ import {
   getExtraWeeks, setExtraWeeks, deleteWeekData,
   exportDatabase, importDatabase, formatDatabase, deleteDataset, deleteIndex, getTradeDate,
   getDatasets, getCurrentDataset, createDataset, switchDataset, datasetIdFor, datasetLabel,
-  getGroups, createGroup, deleteGroup, renameGroup, scanGroupMatches, scanDays, getStoredThumbFor,
+  getGroups, createGroup, deleteGroup, renameGroup, scanGroupMatches, scanGroupCounts, scanDays, getStoredThumbFor,
   getEvents, createEvent, deleteEvent, renameEvent,
   subscribeThumbs, resolveMediumAsync, getSearchIndex, flushWeekDoc, normalizeRichTextHtml,
   hasStoredThumb, hasThumbBlob, loadThumb, scheduleThumbEviction, cancelThumbEviction,
@@ -24,6 +24,7 @@ import {
 } from '../data/storage.js';
 import EventGrid from './EventGrid.jsx';
 import { scoreParamMap, scoreVerdict } from '../data/rules.js';
+import { idxSlug } from '../utils/slug.js';
 
 /* ── Evaluation report face ──
    The back of a day cell in Evaluation view: the day's total score,
@@ -692,6 +693,15 @@ function SettingsModal({ onClose }) {
           done,
           total,
         }));
+      }).then((result) => {
+        // L6: a backup with 0-byte images still imports; warn about the
+        // skipped pictures before the reload (the cells keep their
+        // metadata but no picture — re-upload the originals).
+        const skipped = result?.skippedEmptyImages ?? [];
+        if (skipped.length > 0) {
+          const shown = skipped.slice(0, 3).join('\n');
+          alert(`Import finished, but ${skipped.length} empty image${skipped.length === 1 ? ' was' : 's were'} skipped (0-byte files are not valid pictures):\n${shown}${skipped.length > 3 ? `\n…and ${skipped.length - 3} more` : ''}`);
+        }
       });
 
       setOp(s => ({ ...s, step: 'Finishing up…' }));
@@ -1208,8 +1218,6 @@ function CrossYearView({ testid, title, subtitle, totalText, emptyText, weeks, o
    year) and "Evaluations". EVENTS lists the event grids. Each
    section ends with its own New option, inside the same dropdown —
    there is no sidebar taking margin space. */
-const idxSlug = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-
 function DatasetMenu({ datasets, currentDataset, allYears, viewMode, activeEventId, events, onOpenDataset, onOpenAllYears, onOpenEvaluations, onOpenEvent, onNewIndex, onNewEvent }) {
   const [open, setOpen] = useState(false);
   const indices = [...new Set(datasets.map((d) => d.index))];
@@ -1240,7 +1248,7 @@ function DatasetMenu({ datasets, currentDataset, allYears, viewMode, activeEvent
       </button>
       {open && (
         <>
-          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          <div data-testid="dataset-menu-backdrop" className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
           <div
             data-testid="dataset-menu"
             className="absolute left-0 top-[calc(100%+8px)] z-50 w-[300px] max-h-[70vh] overflow-y-auto custom-scrollbar rounded-lg border border-[#424242] bg-[#212121] shadow-2xl py-2 px-1"
@@ -1733,14 +1741,41 @@ export default function WeeklyJournal() {
   }, [closeEvent, handleSwitchDataset]);
   const openAllYearsFromMenu = useCallback(async (index) => {
     closeEvent();
+    clearGroup(); // L2: picking All leaves any active group behind
     const years = datasets.filter((d) => d.index === index).map((d) => d.year);
     const targetId = datasetIdFor(index, Math.max(...years));
-    await switchDataset(targetId);
-    setDatasets(getDatasets());
-    setCurrentDataset(getCurrentDataset());
-    setAllTrades([...trades, ...getExtraWeeks()]);
+    // L3: this used to call switchDataset directly, bypassing
+    // handleSwitchDataset's cleanup — no date-filter clear, no
+    // scroll-restore cancel, no switching guard, and no same-dataset
+    // early return, so picking All for the index already open triggered
+    // a full initStorage reload. Replicate that cleanup here. The
+    // search is deliberately NOT cleared (unlike a dataset switch):
+    // it is the All-years view's query.
+    if (targetId === getCurrentDataset().id) {
+      if (!switchingDataset) setAllYears(true);
+      return;
+    }
+    if (switchingDataset) return;
+    setSwitchingDataset(true);
+    try {
+      await switchDataset(targetId);
+      setDatasets(getDatasets());
+      setCurrentDataset(getCurrentDataset());
+      setAllTrades([...trades, ...getExtraWeeks()]);
+      setDateFilter(null);
+      sessionStorage.removeItem('sb_date_filter');
+      sessionStorage.removeItem('sb_last_week_id');
+      sessionStorage.removeItem('sb_last_day');
+      sessionStorage.removeItem('sb_scroll_top');
+      sessionStorage.removeItem('sb_scroll_left');
+      restoreEpochRef.current++;
+      isRestoringRef.current = false;
+      scrollContainerRef.current?.scrollTo({ top: 0, left: 0 });
+    } finally {
+      setSwitchingDataset(false);
+    }
     setAllYears(true);
-  }, [closeEvent, datasets, trades]);
+  }, [closeEvent, clearGroup, datasets, trades, switchingDataset]);
   const openEvaluationsFromMenu = useCallback((index) => {
     closeEvent();
     const years = datasets.filter((d) => d.index === index).map((d) => d.year);
@@ -1768,19 +1803,12 @@ export default function WeeklyJournal() {
     return () => { cancelled = true; };
   }, [allYears, activeGroupId, currentDataset.index, search, allTrades]);
   // Match counts for the dropdown — scanned when it opens, so the list
-  // shows how many days each group holds across all years.
+  // shows how many days each group holds across all years. One scan
+  // bucketed over all groups (L8), not one scan per group.
   useEffect(() => {
     if (!groupsOpen) return;
     let cancelled = false;
-    (async () => {
-      const counts = {};
-      for (const g of groups) {
-        const m = await scanGroupMatches(parseSearchQuery(g.query));
-        if (cancelled) return;
-        counts[g.id] = m.reduce((n, w) => n + w.days.length, 0);
-      }
-      if (!cancelled) setGroupCounts(counts);
-    })();
+    scanGroupCounts(groups).then((c) => { if (!cancelled) setGroupCounts(c); });
     return () => { cancelled = true; };
   }, [groupsOpen, groups]);
   const saveNewGroup = useCallback(async () => {
@@ -1789,6 +1817,7 @@ export default function WeeklyJournal() {
     setShowNewGroup(false);
     setNewGroupName('');
     setNewGroupQuery('');
+    setAllYears(false); // L2: activating a group leaves All-years behind
     setActiveGroupId(g.id);
     setGroupsOpen(false);
   }, [newGroupName, newGroupQuery, refreshGroups]);
@@ -1810,6 +1839,11 @@ export default function WeeklyJournal() {
   const openGroupCell = useCallback(async (week, dayEntry) => {
     if (week.datasetId !== currentDataset.id) {
       await handleSwitchDataset(week.datasetId);
+      // L9: a second switch may have landed while this one was in
+      // flight (double-clicking a group cell during a switch). If the
+      // current dataset is no longer the cell's, navigating would open
+      // the detail page in the wrong dataset ("Trade not found") — bail.
+      if (getCurrentDataset().id !== week.datasetId) return;
     }
     const fullImg = await getStoredImgAsync(week.weekId, dayEntry.day).catch(() => null);
     sessionStorage.setItem('sb_last_week_id', week.weekId);
@@ -1999,11 +2033,16 @@ export default function WeeklyJournal() {
     // dataset switch, bug 9) so the new row is visible.
     clearSearch();
 
+    // L1: same as the search — a new empty week can never match the
+    // active group, so adding a week while a group is open used to
+    // silently show nothing. Clear the group so the new row is visible.
+    clearGroup();
+
     // Scroll the new row into view
     setTimeout(() => {
       gridBottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }, 80);
-  }, [clearSearch]);
+  }, [clearSearch, clearGroup]);
 
   /* ── Insert a row above / below a given row ── */
   const insertRow = useCallback(async (weekId, position) => {
@@ -2099,13 +2138,15 @@ export default function WeeklyJournal() {
       const t = e.target;
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
 
-      // Ctrl+N — add new row
+      // Ctrl+N — add new row (an event row in event mode, M3: the
+      // shortcut used to add a journal week even with an event open)
       if (e.key.toLowerCase() === 'n') {
         // Scan fix #23: holding Ctrl+N used to add a week per key
         // repeat (a held key fires many keydowns). One press, one row.
         if (e.repeat) return;
         e.preventDefault();
-        addRow();
+        if (eventMode) addEventRow();
+        else addRow();
         return;
       }
 
@@ -2125,7 +2166,7 @@ export default function WeeklyJournal() {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [addRow, zoomIn, zoomOut]);
+  }, [addRow, addEventRow, eventMode, zoomIn, zoomOut]);
 
   /* ── Ctrl+Wheel to Zoom ── */
   useEffect(() => {
@@ -2368,7 +2409,7 @@ export default function WeeklyJournal() {
                   value={allYears ? '__all__' : currentDataset.year}
                   disabled={switchingDataset}
                   onChange={(e) => {
-                    if (e.target.value === '__all__') { setAllYears(true); return; }
+                    if (e.target.value === '__all__') { clearGroup(); setAllYears(true); return; }
                     setAllYears(false);
                     handleSwitchDataset(datasetIdFor(currentDataset.index, Number(e.target.value)));
                   }}
@@ -2427,7 +2468,7 @@ export default function WeeklyJournal() {
                           <>
                             <button
                               data-testid={`group-item-${g.id}`}
-                              onClick={() => { setActiveGroupId(g.id); setGroupsOpen(false); }}
+                              onClick={() => { setAllYears(false); setActiveGroupId(g.id); setGroupsOpen(false); }}
                               className={`flex-1 min-w-0 flex items-center gap-2 px-2 py-2 text-left text-[13px] font-bold ${g.id === activeGroupId ? 'text-white' : 'text-white/80'}`}
                             >
                               {g.id === activeGroupId && <span className="shrink-0">✓</span>}
