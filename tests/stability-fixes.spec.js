@@ -84,8 +84,10 @@ test.describe('Stability fixes (2026-12-10)', () => {
     await page.keyboard.press('Control+n');
     await expect(page.locator('[data-testid^="event-row-"]')).toHaveCount(3);
     // No stray week in the journal: switch back and count week rows.
+    // The menu lists indices only — clicking the current index closes
+    // the event and lands back on the journal.
     await page.getByTestId('dataset-menu-btn').click();
-    await page.getByTestId('menu-year-nifty-50-2026').click();
+    await page.getByTestId('menu-index-nifty-50').click();
     await expect(page.getByTestId('event-grid')).toHaveCount(0);
     expect(await weekRows(page)).toBe(0);
   });
@@ -116,9 +118,9 @@ test.describe('Stability fixes (2026-12-10)', () => {
     await expect(page.getByTestId('groups-btn')).toHaveText('None');
   });
 
-  test('L3: opening All from the menu clears the date filter but keeps the search', async ({ page }) => {
+  test('L3: picking All from the year pill clears the date filter but keeps the search', async ({ page }) => {
     await seedOneGroup(page);
-    // A second year, so All actually switches datasets (2025 -> 2026).
+    // A second year, so All actually spans years (2025 -> all years).
     await page.evaluate(async () => {
       const s = await import('/src/data/storage.js');
       await s.createDataset('Nifty 50', 2025);
@@ -134,8 +136,8 @@ test.describe('Stability fixes (2026-12-10)', () => {
     // Type a search too — All-years keeps it as its query.
     await page.getByTestId('search-input').fill('gapup');
     await page.waitForTimeout(300);
-    await page.getByTestId('dataset-menu-btn').click();
-    await page.getByTestId('menu-all-nifty-50').click();
+    // All now comes from the year pill (the menu no longer lists it).
+    await page.getByTestId('dataset-year-select').selectOption('__all__');
     await expect(page.getByTestId('all-years-view')).toBeVisible();
     // Date filter cleared (the dot is gone); search kept.
     await expect(page.locator('button[title="Go to date filter"] span.bg-primary')).toHaveCount(0);
@@ -161,9 +163,10 @@ test.describe('Stability fixes (2026-12-10)', () => {
     expect(src).toMatch(/^blob:/);
     // Leaving the event unmounts the grid: the URL must be revoked,
     // so fetching it fails. Negative control: without the unmount
-    // cleanup the fetch still succeeds.
+    // cleanup the fetch still succeeds. The menu lists indices only —
+    // clicking the current index closes the event.
     await page.getByTestId('dataset-menu-btn').click();
-    await page.getByTestId('menu-year-nifty-50-2026').click();
+    await page.getByTestId('menu-index-nifty-50').click();
     await expect(page.getByTestId('event-grid')).toHaveCount(0);
     const ok = await page.evaluate(async (u) => {
       try { const r = await fetch(u); return r.ok; } catch { return false; }
@@ -266,7 +269,7 @@ test.describe('Stability fixes (2026-12-10)', () => {
     // Switch away and back with the helper: the old helper slug
     // "s&p-500" never matched the app's "s-p-500" menu rows, so the
     // switch back failed. Negative control: with the old helper the
-    // second switchToDataset times out finding menu-year-s-p-500-2026.
+    // second switchToDataset times out finding menu-index-s-p-500.
     await switchToDataset(page, 'Nifty 50', 2026);
     await expectCurrentIndex(page, 'Nifty 50');
     await switchToDataset(page, 'S&P 500', 2026);
@@ -344,9 +347,10 @@ test.describe('Stability fixes (2026-12-10)', () => {
       // flush fires it immediately and awaits it.
       s.setTags('week-2026', 'Monday', ['pending']);
     });
-    // Start a switch to 2025 from the menu; it stalls on the flush.
-    await page.getByTestId('dataset-menu-btn').click();
-    await page.getByTestId('menu-year-nifty-50-2025').click();
+    // Start a switch to 2025 from the year pill; it stalls on the flush.
+    // (The menu lists indices only now — a same-index year change
+    // comes from the year pill.)
+    await page.getByTestId('dataset-year-select').selectOption('2025');
     // While the switch is in flight, double-click the group cell.
     // Negative control: without the L9 bail, handleSwitchDataset
     // returns early on the switching guard and the cell navigates

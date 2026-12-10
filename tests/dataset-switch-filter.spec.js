@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { createDatasetViaMenu, switchToDataset, expectCurrentIndex } from './helpers/datasets.js';
+import { createDatasetViaMenu, switchToDataset, expectCurrentIndex, idxSlug } from './helpers/datasets.js';
 
 // Bug 9: switching datasets left stale filter state behind — the
 // pending search-debounce timer was never cancelled (so the typed
@@ -13,16 +13,18 @@ async function createBankNifty(page) {
 // Switch datasets in-page, without Playwright's actionability waits,
 // so the switch lands inside the search debounce window (100ms).
 // The menu button opens the dropdown; waitForSelector returns as soon
-// as React renders the year row, then the row is clicked directly.
-async function switchDatasetFast(page, index, year) {
-  const slug = index.toLowerCase().replace(/\s+/g, '-');
+// as React renders the index row, then the row is clicked directly.
+// The index click lands on the latest year (2026 here, in both
+// datasets), so no year-pill step is needed.
+async function switchDatasetFast(page, index) {
+  const slug = idxSlug(index);
   await page.evaluate(() => {
     document.querySelector('[data-testid="dataset-menu-btn"]').click();
   });
-  await page.waitForSelector(`[data-testid="menu-year-${slug}-${year}"]`, { timeout: 2000 });
-  await page.evaluate(({ slug, year }) => {
-    document.querySelector(`[data-testid="menu-year-${slug}-${year}"]`).click();
-  }, { slug, year });
+  await page.waitForSelector(`[data-testid="menu-index-${slug}"]`, { timeout: 2000 });
+  await page.evaluate(({ slug }) => {
+    document.querySelector(`[data-testid="menu-index-${slug}"]`).click();
+  }, { slug });
 }
 
 test.describe('Dataset switch clears filters (bug 9)', () => {
@@ -35,7 +37,7 @@ test.describe('Dataset switch clears filters (bug 9)', () => {
     // Type, then switch inside the 100ms debounce window: the pending
     // commit must be cancelled, not applied to Bank Nifty afterwards.
     await page.getByTestId('search-input').fill('gapup');
-    await switchDatasetFast(page, 'Bank Nifty', 2026);
+    await switchDatasetFast(page, 'Bank Nifty');
     await expectCurrentIndex(page, 'Bank Nifty');
     await page.waitForTimeout(300); // past the debounce window
     await expect(page.getByTestId('search-input')).toHaveValue('');

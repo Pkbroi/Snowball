@@ -26,18 +26,18 @@ export async function createDatasetViaMenu(page, index, year) {
   await page.getByTestId('add-dataset-submit').click();
 }
 
-// Open an index/year from the menu. The current index is always
-// expanded (the menu adds it on switch), and a created index is
-// expanded when it becomes current, so its year row is in the DOM —
-// except after a page reload, which re-expands only the current
-// index: expand it first in that case.
+// Open an index/year. The menu lists indices only — clicking one
+// switches to that index's latest year; the year then comes from the
+// year pill in the header.
 export async function switchToDataset(page, index, year) {
   await openMenu(page);
-  const yearRow = page.getByTestId(`menu-year-${idxSlug(index)}-${year}`);
-  if ((await yearRow.count()) === 0) {
-    await page.getByTestId(`menu-index-${idxSlug(index)}`).click();
+  await page.getByTestId(`menu-index-${idxSlug(index)}`).click();
+  await expectCurrentIndex(page, index);
+  const currentYear = await page.getByTestId('dataset-year-select').inputValue();
+  if (Number(currentYear) !== year) {
+    await page.getByTestId('dataset-year-select').selectOption(String(year));
+    await expect(page.getByTestId('dataset-year-select')).toHaveValue(String(year));
   }
-  await yearRow.click();
 }
 
 export async function expectCurrentIndex(page, index) {

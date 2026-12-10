@@ -76,14 +76,23 @@ test.describe('Events preview', () => {
     const menu = page.getByTestId('dataset-menu');
     await expect(menu).toContainText('INDICES');
     await expect(menu).toContainText('Nifty 50');
-    await expect(menu).toContainText('2026');
-    await expect(menu).toContainText('2025');
-    await expect(menu).toContainText('All');
-    await expect(menu).toContainText('Evaluations');
+    // Flat list only: no per-index expansion — no year rows, no All,
+    // no Evaluations in the menu. Years live in the year pill, the
+    // mode in the Charts/Evaluation toggle. (The event name "Budget
+    // Day 2026" contains a year, so check the removed row testids,
+    // not the menu text.)
+    await expect(page.locator('[data-testid^="menu-year-"]')).toHaveCount(0);
+    await expect(page.locator('[data-testid^="menu-all-"]')).toHaveCount(0);
+    await expect(page.locator('[data-testid^="menu-eval-"]')).toHaveCount(0);
+    await expect(menu).not.toContainText('All');
+    await expect(menu).not.toContainText('Evaluations');
     await expect(menu).toContainText('New index');
     await expect(menu).toContainText('EVENTS');
     await expect(menu).toContainText('Budget Day 2026');
     await expect(menu).toContainText('New event');
+    // The year pill still carries the years and All.
+    await expect(page.locator('select[data-testid="dataset-year-select"] option[value="__all__"]')).toHaveCount(1);
+    await expect(page.locator('select[data-testid="dataset-year-select"] option[value="2025"]')).toHaveCount(1);
     // The current index row is marked current.
     await expect(page.getByTestId('menu-index-nifty-50')).toHaveAttribute('aria-current', 'true');
     await page.screenshot({ path: `${OUT}/events-menu.png` });

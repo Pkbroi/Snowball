@@ -1,15 +1,18 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { getEventCellImage, getEventGrid, saveEventGrid, scheduleEventGridSave, revokeEventCellImages, setEventCellImage, onEventSaveStatus, getFailedEventSaves } from '../data/storage.js';
+import { getEventCellImage, getEventGrid, saveEventGrid, scheduleEventGridSave, revokeEventCellImages, setEventCellImage, deleteEventCellImage, deleteEventColumn, deleteEventRow, onEventSaveStatus, getFailedEventSaves } from '../data/storage.js';
 
 /* ── Event grid ──
    The freeform grid for one event: plain boxes, no names, no day
    headers, no Week/Remarks columns. Rows always span every column
    (the grid starts 7 columns wide, 2 rows tall). The header + button
    adds a row; right-click a cell to add a column to its left or
-   right; drag a grid line — the right edge of a cell, or the bottom
-   edge of a row — to resize that column or row; click a cell to type
-   text or numbers into it; drop a picture onto a cell to store it
-   there. Cell images are stored as original Blobs, never re-encoded.
+   right, or to delete the column / row the cell sits in (each delete
+   asks first); drag a grid line — the right edge of a cell, or the
+   bottom edge of a row — to resize that column or row; click a cell to type
+   text or numbers into it; drop a picture onto a cell, or click the
+   cell and paste one, to store it there; click a picture to select
+   it, then the × at its top-right to delete it (asks first). Cell
+   images are stored as original Blobs, never re-encoded.
    The search bar highlights matching text cells (same blue as search
    marking elsewhere). The grid owns its own state and persists each
    change; the parent only opens/closes the event. */
@@ -32,6 +35,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   const [grid, setGrid] = useState(null); // null = loading
   const [editing, setEditing] = useState(null); // { rowId, colId }
   const [menu, setMenu] = useState(null); // { x, y, rowId, colId }
+  const [selected, setSelected] = useState(null); // { rowId, colId } — a clicked picture cell, ready to delete
   const [dragOver, setDragOver] = useState(null); // `${rowId}|${colId}`
   const [imgUrls, setImgUrls] = useState({});
   const [saveFailed, setSaveFailed] = useState(false);
@@ -55,6 +59,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     setGrid(null);
     setEditing(null);
     setMenu(null);
+    setSelected(null);
     setImgUrls({});
     getEventGrid(event.id).then((g) => { if (!cancelled) setGrid(g); });
     return () => { cancelled = true; };
@@ -100,13 +105,17 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [grid, event.id]);
 
-  // Escape closes the context menu.
+  // Escape closes the context menu, and clears a selected picture.
   useEffect(() => {
-    if (!menu) return;
-    const fn = (e) => { if (e.key === 'Escape') setMenu(null); };
+    if (!menu && !selected) return;
+    const fn = (e) => {
+      if (e.key !== 'Escape') return;
+      setMenu(null);
+      setSelected(null);
+    };
     document.addEventListener('keydown', fn);
     return () => document.removeEventListener('keydown', fn);
-  }, [menu]);
+  }, [menu, selected]);
 
   const update = (next) => {
     setGrid(next);
@@ -123,6 +132,71 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     cols.splice(at, 0, { id: `c${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, w: 180 });
     setMenu(null);
     update({ ...g, cols });
+  };
+
+  // Delete the column / row the right-clicked cell sits in. Both ask
+  // first: a column or row holds every cell in it, pictures included.
+  const deleteColumn = async () => {
+    if (!menu) return;
+    const g = gridRef.current;
+    if (!g || g.cols.length <= 1) return;
+    if (!window.confirm('Delete this column? All cells in the column, including pictures, will be permanently deleted.')) return;
+    const { colId } = menu;
+    setMenu(null);
+    setSelected(null);
+    setGrid(await deleteEventColumn(event.id, g, colId));
+  };
+
+  const deleteRow = async () => {
+    if (!menu) return;
+    const g = gridRef.current;
+    if (!g || g.rows.length <= 1) return;
+    if (!window.confirm('Delete this row? All cells in the row, including pictures, will be permanently deleted.')) return;
+    const { rowId } = menu;
+    setMenu(null);
+    setSelected(null);
+    setGrid(await deleteEventRow(event.id, g, rowId));
+  };
+
+  // Delete the selected picture (the × on a selected picture cell).
+  // Asks first, like the column/row deletes.
+  const deletePicture = async (rowId, colId) => {
+    if (!window.confirm('Delete this picture?')) return;
+    await deleteEventCellImage(event.id, rowId, colId);
+    setImgUrls((prev) => {
+      const next = { ...prev };
+      delete next[`${rowId}|${colId}`];
+      return next;
+    });
+    setSelected(null);
+    const g = gridRef.current;
+    if (g) update(setCellIn(g, rowId, colId, undefined));
+  };
+
+  // Paste a picture into a cell: click the cell (it takes focus, or
+  // its text editor opens), then Ctrl+V. An image in the clipboard
+  // replaces the cell's content, like a drop does; anything else
+  // (plain text) is left alone so text pastes keep working in the
+  // editor. The pasted picture ends up selected, ready to delete.
+  const onCellPaste = async (e, rowId, colId) => {
+    const imgItem = Array.from(e.clipboardData?.items ?? []).find((i) => i.type.startsWith('image/'));
+    if (!imgItem) return;
+    e.preventDefault();
+    const file = imgItem.getAsFile();
+    if (!file) return;
+    let url;
+    try {
+      url = await setEventCellImage(event.id, rowId, colId, file);
+    } catch (err) {
+      console.warn('Event picture paste failed:', err);
+      alert('Could not save the picture. Please try again.');
+      return;
+    }
+    setImgUrls((prev) => ({ ...prev, [`${rowId}|${colId}`]: url }));
+    setEditing(null);
+    setSelected({ rowId, colId });
+    const g = gridRef.current;
+    if (g) update(setCellIn(g, rowId, colId, { t: 'image' }));
   };
 
   const startResize = (e, kind, id) => {
@@ -170,7 +244,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     e.preventDefault();
     setMenu({
       x: Math.min(e.clientX, window.innerWidth - 220),
-      y: Math.min(e.clientY, window.innerHeight - 120),
+      y: Math.min(e.clientY, window.innerHeight - 200),
       rowId,
       colId,
     });
@@ -208,7 +282,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         <span className="font-bold text-white text-[15px]">{event.name}</span>
         <span className="text-white/50 text-[12px] font-bold">{event.index}</span>
         <span className="text-white/50 text-[12px]">
-          {grid ? `${grid.rows.length} rows · ${grid.cols.length} columns` : 'Loading…'}
+          {grid ? `${grid.rows.length} row${grid.rows.length === 1 ? '' : 's'} · ${grid.cols.length} column${grid.cols.length === 1 ? '' : 's'}` : 'Loading…'}
         </span>
         {saveFailed && (
           <span data-testid="event-save-failed" className="text-[#ef4444] text-[12px] font-bold">Save failed</span>
@@ -225,18 +299,33 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
                   const cell = row.cells[col.id];
                   const key = `${row.id}|${col.id}`;
                   const isEditing = editing?.rowId === row.id && editing?.colId === col.id;
+                  const isSelected = selected?.rowId === row.id && selected?.colId === col.id;
                   const matches = q !== '' && cell?.t === 'text' && cell.v.toLowerCase().includes(q);
                   return (
                     <div
                       key={col.id}
                       data-testid={`event-cell-${row.id}-${col.id}`}
-                      className={`relative shrink-0 border border-[#424242] bg-black overflow-hidden ${matches ? 'ring-2 ring-[#2962ff] z-10' : ''} ${dragOver === key ? 'ring-2 ring-[#2962ff] z-10' : ''}`}
+                      tabIndex={0}
+                      className={`relative shrink-0 border border-[#424242] bg-black overflow-hidden outline-none ${matches ? 'ring-2 ring-[#2962ff] z-10' : ''} ${dragOver === key ? 'ring-2 ring-[#2962ff] z-10' : ''} ${isSelected ? 'ring-2 ring-[#2962ff] z-10' : ''}`}
                       style={{ width: col.w }}
-                      onClick={() => { if (cell?.t === 'image') return; setEditing({ rowId: row.id, colId: col.id }); }}
+                      onClick={(e) => {
+                        if (cell?.t === 'image') {
+                          // Clicking a picture selects it (blue ring +
+                          // × to delete); it takes focus so Ctrl+V can
+                          // paste a replacement picture into it.
+                          setEditing(null);
+                          setSelected({ rowId: row.id, colId: col.id });
+                          e.currentTarget.focus();
+                          return;
+                        }
+                        setSelected(null);
+                        setEditing({ rowId: row.id, colId: col.id });
+                      }}
                       onContextMenu={(e) => onCellContextMenu(e, row.id, col.id)}
                       onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; setDragOver(key); }}
                       onDragLeave={() => setDragOver((k) => (k === key ? null : k))}
                       onDrop={(e) => onCellDrop(e, row.id, col.id)}
+                      onPaste={(e) => onCellPaste(e, row.id, col.id)}
                     >
                       {isEditing ? (
                         <textarea
@@ -272,6 +361,17 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
                           {cell.v}
                         </div>
                       ) : null}
+                      {/* Selected picture: × at the top-right deletes it (asks first). */}
+                      {isSelected && cell?.t === 'image' && (
+                        <button
+                          data-testid={`event-cell-del-img-${row.id}-${col.id}`}
+                          title="Delete picture"
+                          onClick={(e) => { e.stopPropagation(); deletePicture(row.id, col.id); }}
+                          className="absolute top-1 right-1 z-30 w-[20px] h-[20px] rounded-full bg-black border border-white/70 text-white text-[13px] font-black leading-none flex items-center justify-center hover:bg-[#dc2626]"
+                        >
+                          ×
+                        </button>
+                      )}
                       {/* Column resize: drag this cell's right edge. */}
                       <div
                         className="absolute top-0 right-0 w-[6px] h-full cursor-col-resize z-20 hover:bg-white/20"
@@ -293,7 +393,10 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         </div>
       )}
 
-      {/* Cell context menu — add a column to the left or right of this cell */}
+      {/* Cell context menu — add a column to the left or right of this
+          cell, or delete the column / row this cell sits in. The deletes
+          ask for confirmation first (see deleteColumn / deleteRow), and
+          are disabled when only one column / row is left. */}
       {menu && (
         <>
           <div className="fixed inset-0 z-40" onClick={() => setMenu(null)} />
@@ -318,6 +421,28 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
               style={{ fontSize: '14px' }}
             >
               Add column right
+            </button>
+            <div className="mx-2 h-px bg-[#424242]" />
+            <button
+              data-testid="ev-ctx-del-col"
+              disabled={(grid?.cols.length ?? 0) <= 1}
+              title={(grid?.cols.length ?? 0) <= 1 ? 'Cannot delete the last column' : undefined}
+              onClick={() => deleteColumn()}
+              className="flex w-full items-center rounded-full border border-[#424242] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+              style={{ fontSize: '14px' }}
+            >
+              Delete column
+            </button>
+            <div className="mx-2 h-px bg-[#424242]" />
+            <button
+              data-testid="ev-ctx-del-row"
+              disabled={(grid?.rows.length ?? 0) <= 1}
+              title={(grid?.rows.length ?? 0) <= 1 ? 'Cannot delete the last row' : undefined}
+              onClick={() => deleteRow()}
+              className="flex w-full items-center rounded-full border border-[#424242] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+              style={{ fontSize: '14px' }}
+            >
+              Delete row
             </button>
           </div>
         </>

@@ -31,8 +31,10 @@ import { idxSlug } from '../utils/slug.js';
    one ✓ / ✗ / – chip per parameter (hover shows the parameter name),
    and the followed/broke count. Green when the total is above zero,
    red when below, grey when unscored or zero. */
-function EvalReportFace({ scores }) {
-  const params = getParameters();
+function EvalReportFace({ scores, params: paramsProp }) {
+  // Cross-year cells pass their own dataset's set; the normal grid
+  // passes nothing and reads the current dataset's set, as before.
+  const params = paramsProp ?? getParameters();
   const { total, followed, broke, answered } = scoreParamMap(params, scores);
   const verdict = scoreVerdict(params, scores);
   return (
@@ -1133,7 +1135,7 @@ function fmtGroupDate(iso) {
   const d = new Date(`${iso}T12:00:00`);
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 }
-function GroupDayCell({ week, day, onOpen }) {
+function GroupDayCell({ week, day, onOpen, evaluation = false }) {
   const [thumb, setThumb] = useState(null);
   useEffect(() => {
     let cancelled = false;
@@ -1146,15 +1148,25 @@ function GroupDayCell({ week, day, onOpen }) {
       onDoubleClick={() => onOpen(week, day)}
       className="relative border border-[#424242] rounded overflow-hidden aspect-[1916/1000] cursor-pointer bg-black hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] transition-shadow"
       title="Double-click to open"
+      style={{ perspective: '900px' }}
     >
-      {thumb ? (
-        <img alt={`${day.day} chart`} src={thumb} decoding="async" loading="lazy" draggable={false}
-          className="w-full h-full object-cover opacity-90" />
-      ) : (
-        <div className="w-full h-full flex items-center justify-center">
-          <span className="text-white/40 font-label-md text-[11px] uppercase tracking-wide">No Trade</span>
+      {/* Evaluation flip: same 3D flip as DayCell — the chart face and
+          the report face share this box, the toggle rotates it 180°.
+          The caption stays outside the flip so the day/date stays
+          readable in both modes. */}
+      <div className="absolute inset-0" style={{ transformStyle: 'preserve-3d', transform: evaluation ? 'rotateY(180deg)' : 'rotateY(0deg)', transition: 'transform 0.6s ease' }}>
+        <div className="absolute inset-0 overflow-hidden" style={{ backfaceVisibility: 'hidden' }}>
+          {thumb ? (
+            <img alt={`${day.day} chart`} src={thumb} decoding="async" loading="lazy" draggable={false}
+              className="w-full h-full object-cover opacity-90" />
+          ) : (
+            <div className="w-full h-full flex items-center justify-center">
+              <span className="text-white/40 font-label-md text-[11px] uppercase tracking-wide">No Trade</span>
+            </div>
+          )}
         </div>
-      )}
+        <EvalReportFace scores={day.rules ?? {}} params={week.params} />
+      </div>
       <div className="absolute bottom-0 left-0 right-0 bg-black/70 px-2 py-1">
         <div className="text-white text-[12px] font-bold leading-tight">{day.day}{day.date ? ` · ${fmtGroupDate(day.date)}` : ''}</div>
         {day.tags.length > 0 && (
@@ -1171,7 +1183,7 @@ function GroupDayCell({ week, day, onOpen }) {
    GroupDayCells. The group view passes the group's matches; the
    All-years view passes every day of the index — or the search matches
    when a search is active. */
-function CrossYearView({ testid, title, subtitle, totalText, emptyText, weeks, onOpen, actionLabel, onAction }) {
+function CrossYearView({ testid, title, subtitle, totalText, emptyText, weeks, onOpen, actionLabel, onAction, evaluation = false }) {
   return (
     <div
       data-testid={testid}
@@ -1201,7 +1213,7 @@ function CrossYearView({ testid, title, subtitle, totalText, emptyText, weeks, o
             </div>
             <div className="grid grid-cols-5 gap-2">
               {week.days.map((day) => (
-                <GroupDayCell key={day.day} week={week} day={day} onOpen={onOpen} />
+                <GroupDayCell key={day.day} week={week} day={day} onOpen={onOpen} evaluation={evaluation} />
               ))}
             </div>
           </div>
@@ -1213,24 +1225,15 @@ function CrossYearView({ testid, title, subtitle, totalText, emptyText, weeks, o
 
 /* ── Dataset menu: the index list, split into Indices and Events ──
    The header button shows the current index (or the open event's
-   name); its dropdown is the top-down list. INDICES lists every
-   index; each index expands to its years (its data), "All" (every
-   year) and "Evaluations". EVENTS lists the event grids. Each
-   section ends with its own New option, inside the same dropdown —
-   there is no sidebar taking margin space. */
-function DatasetMenu({ datasets, currentDataset, allYears, viewMode, activeEventId, events, onOpenDataset, onOpenAllYears, onOpenEvaluations, onOpenEvent, onNewIndex, onNewEvent }) {
+   name); its dropdown is the top-down list. INDICES is a flat list
+   of index names — no per-index expansion: the year pill in the
+   header picks the year (and All), and the Charts/Evaluation toggle
+   picks the mode. EVENTS lists the event grids. Each section ends
+   with its own New option, inside the same dropdown — there is no
+   sidebar taking margin space. */
+function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDataset, onOpenEvent, onNewIndex, onNewEvent }) {
   const [open, setOpen] = useState(false);
   const indices = [...new Set(datasets.map((d) => d.index))];
-  const [expanded, setExpanded] = useState(() => new Set([currentDataset.index]));
-  useEffect(() => {
-    setExpanded((prev) => new Set(prev).add(currentDataset.index));
-  }, [currentDataset.index]);
-  const toggle = (idx) => setExpanded((prev) => {
-    const next = new Set(prev);
-    if (next.has(idx)) next.delete(idx);
-    else next.add(idx);
-    return next;
-  });
   const rowCls = (active) => `flex w-full items-center gap-2 px-2 py-1.5 rounded-lg text-[13px] font-bold text-left transition-colors ${active ? 'bg-white/10 text-white' : 'text-white/70 hover:bg-white/5 hover:text-white'}`;
   const activeEvent = events.find((e) => e.id === activeEventId);
   const label = activeEvent ? activeEvent.name : currentDataset.index;
@@ -1255,49 +1258,17 @@ function DatasetMenu({ datasets, currentDataset, allYears, viewMode, activeEvent
           >
             <div className="text-[11px] font-bold tracking-wider text-white/50 px-2 pt-1 pb-2">INDICES</div>
             {indices.map((idx) => {
-              const years = datasets.filter((d) => d.index === idx).map((d) => d.year).sort((a, b) => b - a);
               const isCurrent = idx === currentDataset.index;
-              const isOpen = expanded.has(idx);
               return (
-                <div key={idx}>
-                  <button
-                    data-testid={`menu-index-${idxSlug(idx)}`}
-                    aria-current={isCurrent && !activeEventId ? 'true' : undefined}
-                    onClick={() => toggle(idx)}
-                    className={rowCls(isCurrent && !activeEventId)}
-                  >
-                    <span className="material-symbols-outlined text-[18px] shrink-0">{isOpen ? 'expand_more' : 'chevron_right'}</span>
-                    <span className="truncate">{idx}</span>
-                  </button>
-                  {isOpen && (
-                    <div className="ml-7 flex flex-col gap-0.5 pb-1">
-                      {years.map((y) => (
-                        <button
-                          key={y}
-                          data-testid={`menu-year-${idxSlug(idx)}-${y}`}
-                          onClick={pick(() => onOpenDataset(idx, y))}
-                          className={rowCls(isCurrent && !allYears && !activeEventId && currentDataset.year === y)}
-                        >
-                          {y}
-                        </button>
-                      ))}
-                      <button
-                        data-testid={`menu-all-${idxSlug(idx)}`}
-                        onClick={pick(() => onOpenAllYears(idx))}
-                        className={rowCls(isCurrent && allYears && !activeEventId)}
-                      >
-                        All
-                      </button>
-                      <button
-                        data-testid={`menu-eval-${idxSlug(idx)}`}
-                        onClick={pick(() => onOpenEvaluations(idx))}
-                        className={rowCls(isCurrent && viewMode === 'evaluation' && !activeEventId)}
-                      >
-                        Evaluations
-                      </button>
-                    </div>
-                  )}
-                </div>
+                <button
+                  key={idx}
+                  data-testid={`menu-index-${idxSlug(idx)}`}
+                  aria-current={isCurrent && !activeEventId ? 'true' : undefined}
+                  onClick={pick(() => onOpenDataset(idx))}
+                  className={rowCls(isCurrent && !activeEventId)}
+                >
+                  <span className="truncate">{idx}</span>
+                </button>
               );
             })}
             <button data-testid="menu-new-index" onClick={pick(onNewIndex)} className={rowCls(false)}>
@@ -1735,52 +1706,14 @@ export default function WeeklyJournal() {
     setActiveEventId(ev.id);
   }, []);
   const closeEvent = useCallback(() => setActiveEventId(null), []);
-  const openDatasetFromMenu = useCallback((index, year) => {
+  // The menu picks the index only — the year pill picks the year (and
+  // All). Another index lands on its latest year; the current index
+  // is a no-op (it just closes an open event, if any).
+  const openDatasetFromMenu = useCallback((index) => {
     closeEvent();
-    handleSwitchDataset(datasetIdFor(index, year));
-  }, [closeEvent, handleSwitchDataset]);
-  const openAllYearsFromMenu = useCallback(async (index) => {
-    closeEvent();
-    clearGroup(); // L2: picking All leaves any active group behind
-    const years = datasets.filter((d) => d.index === index).map((d) => d.year);
-    const targetId = datasetIdFor(index, Math.max(...years));
-    // L3: this used to call switchDataset directly, bypassing
-    // handleSwitchDataset's cleanup — no date-filter clear, no
-    // scroll-restore cancel, no switching guard, and no same-dataset
-    // early return, so picking All for the index already open triggered
-    // a full initStorage reload. Replicate that cleanup here. The
-    // search is deliberately NOT cleared (unlike a dataset switch):
-    // it is the All-years view's query.
-    if (targetId === getCurrentDataset().id) {
-      if (!switchingDataset) setAllYears(true);
-      return;
-    }
-    if (switchingDataset) return;
-    setSwitchingDataset(true);
-    try {
-      await switchDataset(targetId);
-      setDatasets(getDatasets());
-      setCurrentDataset(getCurrentDataset());
-      setAllTrades([...trades, ...getExtraWeeks()]);
-      setDateFilter(null);
-      sessionStorage.removeItem('sb_date_filter');
-      sessionStorage.removeItem('sb_last_week_id');
-      sessionStorage.removeItem('sb_last_day');
-      sessionStorage.removeItem('sb_scroll_top');
-      sessionStorage.removeItem('sb_scroll_left');
-      restoreEpochRef.current++;
-      isRestoringRef.current = false;
-      scrollContainerRef.current?.scrollTo({ top: 0, left: 0 });
-    } finally {
-      setSwitchingDataset(false);
-    }
-    setAllYears(true);
-  }, [closeEvent, clearGroup, datasets, trades, switchingDataset]);
-  const openEvaluationsFromMenu = useCallback((index) => {
-    closeEvent();
+    if (index === getCurrentDataset().index) return;
     const years = datasets.filter((d) => d.index === index).map((d) => d.year);
     handleSwitchDataset(datasetIdFor(index, Math.max(...years)));
-    setViewMode('evaluation');
   }, [closeEvent, datasets, handleSwitchDataset]);
   const addEventRow = useCallback(() => { eventGridRef.current?.addRow(); }, []);
   // Scan the active group's matches across every dataset.
@@ -2390,13 +2323,9 @@ export default function WeeklyJournal() {
               <DatasetMenu
                 datasets={datasets}
                 currentDataset={currentDataset}
-                allYears={allYears}
-                viewMode={viewMode}
                 activeEventId={activeEventId}
                 events={events}
                 onOpenDataset={openDatasetFromMenu}
-                onOpenAllYears={openAllYearsFromMenu}
-                onOpenEvaluations={openEvaluationsFromMenu}
                 onOpenEvent={openEvent}
                 onNewIndex={() => setShowAddDataset(true)}
                 onNewEvent={() => setShowNewEvent(true)}
@@ -2409,7 +2338,17 @@ export default function WeeklyJournal() {
                   value={allYears ? '__all__' : currentDataset.year}
                   disabled={switchingDataset}
                   onChange={(e) => {
-                    if (e.target.value === '__all__') { clearGroup(); setAllYears(true); return; }
+                    if (e.target.value === '__all__') {
+                      clearGroup();
+                      // L3: entering All used to come from the menu,
+                      // which cleared the date filter (the filter has
+                      // no effect in the All-years view). The menu
+                      // entry point is gone, so the year pill does it.
+                      setDateFilter(null);
+                      sessionStorage.removeItem('sb_date_filter');
+                      setAllYears(true);
+                      return;
+                    }
                     setAllYears(false);
                     handleSwitchDataset(datasetIdFor(currentDataset.index, Number(e.target.value)));
                   }}
@@ -2645,6 +2584,7 @@ export default function WeeklyJournal() {
                   onOpen={openGroupCell}
                   actionLabel="Show all charts"
                   onAction={clearGroup}
+                  evaluation={evaluation}
                 />
               ) : allYears ? (
                 <CrossYearView
@@ -2659,6 +2599,7 @@ export default function WeeklyJournal() {
                   onOpen={openGroupCell}
                   actionLabel={`Show ${currentDataset.year} only`}
                   onAction={() => setAllYears(false)}
+                  evaluation={evaluation}
                 />
               ) : (() => {
                 // Zoom is REAL layout scaling, not CSS `zoom`: the grid

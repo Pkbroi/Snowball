@@ -307,8 +307,7 @@ export const deleteGroup = async (id) => {
  * Like groups, events are global (never under a sb_ds_ prefix), so
  * Format (wipe dataset / delete index) never touches them, and the
  * backup export includes sb_events + sb_ev_* (see exportDatabase and
- * backupParse).
- */
+ * backupParse). */
 const eventGridKey = (eventId) => `sb_ev_${eventId}`;
 const eventImgKey = (eventId, rowId, colId) => `sb_ev_${eventId}__img_${rowId}_${colId}`;
 const isEventEntry = (e) => e && typeof e === 'object' && typeof e.id === 'string' && e.id !== '' && typeof e.name === 'string' && e.name !== '' && typeof e.index === 'string' && e.index !== '';
@@ -497,6 +496,57 @@ export const getEventCellImage = async (eventId, rowId, colId) => {
   return url;
 };
 export const getEventCellBlob = async (eventId, rowId, colId) => get(eventImgKey(eventId, rowId, colId));
+
+/** Delete one picture from a cell: drop its Blob and revoke its cached
+ *  URL. The grid document itself is untouched — the caller removes the
+ *  cell entry ({ t: 'image' }) via saveEventGrid. */
+export const deleteEventCellImage = async (eventId, rowId, colId) => {
+  const cacheKey = `${eventId}|${rowId}|${colId}`;
+  const prev = eventImgUrlCache.get(cacheKey);
+  if (prev) {
+    try { URL.revokeObjectURL(prev); } catch { /* already revoked */ }
+    eventImgUrlCache.delete(cacheKey);
+  }
+  await del(eventImgKey(eventId, rowId, colId));
+};
+
+/** Delete a whole column from an event grid: the column and every cell
+ *  in it go, including their picture Blobs. Takes the current grid
+ *  (like addColumn does) so a just-typed, not-yet-flushed edit is not
+ *  lost to a stale re-read; saves the usual way, which also cancels
+ *  any pending debounced save. Never deletes the last column. */
+export const deleteEventColumn = async (eventId, grid, colId) => {
+  if (grid.cols.length <= 1) return grid;
+  const removed = [];
+  const rows = grid.rows.map((row) => {
+    if (row.cells[colId]?.t === 'image') removed.push([row.id, colId]);
+    if (!(colId in row.cells)) return row;
+    const cells = { ...row.cells };
+    delete cells[colId];
+    return { ...row, cells };
+  });
+  const next = { ...grid, cols: grid.cols.filter((c) => c.id !== colId), rows };
+  await Promise.all(removed.map(([r, c]) => deleteEventCellImage(eventId, r, c)));
+  await saveEventGrid(eventId, next);
+  return next;
+};
+
+/** Delete a whole row from an event grid: the row and its picture
+ *  Blobs go. Same shape as deleteEventColumn; never deletes the last row. */
+export const deleteEventRow = async (eventId, grid, rowId) => {
+  if (grid.rows.length <= 1) return grid;
+  const row = grid.rows.find((r) => r.id === rowId);
+  const removed = [];
+  if (row) {
+    for (const [colId, cell] of Object.entries(row.cells)) {
+      if (cell?.t === 'image') removed.push([rowId, colId]);
+    }
+  }
+  const next = { ...grid, rows: grid.rows.filter((r) => r.id !== rowId) };
+  await Promise.all(removed.map(([r, c]) => deleteEventCellImage(eventId, r, c)));
+  await saveEventGrid(eventId, next);
+  return next;
+};
 
 /* ─── Cell chart images (Two-Tier Engine: Full-Res + Ultra-Fast Thumbnail) ─── */
 const imgKey = (weekId, dayName) => `${dsPrefix()}img_${weekId}_${dayName}`;
@@ -2071,6 +2121,13 @@ export const setRuleScores = (weekId, dayName, scores) => {
    so deleting every parameter is a real (persisted) choice, not a reset. */
 const paramsKey = () => `${dsPrefix()}eval_params`;
 export const getParameters = () => memCache.get(paramsKey()) ?? DEFAULT_PARAMS;
+/** The parameter set of any dataset (not just the current one) — the
+    cross-year views need the set each shown week belongs to. */
+export const getParametersFor = async (datasetId) => {
+  if (datasetId === getCurrentDataset()?.id) return getParameters();
+  const stored = await get(`sb_ds_${datasetId}__eval_params`).catch(() => null);
+  return Array.isArray(stored) ? stored : DEFAULT_PARAMS;
+};
 export const setParameters = async (params) => {
   memCache.set(paramsKey(), params);
   await set(paramsKey(), params);
@@ -2237,6 +2294,7 @@ export const scanDays = async ({ index = null, parsed = null } = {}) => {
         hasChart: d.meta != null,
         notes: dayEntry.notes,
         remarks: dayEntry.remarks,
+        rules: (d.rules && typeof d.rules === 'object') ? d.rules : {},
       });
     }
     if (entry.days.length > 0) byWeek.set(`${datasetId}|${weekId}`, entry);
@@ -2258,16 +2316,24 @@ export const scanDays = async ({ index = null, parsed = null } = {}) => {
           datasetId: ds.id,
           weekId: w.id,
           label: lbl,
-          days: DAYS.map((day) => ({ day, tags: [], date: '', hasChart: false, notes: '', remarks: '' })),
+          days: DAYS.map((day) => ({ day, tags: [], date: '', hasChart: false, notes: '', remarks: '', rules: {} })),
         });
       }
     }
     for (const entry of byWeek.values()) {
       const seen = new Map(entry.days.map((d) => [d.day, d]));
-      entry.days = DAYS.map((day) => seen.get(day) ?? { day, tags: [], date: '', hasChart: false, notes: '', remarks: '' });
+      entry.days = DAYS.map((day) => seen.get(day) ?? { day, tags: [], date: '', hasChart: false, notes: '', remarks: '', rules: {} });
     }
   }
   const weeks = [...byWeek.values()];
+  // Evaluation: each week carries its own dataset's parameter set, so
+  // the cross-year cells can render the report face with the right
+  // parameters (the set is per dataset, like the scores in the docs).
+  const paramsByDataset = new Map();
+  for (const w of weeks) {
+    if (!paramsByDataset.has(w.datasetId)) paramsByDataset.set(w.datasetId, await getParametersFor(w.datasetId));
+    w.params = paramsByDataset.get(w.datasetId);
+  }
   const weekDate = (w) => {
     const dates = w.days.map((d) => d.date).filter(Boolean).sort();
     return dates.length ? dates[dates.length - 1] : '';
