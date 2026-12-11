@@ -530,7 +530,7 @@ const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWe
           type="text"
           placeholder="Month"
           value={weekStart}
-          onChange={(e) => setWeekStart(e.target.value)}
+          onChange={(e) => { setWeekStart(e.target.value); saveLabel('start', e.target.value); }}
           onBlur={(e) => saveLabel('start', e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === 'ArrowDown') { 
@@ -552,7 +552,7 @@ const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWe
           type="text"
           placeholder="Dates"
           value={weekEnd}
-          onChange={(e) => setWeekEnd(e.target.value)}
+          onChange={(e) => { setWeekEnd(e.target.value); saveLabel('end', e.target.value); }}
           onBlur={(e) => saveLabel('end', e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter') { 
@@ -1683,6 +1683,14 @@ export default function WeeklyJournal() {
       restoreEpochRef.current++;
       isRestoringRef.current = false;
       scrollContainerRef.current?.scrollTo({ top: 0, left: 0 });
+    } catch (err) {
+      // A failed switch used to be a silent unhandled rejection: the
+      // UI kept showing the old dataset while storage may have moved.
+      console.warn('Dataset switch failed:', err);
+      alert(err?.message ?? 'Could not switch dataset. Please try again.');
+      setDatasets(getDatasets());
+      setCurrentDataset(getCurrentDataset());
+      setAllTrades([...trades, ...getExtraWeeks()]);
     } finally {
       setSwitchingDataset(false);
     }
@@ -1750,16 +1758,21 @@ export default function WeeklyJournal() {
     setShowNewGroup(false);
     setNewGroupName('');
     setNewGroupQuery('');
+    closeEvent(); // activating a group leaves an open event behind too
     setAllYears(false); // L2: activating a group leaves All-years behind
     setActiveGroupId(g.id);
     setGroupsOpen(false);
   }, [newGroupName, newGroupQuery, refreshGroups]);
   const removeGroup = useCallback(async (id) => {
+    const g = groups.find((x) => x.id === id);
+    if (!window.confirm(`Delete the group "${g?.name ?? ''}"? The saved search will be removed; no charts are deleted.`)) return;
     await deleteGroup(id);
     refreshGroups();
     if (id === activeGroupId) { setActiveGroupId(null); setGroupMatches(null); }
-  }, [activeGroupId, refreshGroups]);
+  }, [activeGroupId, groups, refreshGroups]);
+  const renameCancelledRef = useRef(false);
   const saveRename = useCallback(async () => {
+    if (renameCancelledRef.current) { renameCancelledRef.current = false; setRenamingGroupId(null); return; }
     if (renamingGroupId && renameDraft.trim()) {
       await renameGroup(renamingGroupId, renameDraft.trim());
       refreshGroups();
@@ -1971,6 +1984,11 @@ export default function WeeklyJournal() {
     // silently show nothing. Clear the group so the new row is visible.
     clearGroup();
 
+    // Same again for the GoTo date filter: a new empty week has no
+    // trade dates, so the filter hid it and + looked broken.
+    setDateFilter(null);
+    sessionStorage.removeItem('sb_date_filter');
+
     // Scroll the new row into view
     setTimeout(() => {
       gridBottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -1995,13 +2013,16 @@ export default function WeeklyJournal() {
     // searching it would be filtered out and the journal would look
     // unchanged. Clear the search so the new row is visible.
     clearSearch();
+    clearGroup();
+    setDateFilter(null);
+    sessionStorage.removeItem('sb_date_filter');
 
     // The new row sits next to the clicked row, which is already
     // visible, so only scroll when it landed off-screen.
     requestAnimationFrame(() => {
       document.querySelector(`[data-testid="week-row-${newWeek.id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     });
-  }, [clearSearch]);
+  }, [clearSearch, clearGroup]);
 
   /* ── Delete row ── */
   const deleteRow = useCallback(async (weekId) => {
@@ -2070,6 +2091,11 @@ export default function WeeklyJournal() {
       // so it is covered too.
       const t = e.target;
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+      // No shortcuts behind an open modal or the fullscreen chart:
+      // Ctrl+N used to add a row unseen behind Settings/GoTo, and
+      // behind the event lightbox.
+      if (showSettings || remarksModal || showGoTo || showAddDataset || showNewEvent || showNewGroup) return;
+      if (document.querySelector('[data-testid="chart-lightbox"]')) return;
 
       // Ctrl+N — add new row (an event row in event mode, M3: the
       // shortcut used to add a journal week even with an event open)
@@ -2099,7 +2125,7 @@ export default function WeeklyJournal() {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [addRow, addEventRow, eventMode, zoomIn, zoomOut]);
+  }, [addRow, addEventRow, eventMode, zoomIn, zoomOut, showSettings, remarksModal, showGoTo, showAddDataset, showNewEvent, showNewGroup]);
 
   /* ── Ctrl+Wheel to Zoom ── */
   useEffect(() => {
@@ -2121,6 +2147,10 @@ export default function WeeklyJournal() {
     };
     const handleWheel = (e) => {
       if (e.ctrlKey) {
+        // Behind a modal / the fullscreen chart, Ctrl+wheel is not
+        // grid zoom (in the lightbox it zooms the chart itself).
+        if (showSettings || remarksModal || showGoTo || showAddDataset || showNewEvent || showNewGroup) return;
+        if (document.querySelector('[data-testid="chart-lightbox"]')) return;
         e.preventDefault();
         pendingDir += e.deltaY > 0 ? 1 : -1;
         if (!timer) {
@@ -2134,7 +2164,7 @@ export default function WeeklyJournal() {
       window.removeEventListener('wheel', handleWheel);
       if (timer) clearTimeout(timer);
     };
-  }, [zoomIn, zoomOut]);
+  }, [zoomIn, zoomOut, showSettings, remarksModal, showGoTo, showAddDataset, showNewEvent, showNewGroup]);
 
   /* ── Search filter & Date filter (Memoized for high performance) ── */
   // Lowercased search index (round-2 improvement 2): built once per data
@@ -2399,7 +2429,7 @@ export default function WeeklyJournal() {
                             data-testid="group-rename-input"
                             value={renameDraft}
                             onChange={(e) => setRenameDraft(e.target.value)}
-                            onKeyDown={(e) => { if (e.key === 'Enter') saveRename(); if (e.key === 'Escape') setRenamingGroupId(null); }}
+                            onKeyDown={(e) => { if (e.key === 'Enter') saveRename(); if (e.key === 'Escape') { renameCancelledRef.current = true; setRenamingGroupId(null); } }}
                             onBlur={saveRename}
                             className="flex-1 min-w-0 my-1 mx-2 bg-[#212121] border border-[#424242] rounded px-2 py-1 text-[13px] font-bold text-white focus:outline-none focus:border-white"
                           />
@@ -2407,7 +2437,7 @@ export default function WeeklyJournal() {
                           <>
                             <button
                               data-testid={`group-item-${g.id}`}
-                              onClick={() => { setAllYears(false); setActiveGroupId(g.id); setGroupsOpen(false); }}
+                              onClick={() => { closeEvent(); setAllYears(false); setActiveGroupId(g.id); setGroupsOpen(false); }}
                               className={`flex-1 min-w-0 flex items-center gap-2 px-2 py-2 text-left text-[13px] font-bold ${g.id === activeGroupId ? 'text-white' : 'text-white/80'}`}
                             >
                               {g.id === activeGroupId && <span className="shrink-0">✓</span>}

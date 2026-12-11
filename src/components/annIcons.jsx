@@ -45,7 +45,7 @@ export function AnnTrendline({ size = 20 }) {
 // visible on dark charts. vector-effect keeps the stroke width in px even
 // though the viewBox is stretched to the picture rect.
 export function PencilStroke({ points, selected }) {
-  const d = points.map(([x, y]) => `${x},${y}`).join(' ');
+  const d = (Array.isArray(points) ? points : []).map(([x, y]) => `${x},${y}`).join(' ');
   return (
     <svg className="pointer-events-none absolute inset-0 h-full w-full" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
       <polyline points={d} fill="none" stroke="#ffffff" strokeWidth="8" strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />

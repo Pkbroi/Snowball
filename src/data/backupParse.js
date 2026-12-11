@@ -68,11 +68,19 @@ export const parseBackup = async (
     }
   }
 
-  // Validate before clearing — protect against importing a wrong/empty file
+  // Validate before clearing — protect against importing a wrong/empty file.
+  // An empty array must throw too: it used to pass this guard and take the
+  // legacy path, wiping the current dataset and writing nothing.
   const sbKeys = data.filter(([k]) => typeof k === 'string' && String(k).startsWith('sb_'));
-  if (sbKeys.length === 0 && data.length > 0) {
+  if (sbKeys.length === 0) {
     throw new Error('Invalid backup: file contains no Snowball data (sb_ keys).');
   }
+
+  // Duplicate keys: validation below reads the first occurrence but the
+  // import writes entries in order, so a second (possibly malformed)
+  // copy would win in IndexedDB. Dedupe by key, last wins, so what is
+  // validated is what gets written.
+  data = [...new Map(data.map(([k, v]) => [k, v])).entries()];
 
   // Three backup shapes, all restored losslessly (images are stored as
   // data-URLs and converted back to Blobs byte-for-byte — never re-encoded):

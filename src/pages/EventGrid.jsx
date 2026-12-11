@@ -123,7 +123,11 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   }, [grid, event.id]);
 
   // Escape closes the context menu, and clears a selected picture.
+  // Not while the fullscreen chart is open: Escape there belongs to
+  // the lightbox (disarm tool / close), and clearing the selection
+  // behind it removed the dustbin when the user came back.
   useEffect(() => {
+    if (lightboxCell) return;
     if (!menu && !selected) return;
     const fn = (e) => {
       if (e.key !== 'Escape') return;
@@ -132,7 +136,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     };
     document.addEventListener('keydown', fn);
     return () => document.removeEventListener('keydown', fn);
-  }, [menu, selected]);
+  }, [menu, selected, lightboxCell]);
 
   const update = (next) => {
     setGrid(next);
@@ -147,13 +151,17 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     update({ ...g, locked: !g.locked });
   };
 
-  // Marks from the fullscreen chart persist inside the cell.
+  // Marks from the fullscreen chart persist inside the cell. The
+  // write is debounced like text typing — comment typing used to
+  // write the whole grid document to IndexedDB per keystroke. The
+  // pending grid is flushed when the lightbox closes (onClose below)
+  // and the unload stash covers a close inside the debounce window.
   const persistCellAnnotations = async (rowId, colId, ann) => {
     const g = gridRef.current;
     if (!g) return;
     const next = setCellIn(g, rowId, colId, { t: 'image', ann });
     setGrid(next);
-    await saveEventGrid(event.id, next);
+    scheduleEventGridSave(event.id, next);
   };
 
   const addColumn = (side) => {
@@ -178,7 +186,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     const { colId } = menu;
     setMenu(null);
     setSelected(null);
-    setGrid(await deleteEventColumn(event.id, g, colId));
+    setGrid(await deleteEventColumn(event.id, () => gridRef.current, colId));
   };
 
   const deleteRow = async () => {
@@ -189,22 +197,30 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     const { rowId } = menu;
     setMenu(null);
     setSelected(null);
-    setGrid(await deleteEventRow(event.id, g, rowId));
+    setGrid(await deleteEventRow(event.id, () => gridRef.current, rowId));
   };
 
   // Delete the selected picture (the × on a selected picture cell).
   // Asks first, like the column/row deletes.
   const deletePicture = async (rowId, colId) => {
     if (!window.confirm('Delete this picture?')) return;
-    await deleteEventCellImage(event.id, rowId, colId);
+    // Grid first, Blob second: a crash between the two then leaves an
+    // orphan Blob (harmless) instead of a cell claiming a picture
+    // whose Blob is gone.
+    const g = gridRef.current;
+    if (g) update(setCellIn(g, rowId, colId, undefined));
+    setSelected(null);
     setImgUrls((prev) => {
       const next = { ...prev };
       delete next[`${rowId}|${colId}`];
       return next;
     });
-    setSelected(null);
-    const g = gridRef.current;
-    if (g) update(setCellIn(g, rowId, colId, undefined));
+    setImgNatural((prev) => {
+      const next = { ...prev };
+      delete next[`${rowId}|${colId}`];
+      return next;
+    });
+    await deleteEventCellImage(event.id, rowId, colId);
   };
 
   // Paste a picture into a cell: click the cell (it takes focus, or
@@ -227,6 +243,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       return;
     }
     setImgUrls((prev) => ({ ...prev, [`${rowId}|${colId}`]: url }));
+    setImgNatural((prev) => { const next = { ...prev }; delete next[`${rowId}|${colId}`]; return next; });
     setEditing(null);
     setSelected({ rowId, colId });
     const g = gridRef.current;
@@ -244,6 +261,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       : (g.rows.find((r) => r.id === id)?.h ?? 120);
     let moved = false;
     const onMove = (ev) => {
+      if (gridRef.current?.locked) return; // locked mid-drag: stop resizing
       const d = ((kind === 'col' ? ev.clientX : ev.clientY) - startPos) / (zoom || 1);
       if (Math.abs(d) > 1) moved = true;
       const size = Math.max(kind === 'col' ? MIN_COL_W : MIN_ROW_H, Math.round(startSize + d));
@@ -300,6 +318,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       return;
     }
     setImgUrls((prev) => ({ ...prev, [`${rowId}|${colId}`]: url }));
+    setImgNatural((prev) => { const next = { ...prev }; delete next[`${rowId}|${colId}`]; return next; });
     const g = gridRef.current;
     if (g) update(setCellIn(g, rowId, colId, { t: 'image' }));
   };
@@ -326,6 +345,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
             at least 1481px wide), and the user could not find it. */}
         <button
           data-testid="event-lock-btn"
+          disabled={!grid}
           title={locked ? 'Unlock row/column adjustments' : 'Lock row/column adjustments'}
           aria-label={locked ? 'Unlock row/column adjustments' : 'Lock row/column adjustments'}
           aria-pressed={locked}
@@ -493,7 +513,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
           are disabled when only one column / row is left. */}
       {menu && (
         <>
-          <div className="fixed inset-0 z-40" onClick={() => setMenu(null)} />
+          <div className="fixed inset-0 z-40" onClick={() => setMenu(null)} onContextMenu={(e) => { e.preventDefault(); setMenu(null); }} onWheel={() => setMenu(null)} />
           <div
             data-testid="ev-ctx-menu"
             className="fixed z-50 rounded-lg border border-[#424242] bg-black px-1.5 py-1 shadow-2xl"
@@ -558,7 +578,8 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
             imgSrc={url}
             annotations={cell.ann ?? []}
             onPersistAnnotations={(ann) => persistCellAnnotations(rowId, colId, ann)}
-            onClose={() => setLightboxCell(null)}
+            onAnnotationsPreview={(ann) => { const g = gridRef.current; if (g) setGrid(setCellIn(g, rowId, colId, { t: 'image', ann })); }}
+            onClose={() => { setLightboxCell(null); if (gridRef.current) saveEventGrid(event.id, gridRef.current); }}
             getOriginalUrl={async () => url}
             downloadSuggestedName={`Snowball ${event.name}.png`.replace(/[\\/:*?"<>|]+/g, '-')}
           />

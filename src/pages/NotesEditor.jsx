@@ -25,15 +25,21 @@ import 'react-quill-new/dist/quill.snow.css';
 function ImageResizeHandler({ quillRef }) {
   useEffect(() => {
     let cleanup = () => {};
+    let cancelled = false;
+    let retryTimer = null;
 
-    // Quill editor may not be mounted on first tick — retry a few times
+    // Quill editor may not be mounted on first tick — retry a few times.
+    // The retry chain is cancelled on unmount: it used to keep running
+    // and attach document listeners to a later editor instance through
+    // the shared quillRef, which that instance's unmount never removed.
     let attempts = 0;
     const tryAttach = () => {
+      if (cancelled) return;
       attempts++;
       const quill = quillRef.current?.getEditor?.();
       const editorRoot = quill?.root;
       if (!editorRoot) {
-        if (attempts < 20) setTimeout(tryAttach, 100);
+        if (attempts < 20) retryTimer = setTimeout(tryAttach, 100);
         return;
       }
     // The overlay's parent: the editor container, outside Quill's blot tree.
@@ -294,7 +300,7 @@ function ImageResizeHandler({ quillRef }) {
     }; // end tryAttach
 
     tryAttach();
-    return () => cleanup();
+    return () => { cancelled = true; if (retryTimer) clearTimeout(retryTimer); cleanup(); };
   }, [quillRef]);
 
   return null;
@@ -310,6 +316,10 @@ export default function NotesEditor({ quillRef, value, onChange, autoFocus }) {
       const root = quill?.root;
       if (root) root.setAttribute('data-testid', 'notes-editor');
       if (autoFocus && quill) {
+        // Don't yank focus out of a field the user already moved to
+        // (the 100ms retry used to steal the cursor mid-typing).
+        const ae = document.activeElement;
+        if (ae && ae !== document.body && !root.contains(ae) && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable)) return;
         quill.focus();
         quill.setSelection(quill.getLength(), 0);
       }

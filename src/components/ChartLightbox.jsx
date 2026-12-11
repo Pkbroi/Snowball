@@ -11,7 +11,7 @@ import { exportChartPng } from '../data/exportChart.js';
    mark type (line, trendline, pencil, arrows, comment). The parent
    owns the marks array and its persistence; mounting = opening (tool,
    selection and zoom start fresh each open). */
-export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations, onPersistAnnotations, onClose, getOriginalUrl, downloadSuggestedName, showDownload = true, lenisRef }) {
+export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations, onPersistAnnotations, onAnnotationsPreview, onClose, getOriginalUrl, downloadSuggestedName, showDownload = true, lenisRef }) {
   const hLineRef = useRef(null);
   const vLineRef = useRef(null);
   const onCloseRef = useRef(onClose);
@@ -228,7 +228,9 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations,
       const img = new Image();
       img.src = url;
       await img.decode();
-      const blob = await exportChartPng(img, annotations, picRect.width);
+      // Fit width, not the zoomed width: mark sizes in the export must
+      // not depend on the zoom level at download time.
+      const blob = await exportChartPng(img, annotations, picRect.width / lbZoomRef.current);
       const suggestedName = downloadSuggestedName;
       if (window.showSaveFilePicker) {
         const handle = await window.showSaveFilePicker({
@@ -383,7 +385,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations,
       return d.end === 'start' ? { ...a, x1: p.x, y1: p.y } : { ...a, x2: p.x, y2: p.y };
     });
     d.latest = next;
-    setAnnotationsState(next);
+    onAnnotationsPreview?.(next);
   };
   const onTrendEndPointerUp = (e) => {
     const d = trendEndRef.current;
@@ -425,6 +427,9 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations,
   };
 
   const deleteAnn = useCallback((id) => {
+    if (annDragRef.current?.id === id) annDragRef.current = null;
+    if (resizeDragRef.current?.id === id) resizeDragRef.current = null;
+    if (trendEndRef.current?.id === id) trendEndRef.current = null;
     persistAnnotations(annotations.filter((a) => a.id !== id));
     if (selectedAnnId === id) setSelectedAnnId(null);
     setAnnMenuId(null);
@@ -493,7 +498,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations,
       return { ...a, x: clamp01(d.origX + dxPct), y: clamp01(d.origY + dyPct) };
     });
     d.latest = next;
-    setAnnotationsState(next);
+    onAnnotationsPreview?.(next);
   };
   const onAnnPointerUp = (e) => {
     const d = annDragRef.current;
@@ -640,7 +645,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations,
       return out;
     });
     d.latest = next;
-    setAnnotationsState(next);
+    onAnnotationsPreview?.(next);
   };
   const onResizePointerUp = (e) => {
     const d = resizeDragRef.current;
@@ -766,7 +771,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations,
               <button data-testid="ann-delete" title="Delete selected mark" aria-label="Delete selected mark" disabled={!selectedAnnId} onClick={(e) => { e.stopPropagation(); deleteSelectedAnn(); }} className="w-9 h-9 rounded-full flex items-center justify-center text-on-surface hover:bg-surface-bright disabled:opacity-30 transition-colors">
                 <span className="material-symbols-outlined text-[20px]">delete</span>
               </button>
-              <button data-testid="ann-clear" title={clearArmed ? 'Tap again to clear all marks' : 'Clear all marks'} aria-label="Clear all marks" disabled={annotations.length === 0} onClick={(e) => { e.stopPropagation(); if (clearArmed) { persistAnnotations([]); setSelectedAnnId(null); setAnnMenuId(null); setClearArmed(false); } else { setClearArmed(true); setTimeout(() => setClearArmed(false), 3000); } }} className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors disabled:opacity-30 ${clearArmed ? 'bg-red-500/20 text-red-400' : 'text-on-surface hover:bg-surface-bright'}`}>
+              <button data-testid="ann-clear" title={clearArmed ? 'Tap again to clear all marks' : 'Clear all marks'} aria-label="Clear all marks" disabled={annotations.length === 0} onClick={(e) => { e.stopPropagation(); if (clearArmed) { annDragRef.current = null; resizeDragRef.current = null; trendEndRef.current = null; persistAnnotations([]); setSelectedAnnId(null); setAnnMenuId(null); setClearArmed(false); } else { setClearArmed(true); setTimeout(() => setClearArmed(false), 3000); } }} className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors disabled:opacity-30 ${clearArmed ? 'bg-red-500/20 text-red-400' : 'text-on-surface hover:bg-surface-bright'}`}>
                 <span className="material-symbols-outlined text-[20px]">delete_sweep</span>
               </button>
             </div>
@@ -1004,7 +1009,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations,
                         value={a.text ?? ''}
                         rows={2}
                         placeholder="Type a comment…"
-                        ref={(el) => { if (!el) return; if (a.h) el.style.height = ''; else autoGrowComment(el); if (a.id === focusAnnId) { el.focus(); setFocusAnnId(null); } }}
+                        ref={(el) => { if (!el) return; const sig = `${a.h ?? ''}|${typeof a.text === 'string' ? a.text.length : 0}`; if (el.dataset.growSig !== sig) { el.dataset.growSig = sig; if (a.h) el.style.height = ''; else autoGrowComment(el); } if (a.id === focusAnnId) { el.focus(); setFocusAnnId(null); } }}
                         onChange={(e) => { updateAnnText(a.id, e.target.value, e.target); }}
                         onClick={(e) => e.stopPropagation()}
                         onKeyDown={(e) => { if (e.key === 'Escape') e.currentTarget.blur(); e.stopPropagation(); }}
@@ -1052,7 +1057,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations,
                           itself is only a few px wide. */}
                       <svg className="absolute inset-0 h-full w-full" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
                         <polyline
-                          points={a.points.map(([x, y]) => `${x},${y}`).join(' ')}
+                          points={(Array.isArray(a.points) ? a.points : []).map(([x, y]) => `${x},${y}`).join(' ')}
                           fill="none" stroke="rgba(0,0,0,0)" strokeWidth="18"
                           strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke"
                           style={{ pointerEvents: 'stroke', cursor: 'move' }}

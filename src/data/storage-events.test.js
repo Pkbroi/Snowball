@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { clear, get } from 'idb-keyval';
+import { clear, get, set } from 'idb-keyval';
 
 // L5: mirror the week-doc failure mock (storage-weekdoc-failure.test.js)
 // — fail IndexedDB `set` for event keys while globalThis.__failEv is
@@ -170,5 +170,28 @@ describe('events', () => {
     await initStorage();
     expect(localStorage.getItem('sb_pending_event_saves')).toBeNull();
     expect((await getEventGrid(ev.id)).rows[0].cells[g.cols[0].id]).toEqual({ t: 'text', v: 'mid-edit' });
+  });
+
+  it('a malformed stored grid is normalised instead of crash-looping the journal', async () => {
+    const ev = await createEvent('E', 'Nifty 50');
+    await set(`sb_ev_${ev.id}`, {
+      v: 1,
+      locked: 'yes',
+      cols: [{ id: 'c1' }, { id: 'c2', w: 'wide' }, null, { w: 100 }],
+      rows: [
+        { id: 'r1' }, // no cells, no h
+        { id: 'r2', h: 90, cells: { c1: { t: 'text' }, c2: { t: 'image', ann: { nope: true } } } },
+        null,
+      ],
+    });
+    const g = await getEventGrid(ev.id);
+    expect(g.locked).toBe(true);
+    expect(g.cols).toEqual([{ id: 'c1', w: 180 }, { id: 'c2', w: 180 }]);
+    expect(g.rows[0]).toEqual({ id: 'r1', h: 120, cells: {} });
+    expect(g.rows[1].cells.c1).toEqual({ t: 'text', v: '' });
+    expect(g.rows[1].cells.c2).toEqual({ t: 'image' }); // non-array ann dropped
+    // An empty cols list would brick the grid: default shape instead.
+    await set(`sb_ev_${ev.id}`, { v: 1, cols: [], rows: [] });
+    expect(await getEventGrid(ev.id)).toEqual(defaultEventGrid());
   });
 });

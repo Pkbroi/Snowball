@@ -71,8 +71,24 @@ function createWindow() {
   }
 }
 
+// Single instance: launching the exe again must focus the running
+// window, not open a second process on the same database — two
+// renderers hold separate in-memory caches and debounced saves, so
+// edits in one could be overwritten by a stale save from the other.
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    const win = BrowserWindow.getAllWindows()[0];
+    if (win) {
+      if (win.isMinimized()) win.restore();
+      win.focus();
+    }
+  });
+}
+
 app.whenReady().then(() => {
-  createWindow();
+  if (BrowserWindow.getAllWindows().length === 0 && app.hasSingleInstanceLock()) createWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });

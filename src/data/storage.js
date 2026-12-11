@@ -60,8 +60,11 @@ const revokeAllThumbUrls = () => {
  *  group / All-years view opened later in the same session, and the
  *  URLs leaked until reload. Revoked per cell on delete/replace and
  *  cleared wholesale on initStorage, next to the event image cache. */
-const groupThumbUrlCache = new Map(); // `${dsPrefix}thumb_${weekId}_${dayName}` -> blob: URL
+const groupThumbUrlCache = new Map();
+const groupThumbEpochs = new Map(); // tKey -> invalidation count (delete during load) // `${dsPrefix}thumb_${weekId}_${dayName}` -> blob: URL
 const revokeGroupThumbFor = (weekId, dayName) => {
+  const epochKey = `${dsPrefix()}thumb_${weekId}_${dayName}`;
+  groupThumbEpochs.set(epochKey, (groupThumbEpochs.get(epochKey) ?? 0) + 1);
   const tKey = `${dsPrefix()}thumb_${weekId}_${dayName}`;
   const url = groupThumbUrlCache.get(tKey);
   if (url) {
@@ -129,6 +132,9 @@ export const loadThumb = async (weekId, dayName) => {
   try {
     const val = await get(key);
     if (val instanceof Blob) {
+      // Deleted while the load was in flight: the sentinel must win,
+      // or the grid keeps showing the deleted chart until reload.
+      if (memCache.get(key) === 'DELETED' || memCache.get(imgKey(weekId, dayName)) === 'DELETED') return;
       memCache.set(key, val);
       notifyThumbs([weekId]);
     } else {
@@ -246,6 +252,14 @@ export const switchDataset = async (id) => {
   // the new dataset — an unflushed save would write an empty document
   // over the old dataset's data (or delete its document outright).
   await flushAllWeekDocs();
+  // A failed flush means the edit exists only in this dataset's
+  // memCache: switching would clear the cache (edit lost) and leave a
+  // stale failed entry that the unload stash would later write under
+  // the NEW dataset's prefix. Abort the switch instead; the caller
+  // alerts and the user can retry once storage recovers.
+  if (getFailedWeekSaves().length > 0) {
+    throw new Error('Some recent edits could not be saved (storage error), so the switch was cancelled to avoid losing them. Try again in a moment.');
+  }
   currentDatasetId = id;
   await set('sb_current_dataset', id);
   await initStorage();
@@ -336,6 +350,7 @@ export const renameEvent = async (id, name) => {
   return next.find((e) => e.id === id) ?? null;
 };
 export const deleteEvent = async (id) => {
+  deletedEventIds.add(id); // an in-flight save must not rewrite the grid after deletion
   // Drop any pending save first: a debounced write firing after the
   // delete would resurrect the grid, and a leftover unload-stash entry
   // would replay it back at the next launch.
@@ -359,7 +374,29 @@ export const defaultEventGrid = () => ({
 });
 export const getEventGrid = async (eventId) => {
   const g = await get(eventGridKey(eventId));
-  return g && Array.isArray(g.cols) && Array.isArray(g.rows) ? g : defaultEventGrid();
+  if (!g || !Array.isArray(g.cols) || !Array.isArray(g.rows)) return defaultEventGrid();
+  // Normalise shapes a damaged/imported grid doc can carry, so opening
+  // the event never crash-loops the journal: every col/row needs an id
+  // and numeric size, every row a cells object, text cells a string,
+  // image ann an array. An empty cols/rows list would brick the grid
+  // (no cell to right-click), so it falls back to the default shape.
+  const cols = g.cols.filter((c) => c && typeof c === 'object' && c.id != null)
+    .map((c) => ({ id: c.id, w: Number.isFinite(c.w) ? c.w : 180 }));
+  const rows = g.rows.filter((r) => r && typeof r === 'object' && r.id != null)
+    .map((r) => {
+      const cells = {};
+      if (r.cells && typeof r.cells === 'object') {
+        for (const [colId, cell] of Object.entries(r.cells)) {
+          if (!cell || typeof cell !== 'object') continue;
+          if (cell.t === 'text') cells[colId] = { t: 'text', v: typeof cell.v === 'string' ? cell.v : '' };
+          else if (cell.t === 'image') cells[colId] = Array.isArray(cell.ann) ? { t: 'image', ann: cell.ann } : { t: 'image' };
+        }
+      }
+      return { id: r.id, h: Number.isFinite(r.h) ? r.h : 120, cells };
+    });
+  if (!cols.length || !rows.length) return defaultEventGrid();
+  const { locked, ...rest } = g;
+  return { ...rest, cols, rows, ...(locked ? { locked: true } : {}) };
 };
 /** Drop one entry from a localStorage unload stash. The stash is only
  *  a safety net for edits IndexedDB does not have yet: it is written on
@@ -386,7 +423,20 @@ const clearStashEntry = (stashKey, entryKey) => {
     else localStorage.setItem(stashKey, JSON.stringify(entries));
   } catch { /* best effort — the IndexedDB write already landed */ }
 };
-export const saveEventGrid = async (eventId, grid) => {
+const deletedEventIds = new Set(); // in-flight saves must not resurrect a deleted event's grid
+const eventSaveChains = new Map(); // eventId -> promise chain serialising grid writes
+export const saveEventGrid = (eventId, grid) => {
+  if (deletedEventIds.has(eventId)) return Promise.resolve();
+  // Serialise writes per event (the week-doc discipline): overlapping
+  // saves used to rely on IndexedDB transaction creation order to land
+  // newest-last, which idb-keyval's async store acquisition does not
+  // guarantee — a reorder reverted the grid with nothing left to retry.
+  const prev = eventSaveChains.get(eventId) ?? Promise.resolve();
+  const run = prev.then(() => writeEventGrid(eventId, grid));
+  eventSaveChains.set(eventId, run.catch(() => {}));
+  return run;
+};
+const writeEventGrid = async (eventId, grid) => {
   // Record the latest grid first: if this write is still in flight (or
   // fails) when the page unloads, the unload stash below still has it.
   pendingEventGrids.set(eventId, grid);
@@ -446,8 +496,15 @@ export const scheduleEventGridSave = (eventId, grid) => {
   if (prev != null) clearTimeout(prev);
   eventSaveTimers.set(eventId, setTimeout(() => {
     eventSaveTimers.delete(eventId);
-    saveEventGrid(eventId, grid).catch(() => {});
+    // Write the LATEST pending grid, not the one captured when the
+    // timer was armed — a newer edit may have superseded it.
+    saveEventGrid(eventId, pendingEventGrids.get(eventId) ?? grid).catch(() => {});
   }, EVENT_SAVE_DEBOUNCE_MS));
+};
+/** Await every pending event-grid save (export must include the latest edit). */
+export const flushPendingEventGrids = async () => {
+  const pending = [...pendingEventGrids.entries()];
+  await Promise.all(pending.map(([id, grid]) => saveEventGrid(id, grid)));
 };
 const PENDING_EVENT_SAVES_KEY = 'sb_pending_event_saves';
 const stashPendingEventGridsSync = () => {
@@ -529,6 +586,7 @@ export const setEventCellImage = async (eventId, rowId, colId, file) => {
   const key = eventImgKey(eventId, rowId, colId);
   await set(key, file);
   const cacheKey = `${eventId}|${rowId}|${colId}`;
+  eventImgLoadInflight.delete(cacheKey); // supersede any in-flight load of the old picture
   // L4: a re-drop used to orphan the previous object URL — revoke it
   // before the cache entry is overwritten.
   const prev = eventImgUrlCache.get(cacheKey);
@@ -537,14 +595,32 @@ export const setEventCellImage = async (eventId, rowId, colId, file) => {
   eventImgUrlCache.set(cacheKey, url);
   return url;
 };
-export const getEventCellImage = async (eventId, rowId, colId) => {
+const eventImgLoadInflight = new Map(); // cacheKey -> promise (dedupe concurrent loads)
+export const getEventCellImage = (eventId, rowId, colId) => {
   const cacheKey = `${eventId}|${rowId}|${colId}`;
-  if (eventImgUrlCache.has(cacheKey)) return eventImgUrlCache.get(cacheKey);
-  const blob = await get(eventImgKey(eventId, rowId, colId));
-  if (!blob) return null;
-  const url = URL.createObjectURL(blob);
-  eventImgUrlCache.set(cacheKey, url);
-  return url;
+  if (eventImgUrlCache.has(cacheKey)) return Promise.resolve(eventImgUrlCache.get(cacheKey));
+  // The grid identity changes per keystroke, so the load effect can
+  // ask twice while a read is in flight; without dedupe two object
+  // URLs were created and one leaked, never revoked.
+  if (eventImgLoadInflight.has(cacheKey)) return eventImgLoadInflight.get(cacheKey);
+  const load = (async () => {
+    try {
+      const blob = await get(eventImgKey(eventId, rowId, colId));
+      if (!blob) return null;
+      const url = URL.createObjectURL(blob);
+      // Deleted/replaced while loading: the newer cache state wins.
+      if (eventImgLoadInflight.get(cacheKey) !== load) {
+        revokeBlobUrl(url);
+        return eventImgUrlCache.get(cacheKey) ?? null;
+      }
+      eventImgUrlCache.set(cacheKey, url);
+      return url;
+    } finally {
+      eventImgLoadInflight.delete(cacheKey);
+    }
+  })();
+  eventImgLoadInflight.set(cacheKey, load);
+  return load;
 };
 export const getEventCellBlob = async (eventId, rowId, colId) => get(eventImgKey(eventId, rowId, colId));
 
@@ -553,6 +629,7 @@ export const getEventCellBlob = async (eventId, rowId, colId) => get(eventImgKey
  *  cell entry ({ t: 'image' }) via saveEventGrid. */
 export const deleteEventCellImage = async (eventId, rowId, colId) => {
   const cacheKey = `${eventId}|${rowId}|${colId}`;
+  eventImgLoadInflight.delete(cacheKey); // an in-flight load must not re-cache the deleted picture
   const prev = eventImgUrlCache.get(cacheKey);
   if (prev) {
     try { URL.revokeObjectURL(prev); } catch { /* already revoked */ }
@@ -566,26 +643,35 @@ export const deleteEventCellImage = async (eventId, rowId, colId) => {
  *  (like addColumn does) so a just-typed, not-yet-flushed edit is not
  *  lost to a stale re-read; saves the usual way, which also cancels
  *  any pending debounced save. Never deletes the last column. */
-export const deleteEventColumn = async (eventId, grid, colId) => {
-  if (grid.cols.length <= 1) return grid;
+export const deleteEventColumn = async (eventId, getGrid, colId) => {
+  const grid = getGrid();
+  if (!grid || grid.cols.length <= 1) return grid;
   const removed = [];
-  const rows = grid.rows.map((row) => {
+  for (const row of grid.rows) {
     if (row.cells[colId]?.t === 'image') removed.push([row.id, colId]);
+  }
+  await Promise.all(removed.map(([r, c]) => deleteEventCellImage(eventId, r, c)));
+  // Apply the deletion to the LATEST grid: the grid stays interactive
+  // while the picture Blobs delete, and edits made in that window
+  // (typing, adding a row) must not be clobbered by a stale snapshot.
+  const fresh = getGrid() ?? grid;
+  if (fresh.cols.length <= 1 || !fresh.cols.some((c) => c.id === colId)) return fresh;
+  const rows = fresh.rows.map((row) => {
     if (!(colId in row.cells)) return row;
     const cells = { ...row.cells };
     delete cells[colId];
     return { ...row, cells };
   });
-  const next = { ...grid, cols: grid.cols.filter((c) => c.id !== colId), rows };
-  await Promise.all(removed.map(([r, c]) => deleteEventCellImage(eventId, r, c)));
+  const next = { ...fresh, cols: fresh.cols.filter((c) => c.id !== colId), rows };
   await saveEventGrid(eventId, next);
   return next;
 };
 
 /** Delete a whole row from an event grid: the row and its picture
  *  Blobs go. Same shape as deleteEventColumn; never deletes the last row. */
-export const deleteEventRow = async (eventId, grid, rowId) => {
-  if (grid.rows.length <= 1) return grid;
+export const deleteEventRow = async (eventId, getGrid, rowId) => {
+  const grid = getGrid();
+  if (!grid || grid.rows.length <= 1) return grid;
   const row = grid.rows.find((r) => r.id === rowId);
   const removed = [];
   if (row) {
@@ -593,8 +679,12 @@ export const deleteEventRow = async (eventId, grid, rowId) => {
       if (cell?.t === 'image') removed.push([rowId, colId]);
     }
   }
-  const next = { ...grid, rows: grid.rows.filter((r) => r.id !== rowId) };
   await Promise.all(removed.map(([r, c]) => deleteEventCellImage(eventId, r, c)));
+  // Latest grid, as in deleteEventColumn: edits during the blob
+  // deletes must survive.
+  const fresh = getGrid() ?? grid;
+  if (fresh.rows.length <= 1 || !fresh.rows.some((r) => r.id === rowId)) return fresh;
+  const next = { ...fresh, rows: fresh.rows.filter((r) => r.id !== rowId) };
   await saveEventGrid(eventId, next);
   return next;
 };
@@ -638,16 +728,18 @@ const wkKey = (weekId) => `${dsPrefix()}wk_${weekId}`;
 /** Fan a loaded week document out into the per-key memCache entries. */
 const fanOutWeekDoc = (weekId, doc) => {
   if (!doc || typeof doc !== 'object') return;
-  if (doc.label != null) memCache.set(wlblKey(weekId), doc.label);
-  if (doc.remarks != null) memCache.set(remKey(weekId), doc.remarks);
+  if (doc.label != null && (typeof doc.label === 'object' || typeof doc.label === 'string')) memCache.set(wlblKey(weekId), doc.label);
+  if (typeof doc.remarks === 'string') memCache.set(remKey(weekId), doc.remarks);
   const days = doc.days && typeof doc.days === 'object' ? doc.days : {};
   for (const [day, d] of Object.entries(days)) {
     if (!d || typeof d !== 'object') continue;
-    if (d.notes != null) memCache.set(notesKey(weekId, day), d.notes);
-    if (d.tags != null) memCache.set(tagsKey(weekId, day), d.tags);
-    if (d.meta != null) memCache.set(metaKey(weekId, day), d.meta);
-    if (d.date != null) memCache.set(dateKey(weekId, day), d.date);
-    if (d.rules != null) memCache.set(rulesKey(weekId, day), d.rules);
+    // Shape guards: a damaged/imported doc must not fan out values the
+    // getters/renderers then crash on (tags as a string broke search).
+    if (typeof d.notes === 'string') memCache.set(notesKey(weekId, day), d.notes);
+    if (Array.isArray(d.tags)) memCache.set(tagsKey(weekId, day), d.tags.filter((x) => typeof x === 'string'));
+    if (d.meta && typeof d.meta === 'object') memCache.set(metaKey(weekId, day), d.meta);
+    if (typeof d.date === 'string') memCache.set(dateKey(weekId, day), d.date);
+    if (d.rules && typeof d.rules === 'object' && !Array.isArray(d.rules)) memCache.set(rulesKey(weekId, day), d.rules);
   }
 };
 
@@ -818,7 +910,12 @@ const stashPendingWeekSavesSync = () => {
       return;
     }
     localStorage.setItem(PENDING_WEEK_SAVES_KEY, JSON.stringify(entries));
-  } catch { /* best effort — the IndexedDB flush is the primary path */ }
+  } catch (e) {
+    // Quota: a week doc with pasted pictures can exceed localStorage.
+    // The direct IDB flush may still land, but log it — the safety
+    // net is missing exactly for the biggest edits.
+    console.warn('week-save unload stash failed (localStorage quota?):', e);
+  }
 };
 /** Replay the unload stash into IndexedDB (runs at the top of
  *  initStorage, before the week docs are read). The key is removed
@@ -1300,7 +1397,24 @@ export const initStorage = async (onProgress) => {
   const storedGroups = await get('sb_groups');
   memCache.set('sb_groups', Array.isArray(storedGroups) ? storedGroups.filter(isGroupEntry) : []);
   const storedEvents = await get('sb_events');
-  memCache.set('sb_events', Array.isArray(storedEvents) ? storedEvents.filter(isEventEntry) : []);
+  const eventEntries = Array.isArray(storedEvents) ? storedEvents.filter(isEventEntry) : [];
+  memCache.set('sb_events', eventEntries);
+  // Sweep orphan event data: a delete that failed midway (or an
+  // in-flight save landing after deletion) leaves sb_ev_* keys whose
+  // event is no longer registered; export would carry them forever.
+  // Only when the registry itself read as an array — a damaged
+  // registry must never make every event look orphaned.
+  if (Array.isArray(storedEvents)) {
+    const registered = new Set(eventEntries.map((e) => e.id));
+    const orphans = allKeys.filter((k) => {
+      if (typeof k !== 'string' || !k.startsWith('sb_ev_')) return false;
+      const rest = k.slice('sb_ev_'.length);
+      const imgAt = rest.indexOf('__img_');
+      const id = imgAt === -1 ? rest : rest.slice(0, imgAt);
+      return !registered.has(id);
+    });
+    if (orphans.length) runBatched(orphans, (k) => del(k), 16).catch(() => {});
+  }
 
   // 1. Load metadata, notes, tags, remarks, and extra weeks — current
   //    dataset only. Other datasets' keys stay in IndexedDB untouched.
@@ -1411,6 +1525,13 @@ export const loadThumbnails = async (onProgress, generation = thumbGeneration) =
             memCache.set(tKey, tBlob);
             thumbKnown.add(tKey); // round-2 improvement 4
             set(tKey, tBlob).catch(() => {});
+            // The full-res fallback URL pinned the original Blob in
+            // RAM for every legacy chart; now the thumb exists, drop
+            // it (the detail page re-reads the original on demand).
+            if (memCache.get(key) === url) {
+              memCache.delete(key);
+              revokeBlobUrl(url);
+            }
           }
         } catch {
           // thumbnail generation failed, full image stays as fallback
@@ -1423,7 +1544,10 @@ export const loadThumbnails = async (onProgress, generation = thumbGeneration) =
             if (!existingMed) {
               const mBlob = await createMedium(val);
               if (mBlob && mBlob instanceof Blob && mBlob !== val && !imgEpochStaleByKey(key, epoch)) {
-                memCache.set(mKey, URL.createObjectURL(mBlob));
+                // Through the LRU, like every other medium URL — a raw
+                // memCache.set bypassed the 20-URL cap forever.
+                const rest = key.slice(`${p}img_`.length);
+                cacheMediumUrl(rest.slice(0, rest.lastIndexOf('_')), rest.slice(rest.lastIndexOf('_') + 1), URL.createObjectURL(mBlob));
                 set(mKey, mBlob).catch(() => {});
               }
             }
@@ -1498,6 +1622,7 @@ export const getStoredImg = (weekId, dayName) => {
 export const getStoredThumbFor = async (datasetId, weekId, dayName) => {
   const tKey = `sb_ds_${datasetId}__thumb_${weekId}_${dayName}`;
   if (groupThumbUrlCache.has(tKey)) return groupThumbUrlCache.get(tKey);
+  const epoch = groupThumbEpochs.get(tKey) ?? 0;
   let url = null;
   const thumb = await get(tKey).catch(() => null);
   if (thumb instanceof Blob) url = URL.createObjectURL(thumb);
@@ -1506,6 +1631,12 @@ export const getStoredThumbFor = async (datasetId, weekId, dayName) => {
     const img = await get(`sb_ds_${datasetId}__img_${weekId}_${dayName}`).catch(() => null);
     if (img instanceof Blob) url = URL.createObjectURL(img);
     else if (typeof img === 'string' && img.startsWith('data:image')) url = img;
+  }
+  // Deleted while loading: revokeGroupThumbFor already ran, so caching
+  // now would resurrect the deleted chart in group/All-years views.
+  if ((groupThumbEpochs.get(tKey) ?? 0) !== epoch) {
+    if (url && url.startsWith('blob:')) revokeBlobUrl(url);
+    return null;
   }
   if (url) groupThumbUrlCache.set(tKey, url);
   return url;
@@ -1525,6 +1656,17 @@ export const getStoredImgAsync = async (weekId, dayName) => {
     ? dataURLtoBlob(val)
     : val;
   const url = blob instanceof Blob ? URL.createObjectURL(blob) : blob;
+  // Deleted (or replaced) while the read was in flight: the sentinel /
+  // newer cached URL must win, not this stale read.
+  const raced = memCache.get(imgKey(weekId, dayName));
+  if (raced === 'DELETED') {
+    if (typeof url === 'string' && url.startsWith('blob:')) revokeBlobUrl(url);
+    return null;
+  }
+  if (raced) {
+    if (typeof url === 'string' && url.startsWith('blob:') && url !== raced) revokeBlobUrl(url);
+    return raced;
+  }
   memCache.set(imgKey(weekId, dayName), url);
   return url;
 };
@@ -1779,6 +1921,7 @@ export const setStoredImg = async (weekId, dayName, val) => {
     mediumLru.delete(kMed); // perf 2: the deleted medium is no longer cached
     memCache.delete(kMeta);
     thumbKnown.delete(kThumb); // round-2 improvement 4
+    revokeThumbUrl(weekId, dayName); // the thumb URL cache entry must not leak
     revokeGroupThumbFor(weekId, dayName); // M1: the group / All-years view must not keep showing the deleted chart
     cancelThumbEviction(weekId, dayName);
     scheduleWeekSave(weekId); // image meta lives in the week document now
@@ -2039,7 +2182,7 @@ export const getRemarksPreview = (weekId, fallback = '', maxLines = 5) => {
 /* ─── Week label overrides ─── */
 export const getWeekLabel = (weekId) => {
   const obj = memCache.get(wlblKey(weekId));
-  return obj ?? null;
+  return obj != null && (typeof obj === 'object' || typeof obj === 'string') ? obj : null;
 };
 export const setWeekLabel = (weekId, obj) => {
   memCache.set(wlblKey(weekId), obj);
@@ -2114,6 +2257,7 @@ export const deleteWeekData = async (weekId) => {
     dels.push(del(annKey(weekId, dayName)));
     memCache.delete(dateKey(weekId, dayName));
     dels.push(del(dateKey(weekId, dayName)));
+    memCache.delete(rulesKey(weekId, dayName)); // scores live in the week doc; cache must not outlive it
   });
   await Promise.all(dels);
 };
@@ -2166,7 +2310,7 @@ export const normalizeRichTextHtml = (html) => {
  *  eaten as a tag. */
 export const getNotesText = (weekId, dayName, fallback = '') => {
   const html = getNotes(weekId, dayName) ?? fallback;
-  if (!html) return '';
+  if (!html || typeof html !== 'string') return '';
   return decodeHtmlEntities(html.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
 };
 
@@ -2193,7 +2337,10 @@ export const setRuleScores = (weekId, dayName, scores) => {
    Absent → the six draft defaults; an explicitly empty list stays empty,
    so deleting every parameter is a real (persisted) choice, not a reset. */
 const paramsKey = () => `${dsPrefix()}eval_params`;
-export const getParameters = () => memCache.get(paramsKey()) ?? DEFAULT_PARAMS;
+export const getParameters = () => {
+  const stored = memCache.get(paramsKey());
+  return Array.isArray(stored) ? stored : DEFAULT_PARAMS;
+};
 /** The parameter set of any dataset (not just the current one) — the
     cross-year views need the set each shown week belongs to. */
 export const getParametersFor = async (datasetId) => {
@@ -2207,7 +2354,10 @@ export const setParameters = async (params) => {
 };
 
 /* ─── Trade Tags (Array of strings) ─── */
-export const getTags = (weekId, dayName) => memCache.get(tagsKey(weekId, dayName)) ?? [];
+export const getTags = (weekId, dayName) => {
+  const stored = memCache.get(tagsKey(weekId, dayName));
+  return Array.isArray(stored) ? stored.filter((x) => typeof x === 'string') : [];
+};
 export const setTags = (weekId, dayName, tags) => {
   if (tags && tags.length > 0) {
     memCache.set(tagsKey(weekId, dayName), tags);
@@ -2224,7 +2374,10 @@ export const setTags = (weekId, dayName, tags) => {
    'arrow-yellow' | 'comment'. Stored like tags (memCache + IndexedDB),
    so backup/export picks the key up automatically (sb_ds_ prefix). */
 const annKey = (weekId, dayName) => `${dsPrefix()}ann_${weekId}_${dayName}`;
-export const getAnnotations = (weekId, dayName) => memCache.get(annKey(weekId, dayName)) ?? [];
+export const getAnnotations = (weekId, dayName) => {
+  const stored = memCache.get(annKey(weekId, dayName));
+  return Array.isArray(stored) ? stored.filter((a) => a && typeof a === 'object' && typeof a.type === 'string') : [];
+};
 export const setAnnotations = async (weekId, dayName, anns) => {
   if (anns && anns.length > 0) {
     memCache.set(annKey(weekId, dayName), anns);
@@ -2353,6 +2506,7 @@ export const scanDays = async ({ index = null, parsed = null } = {}) => {
       days: [],
     };
     for (const [dayName, d] of Object.entries(days)) {
+      if (!DAYS.includes(dayName)) continue; // malformed doc: no Sat/Sun cells
       if (!d || typeof d !== 'object') continue;
       const dayEntry = {
         tags: Array.isArray(d.tags) ? d.tags.map((t) => String(t).toLowerCase()) : [],
@@ -2469,11 +2623,54 @@ const blobToDataURL = (blob) =>
 // browser network stack (slow, failure-prone, and unable to handle large
 // payloads without freezing).
 
+/** Drop every pending-save record and both unload stashes. Called
+ *  after import/format wipes: leftovers otherwise resurrect pre-wipe
+ *  documents (a pending event timer overwriting the imported grid, a
+ *  stash replaying over it at next launch, a deleted week's id in
+ *  weekSaveDead making the restored week silently un-saveable). */
+const clearAllSaveState = () => {
+  for (const t of weekSaveTimers.values()) clearTimeout(t);
+  weekSaveTimers.clear();
+  weekSaveState.clear();
+  weekSaveDead.clear();
+  for (const t of eventSaveTimers.values()) clearTimeout(t);
+  eventSaveTimers.clear();
+  pendingEventGrids.clear();
+  eventSaveState.clear();
+  eventSaveChains.clear();
+  deletedEventIds.clear();
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(PENDING_WEEK_SAVES_KEY);
+      localStorage.removeItem(PENDING_EVENT_SAVES_KEY);
+    }
+  } catch { /* best effort */ }
+};
+/** Drop week-stash entries belonging to one dataset prefix (format /
+ *  delete of a non-current dataset must not clear other datasets' nets). */
+const clearWeekStashByPrefix = (prefix) => {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const raw = localStorage.getItem(PENDING_WEEK_SAVES_KEY);
+    if (!raw) return;
+    const entries = JSON.parse(raw);
+    if (!entries || typeof entries !== 'object') return;
+    let changed = false;
+    for (const k of Object.keys(entries)) {
+      if (k.startsWith(prefix)) { delete entries[k]; changed = true; }
+    }
+    if (!changed) return;
+    if (Object.keys(entries).length === 0) localStorage.removeItem(PENDING_WEEK_SAVES_KEY);
+    else localStorage.setItem(PENDING_WEEK_SAVES_KEY, JSON.stringify(entries));
+  } catch { /* best effort */ }
+};
+
 export const exportDatabase = async (onProgress) => {
   // Flush pending week-document saves first, so the backup includes the
   // latest edits (a note typed seconds ago is otherwise still only in
   // the memory cache).
   await flushAllWeekDocs();
+  await flushPendingEventGrids(); // the backup must hold the latest event edit too
   // ONE clean backup of the whole database: every dataset (all indexes and
   // years), plus the registry and the current selection, so a single file
   // restores everything. Entries are sorted by key, so the file is
@@ -2612,6 +2809,10 @@ export const importDatabase = async (input, onProgress) => {
   // Flush pending week-document saves before wiping: a save queued by an
   // edit would otherwise run after the wipe and resurrect its document.
   await flushAllWeekDocs();
+  // Then drop every save-state record and stash: a pending event timer
+  // or a stashed grid would otherwise overwrite the imported data, and
+  // a restored week whose id sits in weekSaveDead would never save.
+  clearAllSaveState();
 
   // The backup has validated: the target dataset becomes current now.
   if (importTargetId) currentDatasetId = importTargetId;
@@ -2667,6 +2868,7 @@ export const formatDatabase = async () => {
     allKeys.filter(k => typeof k === 'string' && k.startsWith(p)),
     (k) => del(k), 16,
   );
+  clearAllSaveState();
   revokeAllThumbUrls();
   memCache.clear();
   await initStorage();
@@ -2689,6 +2891,7 @@ export const deleteDataset = async (id) => {
   // the wipe and resurrect its document.
   await flushAllWeekDocs();
   const p = `sb_ds_${id}__`;
+  clearWeekStashByPrefix(p);
   const allKeys = await keys();
   await runBatched(
     allKeys.filter((k) => typeof k === 'string' && k.startsWith(p)),
@@ -2729,6 +2932,7 @@ export const deleteIndex = async (index) => {
   // the wipe and resurrect its document.
   await flushAllWeekDocs();
   const doomedIds = new Set(doomed.map((d) => d.id));
+  for (const id of doomedIds) clearWeekStashByPrefix(`sb_ds_${id}__`);
   const allKeys = await keys();
   const doomedKeys = allKeys.filter(
     (k) => typeof k === 'string' && [...doomedIds].some((id) => k.startsWith(`sb_ds_${id}__`)),

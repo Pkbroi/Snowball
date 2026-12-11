@@ -9,7 +9,7 @@ import { ANN_ARROW_STYLE } from './annMarks.js';
    Not interactive: open the fullscreen chart to move, edit or delete
    a mark. Extracted from TradeDetail.jsx 2026-12-11. */
 export default function ReadOnlyMarks({ annotations, testId = 'inline-ann-mark' }) {
-  return annotations.map((a) => {
+  return (Array.isArray(annotations) ? annotations : []).map((a) => {
     if (a.type === 'line') {
       return (
         <div key={a.id} data-testid={testId} data-ann-type="line"
@@ -23,7 +23,7 @@ export default function ReadOnlyMarks({ annotations, testId = 'inline-ann-mark' 
       );
     }
     if (a.type === 'comment') {
-      if (!a.text || !a.text.trim()) return null;
+      if (typeof a.text !== 'string' || !a.text.trim()) return null;
       return (
         <div key={a.id} data-testid={testId} data-ann-type="comment"
           className="absolute rounded-full bg-black/85 border border-white/40 p-2 text-[13px] font-bold text-white whitespace-pre-wrap break-words"

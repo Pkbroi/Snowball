@@ -90,6 +90,22 @@ describe('parseBackup', () => {
     );
   });
 
+  it('rejects an empty backup instead of wiping the current dataset', async () => {
+    // [] used to pass the no-Snowball-data guard and take the legacy
+    // path: wipe the current dataset, write nothing.
+    await expect(parseBackup('[]', OPTS)).rejects.toThrow('contains no Snowball data');
+  });
+
+  it('dedupes duplicate keys (last wins) so validation sees what gets written', async () => {
+    const json = JSON.stringify([
+      ['sb_datasets', [CURRENT]],
+      ['sb_datasets', 'malformed-second-copy'],
+    ]);
+    // The malformed second copy is the one that would land in
+    // IndexedDB, so it is the one validation must reject.
+    await expect(parseBackup(json, OPTS)).rejects.toThrow('sb_datasets');
+  });
+
   it('rejects a backup with no Snowball keys', async () => {
     await expect(parseBackup(JSON.stringify([['other_key', 1]]), OPTS)).rejects.toThrow(
       'contains no Snowball data',

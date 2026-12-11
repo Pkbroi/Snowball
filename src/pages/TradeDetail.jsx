@@ -126,6 +126,8 @@ export default function TradeDetail() {
   // Resolve the main chart: localStorage > router state img > static day.img
   const weekId  = trade?.weekId  ?? id;
   const dayName = trade?.day?.day ?? '';
+  const dayKeyRef = useRef('');
+  dayKeyRef.current = `${weekId}|${dayName}`;
 
   // Previous / next day — step through the journal in grid order (week
   // rows top to bottom, Monday to Friday inside each week), empty days
@@ -774,6 +776,7 @@ export default function TradeDetail() {
           imgBlurred={!fullLoaded}
           annotations={annotations}
           onPersistAnnotations={persistAnnotations}
+          onAnnotationsPreview={setAnnotationsState}
           onClose={() => setExpanded(false)}
           getOriginalUrl={() => getStoredImgAsync(weekId, dayName)}
           downloadSuggestedName={`Snowball ${[trade?.weekStart, trade?.weekEnd, dayName].filter(Boolean).join(' ') || weekId}.png`.replace(/[\\/:*?"<>|]+/g, '-')}
@@ -1064,7 +1067,12 @@ export default function TradeDetail() {
             if (file) {
               e.preventDefault();
               e.stopPropagation();
+              const dropDayKey = dayKeyRef.current;
               const dataUrl = await fileToDataUrl(file);
+              // The editor instance is shared across day changes: if
+              // the day changed while the file converted, inserting
+              // now would put the picture in the wrong day's notes.
+              if (dayKeyRef.current !== dropDayKey) return;
               const quill = quillRef.current?.getEditor();
               if (quill) {
                 const range = quill.getSelection(true) || { index: quill.getLength() };
@@ -1082,7 +1090,7 @@ export default function TradeDetail() {
               the panel sets it if the parameter list grows longer. */}
           <div className="relative w-full flex-1 grid" style={{ transformStyle: 'preserve-3d', transform: notesView === 'evaluation' ? 'rotateY(180deg)' : 'rotateY(0deg)', transition: 'transform 0.6s ease' }}>
             {/* Notes face */}
-            <div className="col-start-1 row-start-1 w-full flex flex-col" style={{ backfaceVisibility: 'hidden' }}>
+            <div className="col-start-1 row-start-1 w-full flex flex-col" style={{ backfaceVisibility: 'hidden' }} inert={notesView === 'evaluation' ? true : undefined}>
               {editorMounted ? (
                 <ErrorBoundary compact message="The notes editor could not load.">
                   <Suspense fallback={<NotesPlaceholder value={notesContent} onMount={() => mountEditor(true)} />}>
@@ -1094,7 +1102,7 @@ export default function TradeDetail() {
               )}
             </div>
             {/* Evaluation face: the parameter set that values the day */}
-            <div ref={evalFaceRef} className="col-start-1 row-start-1 overflow-y-auto" style={{ backfaceVisibility: 'hidden', transform: 'rotateY(180deg)' }}>
+            <div ref={evalFaceRef} className="col-start-1 row-start-1 overflow-y-auto" style={{ backfaceVisibility: 'hidden', transform: 'rotateY(180deg)' }} inert={notesView !== 'evaluation' ? true : undefined}>
               {/* Add-parameter '+' — matte black, white thick +, above the Evaluation line, right margin */}
               <div className="flex justify-end mb-2">
                 <button
