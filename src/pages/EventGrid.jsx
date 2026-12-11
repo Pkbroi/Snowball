@@ -1,5 +1,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { getEventCellImage, getEventGrid, saveEventGrid, scheduleEventGridSave, revokeEventCellImages, setEventCellImage, deleteEventCellImage, deleteEventColumn, deleteEventRow, onEventSaveStatus, getFailedEventSaves } from '../data/storage.js';
+import ChartLightbox from '../components/ChartLightbox.jsx';
+import ReadOnlyMarks from '../components/ReadOnlyMarks.jsx';
 
 /* ── Event grid ──
    The freeform grid for one event: plain boxes, no names, no day
@@ -11,8 +13,16 @@ import { getEventCellImage, getEventGrid, saveEventGrid, scheduleEventGridSave, 
    bottom edge of a row — to resize that column or row; click a cell to type
    text or numbers into it; drop a picture onto a cell, or click the
    cell and paste one, to store it there; click a picture to select
-   it, then the × at its top-right to delete it (asks first). Cell
-   images are stored as original Blobs, never re-encoded.
+   it, then the × at its top-right to delete it (asks first).
+   Double-click a picture to open it fullscreen with the same
+   annotation toolkit as the detail page (ChartLightbox); marks are
+   stored in the cell ({ t:'image', ann }) and show read-only on the
+   cell picture. The lock button in the grid header locks the
+   row/column adjustments (grid.locked, persisted per event): while
+   locked, resize handles and the structural context-menu actions are
+   off, and the header + adds a row with the last row's height;
+   content editing (typing, paste, drop, marks) stays available.
+   Cell images are stored as original Blobs, never re-encoded.
    The search bar highlights matching text cells (same blue as search
    marking elsewhere). The grid owns its own state and persists each
    change; the parent only opens/closes the event. */
@@ -38,6 +48,8 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   const [selected, setSelected] = useState(null); // { rowId, colId } — a clicked picture cell, ready to delete
   const [dragOver, setDragOver] = useState(null); // `${rowId}|${colId}`
   const [imgUrls, setImgUrls] = useState({});
+  const [imgNatural, setImgNatural] = useState({}); // key -> { w, h } natural size, for the marks overlay
+  const [lightboxCell, setLightboxCell] = useState(null); // { rowId, colId } — picture open fullscreen
   const [saveFailed, setSaveFailed] = useState(false);
   const gridRef = useRef(null);
   gridRef.current = grid;
@@ -47,7 +59,10 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     addRow() {
       const g = gridRef.current;
       if (!g) return;
-      const next = { ...g, rows: [...g.rows, { id: `r${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, h: 120, cells: {} }] };
+      // Locked: the new row copies the last row's height, so the
+      // locked-in dimensions carry down the grid.
+      const h = g.locked && g.rows.length ? g.rows[g.rows.length - 1].h : 120;
+      const next = { ...g, rows: [...g.rows, { id: `r${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, h, cells: {} }] };
       setGrid(next);
       saveEventGrid(event.id, next);
     },
@@ -60,7 +75,9 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     setEditing(null);
     setMenu(null);
     setSelected(null);
+    setLightboxCell(null);
     setImgUrls({});
+    setImgNatural({});
     getEventGrid(event.id).then((g) => { if (!cancelled) setGrid(g); });
     return () => { cancelled = true; };
   }, [event.id]);
@@ -120,6 +137,23 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   const update = (next) => {
     setGrid(next);
     saveEventGrid(event.id, next);
+  };
+
+  const locked = !!grid?.locked;
+  const toggleLock = () => {
+    const g = gridRef.current;
+    if (!g) return;
+    setMenu(null);
+    update({ ...g, locked: !g.locked });
+  };
+
+  // Marks from the fullscreen chart persist inside the cell.
+  const persistCellAnnotations = async (rowId, colId, ann) => {
+    const g = gridRef.current;
+    if (!g) return;
+    const next = setCellIn(g, rowId, colId, { t: 'image', ann });
+    setGrid(next);
+    await saveEventGrid(event.id, next);
   };
 
   const addColumn = (side) => {
@@ -287,6 +321,19 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         {saveFailed && (
           <span data-testid="event-save-failed" className="text-[#ef4444] text-[12px] font-bold">Save failed</span>
         )}
+        {/* Lock the row/column adjustments: while locked, resizing and
+            structural changes are off and + adds a row with the last
+            row's height. Content editing stays available. */}
+        <button
+          data-testid="event-lock-btn"
+          title={locked ? 'Unlock row/column adjustments' : 'Lock row/column adjustments'}
+          aria-label={locked ? 'Unlock row/column adjustments' : 'Lock row/column adjustments'}
+          aria-pressed={locked}
+          onClick={toggleLock}
+          className={`ml-auto flex items-center justify-center w-9 h-9 rounded-full border transition-colors ${locked ? 'bg-white text-black border-white' : 'bg-black text-white border-[#424242] hover:bg-[#2f2f2f]'}`}
+        >
+          <span className="material-symbols-outlined text-[20px]">{locked ? 'lock' : 'lock_open'}</span>
+        </button>
       </div>
       {grid === null ? (
         <div className="py-16 text-center text-on-surface-variant font-label-md text-label-md">Loading event…</div>
@@ -321,6 +368,11 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
                         setSelected(null);
                         setEditing({ rowId: row.id, colId: col.id });
                       }}
+                      onDoubleClick={() => {
+                        // Double-click a picture: fullscreen with the
+                        // same annotation toolkit as the detail page.
+                        if (cell?.t === 'image') setLightboxCell({ rowId: row.id, colId: col.id });
+                      }}
                       onContextMenu={(e) => onCellContextMenu(e, row.id, col.id)}
                       onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; setDragOver(key); }}
                       onDragLeave={() => setDragOver((k) => (k === key ? null : k))}
@@ -350,40 +402,79 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
                           className="w-full h-full bg-transparent resize-none outline-none text-white font-bold text-[13px] p-2 block"
                         />
                       ) : cell?.t === 'image' ? (
-                        <img
-                          src={imgUrls[key]}
-                          alt=""
-                          draggable={false}
-                          className="w-full h-full object-contain pointer-events-none select-none"
-                        />
+                        <>
+                          <img
+                            src={imgUrls[key]}
+                            alt=""
+                            draggable={false}
+                            onLoad={(e) => {
+                              const { naturalWidth: w, naturalHeight: h } = e.currentTarget;
+                              setImgNatural((prev) => (prev[key]?.w === w && prev[key]?.h === h ? prev : { ...prev, [key]: { w, h } }));
+                            }}
+                            className="w-full h-full object-contain pointer-events-none select-none"
+                          />
+                          {/* Marks from the fullscreen chart, read-only,
+                              over the displayed picture (contain math). */}
+                          {cell.ann?.length > 0 && imgNatural[key] && (() => {
+                            const nat = imgNatural[key];
+                            const scale = Math.min(col.w / nat.w, row.h / nat.h);
+                            const w = nat.w * scale;
+                            const h = nat.h * scale;
+                            return (
+                              <div
+                                data-testid={`event-ann-overlay-${row.id}-${col.id}`}
+                                className="absolute z-[5] pointer-events-none"
+                                style={{ left: (col.w - w) / 2, top: (row.h - h) / 2, width: w, height: h }}
+                              >
+                                <ReadOnlyMarks annotations={cell.ann} testId="event-ann-mark" />
+                              </div>
+                            );
+                          })()}
+                        </>
                       ) : cell?.t === 'text' ? (
                         <div className="w-full h-full p-2 text-white font-bold text-[13px] whitespace-pre-wrap break-words overflow-hidden">
                           {cell.v}
                         </div>
                       ) : null}
-                      {/* Selected picture: × at the top-right deletes it (asks first). */}
-                      {isSelected && cell?.t === 'image' && (
-                        <button
-                          data-testid={`event-cell-del-img-${row.id}-${col.id}`}
-                          title="Delete picture"
-                          onClick={(e) => { e.stopPropagation(); deletePicture(row.id, col.id); }}
-                          className="absolute top-1 right-1 z-30 w-[20px] h-[20px] rounded-full bg-black border border-white/70 text-white text-[13px] font-black leading-none flex items-center justify-center hover:bg-[#dc2626]"
-                        >
-                          ×
-                        </button>
+                      {/* Selected picture: × at the picture's own
+                          top-right corner deletes it (asks first). The
+                          picture is object-contain, so the corner is
+                          computed from the displayed picture rect, not
+                          the cell corner. */}
+                      {isSelected && cell?.t === 'image' && (() => {
+                        const nat = imgNatural[key];
+                        const scale = nat ? Math.min(col.w / nat.w, row.h / nat.h) : null;
+                        const picW = nat ? nat.w * scale : col.w;
+                        const picH = nat ? nat.h * scale : row.h;
+                        return (
+                          <button
+                            data-testid={`event-cell-del-img-${row.id}-${col.id}`}
+                            title="Delete picture"
+                            aria-label="Delete picture"
+                            onClick={(e) => { e.stopPropagation(); deletePicture(row.id, col.id); }}
+                            onDoubleClick={(e) => e.stopPropagation()}
+                            className="absolute z-30 w-[24px] h-[24px] rounded-full bg-black border border-white text-white leading-none flex items-center justify-center shadow-[0_1px_4px_rgba(0,0,0,0.8)] hover:bg-[#dc2626]"
+                            style={{ left: (col.w + picW) / 2 - 28, top: (row.h - picH) / 2 + 4 }}
+                          >
+                            <span className="material-symbols-outlined text-[16px]">delete</span>
+                          </button>
+                        );
+                      })()}
+                      {/* Column/row resize handles — off while locked. */}
+                      {!locked && (
+                        <>
+                          <div
+                            className="absolute top-0 right-0 w-[6px] h-full cursor-col-resize z-20 hover:bg-white/20"
+                            onPointerDown={(e) => startResize(e, 'col', col.id)}
+                            onClick={(e) => e.stopPropagation()}
+                          />
+                          <div
+                            className="absolute bottom-0 left-0 h-[6px] w-full cursor-row-resize z-20 hover:bg-white/20"
+                            onPointerDown={(e) => startResize(e, 'row', row.id)}
+                            onClick={(e) => e.stopPropagation()}
+                          />
+                        </>
                       )}
-                      {/* Column resize: drag this cell's right edge. */}
-                      <div
-                        className="absolute top-0 right-0 w-[6px] h-full cursor-col-resize z-20 hover:bg-white/20"
-                        onPointerDown={(e) => startResize(e, 'col', col.id)}
-                        onClick={(e) => e.stopPropagation()}
-                      />
-                      {/* Row resize: drag this cell's bottom edge. */}
-                      <div
-                        className="absolute bottom-0 left-0 h-[6px] w-full cursor-row-resize z-20 hover:bg-white/20"
-                        onPointerDown={(e) => startResize(e, 'row', row.id)}
-                        onClick={(e) => e.stopPropagation()}
-                      />
                     </div>
                   );
                 })}
@@ -407,8 +498,10 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
           >
             <button
               data-testid="ev-ctx-add-left"
+              disabled={locked}
+              title={locked ? 'Locked — unlock to adjust rows/columns' : undefined}
               onClick={() => addColumn('left')}
-              className="flex w-full items-center rounded-full border border-[#424242] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap"
+              className="flex w-full items-center rounded-full border border-[#424242] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
               style={{ fontSize: '14px' }}
             >
               Add column left
@@ -416,8 +509,10 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
             <div className="mx-2 h-px bg-[#424242]" />
             <button
               data-testid="ev-ctx-add-right"
+              disabled={locked}
+              title={locked ? 'Locked — unlock to adjust rows/columns' : undefined}
               onClick={() => addColumn('right')}
-              className="flex w-full items-center rounded-full border border-[#424242] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap"
+              className="flex w-full items-center rounded-full border border-[#424242] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
               style={{ fontSize: '14px' }}
             >
               Add column right
@@ -425,8 +520,8 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
             <div className="mx-2 h-px bg-[#424242]" />
             <button
               data-testid="ev-ctx-del-col"
-              disabled={(grid?.cols.length ?? 0) <= 1}
-              title={(grid?.cols.length ?? 0) <= 1 ? 'Cannot delete the last column' : undefined}
+              disabled={locked || (grid?.cols.length ?? 0) <= 1}
+              title={locked ? 'Locked — unlock to adjust rows/columns' : (grid?.cols.length ?? 0) <= 1 ? 'Cannot delete the last column' : undefined}
               onClick={() => deleteColumn()}
               className="flex w-full items-center rounded-full border border-[#424242] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
               style={{ fontSize: '14px' }}
@@ -436,8 +531,8 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
             <div className="mx-2 h-px bg-[#424242]" />
             <button
               data-testid="ev-ctx-del-row"
-              disabled={(grid?.rows.length ?? 0) <= 1}
-              title={(grid?.rows.length ?? 0) <= 1 ? 'Cannot delete the last row' : undefined}
+              disabled={locked || (grid?.rows.length ?? 0) <= 1}
+              title={locked ? 'Locked — unlock to adjust rows/columns' : (grid?.rows.length ?? 0) <= 1 ? 'Cannot delete the last row' : undefined}
               onClick={() => deleteRow()}
               className="flex w-full items-center rounded-full border border-[#424242] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
               style={{ fontSize: '14px' }}
@@ -447,6 +542,25 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
           </div>
         </>
       )}
+
+      {/* Fullscreen chart — double-click a picture. Same lightbox and
+          toolkit as the detail page; marks persist inside the cell. */}
+      {lightboxCell && grid && (() => {
+        const { rowId, colId } = lightboxCell;
+        const cell = grid.rows.find((r) => r.id === rowId)?.cells[colId];
+        if (cell?.t !== 'image') return null;
+        const url = imgUrls[`${rowId}|${colId}`];
+        return (
+          <ChartLightbox
+            imgSrc={url}
+            annotations={cell.ann ?? []}
+            onPersistAnnotations={(ann) => persistCellAnnotations(rowId, colId, ann)}
+            onClose={() => setLightboxCell(null)}
+            getOriginalUrl={async () => url}
+            downloadSuggestedName={`Snowball ${event.name}.png`.replace(/[\\/:*?"<>|]+/g, '-')}
+          />
+        );
+      })()}
     </div>
   );
 });
