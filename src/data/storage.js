@@ -336,6 +336,14 @@ export const renameEvent = async (id, name) => {
   return next.find((e) => e.id === id) ?? null;
 };
 export const deleteEvent = async (id) => {
+  // Drop any pending save first: a debounced write firing after the
+  // delete would resurrect the grid, and a leftover unload-stash entry
+  // would replay it back at the next launch.
+  const t = eventSaveTimers.get(id);
+  if (t != null) { clearTimeout(t); eventSaveTimers.delete(id); }
+  pendingEventGrids.delete(id);
+  eventSaveState.delete(id);
+  clearStashEntry(PENDING_EVENT_SAVES_KEY, id);
   const next = getEvents().filter((e) => e.id !== id);
   memCache.set('sb_events', next);
   await set('sb_events', next);
@@ -353,6 +361,31 @@ export const getEventGrid = async (eventId) => {
   const g = await get(eventGridKey(eventId));
   return g && Array.isArray(g.cols) && Array.isArray(g.rows) ? g : defaultEventGrid();
 };
+/** Drop one entry from a localStorage unload stash. The stash is only
+ *  a safety net for edits IndexedDB does not have yet: it is written on
+ *  visibilitychange->hidden (window minimised) as well as beforeunload,
+ *  and replayed over IndexedDB at the next startup. If a newer save of
+ *  the same week/event lands after the stash was written and the entry
+ *  is left in place, the next launch replays the STALE copy over the
+ *  newer document and the later edit vanishes (reported as "when I add
+ *  the tag in the chart, it is not saving — when I get back to the
+ *  chart after sometime, the tag is not there": edit -> minimise writes
+ *  the stash -> restore -> add tag, save lands -> close -> reopen
+ *  replays the pre-tag stash). So every successful save clears its
+ *  stash entry, and deleting a week/event clears it too (a leftover
+ *  entry would resurrect the deleted document at the next launch). */
+const clearStashEntry = (stashKey, entryKey) => {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const raw = localStorage.getItem(stashKey);
+    if (!raw) return;
+    const entries = JSON.parse(raw);
+    if (!entries || typeof entries !== 'object' || !(entryKey in entries)) return;
+    delete entries[entryKey];
+    if (Object.keys(entries).length === 0) localStorage.removeItem(stashKey);
+    else localStorage.setItem(stashKey, JSON.stringify(entries));
+  } catch { /* best effort — the IndexedDB write already landed */ }
+};
 export const saveEventGrid = async (eventId, grid) => {
   // Record the latest grid first: if this write is still in flight (or
   // fails) when the page unloads, the unload stash below still has it.
@@ -365,6 +398,9 @@ export const saveEventGrid = async (eventId, grid) => {
   // (scan fix #3); a later successful save clears the failure.
   try {
     await set(eventGridKey(eventId), grid);
+    // IndexedDB now holds a grid at least as new as any stashed copy —
+    // the stash entry is stale and must not replay over this save.
+    clearStashEntry(PENDING_EVENT_SAVES_KEY, eventId);
     // A newer grid may have been recorded while this write was in flight;
     // only clear the entry this write actually persisted.
     if (pendingEventGrids.get(eventId) === grid) pendingEventGrids.delete(eventId);
@@ -416,7 +452,15 @@ export const scheduleEventGridSave = (eventId, grid) => {
 const PENDING_EVENT_SAVES_KEY = 'sb_pending_event_saves';
 const stashPendingEventGridsSync = () => {
   try {
-    if (typeof localStorage === 'undefined' || pendingEventGrids.size === 0) return;
+    if (typeof localStorage === 'undefined') return;
+    if (pendingEventGrids.size === 0) {
+      // Nothing pending or failed (a failed grid stays in
+      // pendingEventGrids): every grid is in IndexedDB, so a stash
+      // left from an earlier minimise is stale — remove it rather
+      // than replay it over newer grids at the next launch.
+      localStorage.removeItem(PENDING_EVENT_SAVES_KEY);
+      return;
+    }
     const entries = {};
     for (const [id, grid] of pendingEventGrids) entries[id] = grid;
     localStorage.setItem(PENDING_EVENT_SAVES_KEY, JSON.stringify(entries));
@@ -425,7 +469,14 @@ const stashPendingEventGridsSync = () => {
 const flushPendingEventGridsSync = () => {
   stashPendingEventGridsSync();
   for (const [id, grid] of pendingEventGrids) {
-    set(eventGridKey(id), grid).catch(() => {});
+    set(eventGridKey(id), grid).catch((e) => {
+      // Record the failure the way saveEventGrid does (L5), so the
+      // user sees "Save failed" and the stash safety net stays.
+      let st = eventSaveState.get(id);
+      if (!st) { st = { failed: false }; eventSaveState.set(id, st); }
+      if (!st.failed) { st.failed = true; notifyEventSaveStatus(); }
+      console.warn('event grid save failed:', e);
+    });
   }
 };
 /** Replay the unload stash into IndexedDB (runs in initStorage, before
@@ -692,6 +743,10 @@ const firePendingSave = (weekId) => {
     st.inflight = true;
     try {
       await writeWeekDoc(weekId);
+      // IndexedDB now holds a document at least as new as any stashed
+      // copy (the write re-reads memCache) — the stash entry is stale
+      // and must not replay over this save at the next launch.
+      clearStashEntry(PENDING_WEEK_SAVES_KEY, wkKey(weekId));
       if (st.failed) { st.failed = false; notifyWeekSaveStatus(); }
     } catch (e) {
       console.warn('week-doc save failed:', e);
@@ -754,7 +809,14 @@ const stashPendingWeekSavesSync = () => {
       entries[wkKey(weekId)] = buildWeekDoc(weekId); // null = delete the doc
       any = true;
     }
-    if (!any) return;
+    if (!any) {
+      // Nothing pending, queued, in flight or failed: every edit is
+      // already in IndexedDB, so a stash left from an earlier minimise
+      // is stale by definition — remove it rather than let the next
+      // launch replay it over newer documents.
+      localStorage.removeItem(PENDING_WEEK_SAVES_KEY);
+      return;
+    }
     localStorage.setItem(PENDING_WEEK_SAVES_KEY, JSON.stringify(entries));
   } catch { /* best effort — the IndexedDB flush is the primary path */ }
 };
@@ -788,7 +850,15 @@ const flushPendingWeekSavesSync = () => {
     const t = weekSaveTimers.get(weekId);
     if (t != null) { clearTimeout(t); weekSaveTimers.delete(weekId); }
     if (weekSaveDead.has(weekId)) continue;
-    writeWeekDoc(weekId).catch(() => {});
+    writeWeekDoc(weekId).catch((e) => {
+      // Record the failure the way the chain does: without this the
+      // week looks clean, and the stash safety net above could be
+      // dropped while the edit exists only in memCache.
+      let st = weekSaveState.get(weekId);
+      if (!st) { st = { queued: false, chain: Promise.resolve(), inflight: false, failed: false }; weekSaveState.set(weekId, st); }
+      if (!st.failed) { st.failed = true; notifyWeekSaveStatus(); }
+      console.warn('week-doc save failed:', e);
+    });
   }
 };
 let weekSaveFlushRegistered = false;
@@ -1996,6 +2066,9 @@ export const deleteWeekData = async (weekId) => {
   // resurrect the document after this delete (and any in-flight write
   // loses to this del by IndexedDB transaction order).
   weekSaveDead.add(weekId);
+  // A leftover unload-stash entry would replay the document back at
+  // the next launch — drop it with the week.
+  clearStashEntry(PENDING_WEEK_SAVES_KEY, wkKey(weekId));
   bumpSearchDataVersion(); // the week's searchable text is gone (round-2 improvement 2)
   // Every delete is collected and awaited: the old fire-and-forget dels
   // could still be in flight when the user reloaded, resurrecting the
