@@ -67,6 +67,16 @@ test('lock button locks adjustments; + copies the last row height', async ({ pag
   const lockBtn = page.getByTestId('event-lock-btn');
   await expect(lockBtn).toBeVisible();
   await expect(lockBtn).toContainText('lock_open');
+  // The lock button must be on-screen even in a narrow window (the
+  // panel is >=1481px wide; at the far right it fell off-screen and
+  // the user could not find it).
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.waitForTimeout(400);
+  const lockBox = await lockBtn.boundingBox();
+  expect(lockBox.x + lockBox.width).toBeLessThan(1280);
+  await page.screenshot({ path: `${OUT}/event-lock-narrow.png` });
+  await page.setViewportSize({ width: 1700, height: 950 });
+  await page.waitForTimeout(400);
   // Marks show read-only on the cell picture.
   await expect(page.getByTestId(`event-ann-overlay-${rowIds[0]}-${colIds[2]}`)).toBeVisible();
   await expect(page.locator('[data-testid="event-ann-mark"]')).toHaveCount(3);

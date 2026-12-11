@@ -318,22 +318,25 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         <span className="text-white/50 text-[12px]">
           {grid ? `${grid.rows.length} row${grid.rows.length === 1 ? '' : 's'} · ${grid.cols.length} column${grid.cols.length === 1 ? '' : 's'}` : 'Loading…'}
         </span>
-        {saveFailed && (
-          <span data-testid="event-save-failed" className="text-[#ef4444] text-[12px] font-bold">Save failed</span>
-        )}
         {/* Lock the row/column adjustments: while locked, resizing and
             structural changes are off and + adds a row with the last
-            row's height. Content editing stays available. */}
+            row's height. Content editing stays available. It sits in
+            the left cluster next to the count — at the panel's far
+            right it fell off-screen on narrower windows (the panel is
+            at least 1481px wide), and the user could not find it. */}
         <button
           data-testid="event-lock-btn"
           title={locked ? 'Unlock row/column adjustments' : 'Lock row/column adjustments'}
           aria-label={locked ? 'Unlock row/column adjustments' : 'Lock row/column adjustments'}
           aria-pressed={locked}
           onClick={toggleLock}
-          className={`ml-auto flex items-center justify-center w-9 h-9 rounded-full border transition-colors ${locked ? 'bg-white text-black border-white' : 'bg-black text-white border-[#424242] hover:bg-[#2f2f2f]'}`}
+          className={`flex items-center justify-center w-9 h-9 rounded-full border transition-colors ${locked ? 'bg-white text-black border-white' : 'bg-black text-white border-[#424242] hover:bg-[#2f2f2f]'}`}
         >
           <span className="material-symbols-outlined text-[20px]">{locked ? 'lock' : 'lock_open'}</span>
         </button>
+        {saveFailed && (
+          <span data-testid="event-save-failed" className="text-[#ef4444] text-[12px] font-bold">Save failed</span>
+        )}
       </div>
       {grid === null ? (
         <div className="py-16 text-center text-on-surface-variant font-label-md text-label-md">Loading event…</div>
