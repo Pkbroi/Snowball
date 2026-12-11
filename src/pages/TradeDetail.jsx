@@ -408,6 +408,17 @@ export default function TradeDetail() {
   const [imgMeta, setImgMeta] = useState(() => getImageMeta(weekId, dayName));
   const [tags, setTagsState] = useState(() => getTags(weekId, dayName));
   const [tagInput, setTagInput] = useState('');
+  // Right-click a tag chip -> Edit menu; Edit turns the chip into an
+  // inline input (same pattern as the Evaluation parameter rows). Both
+  // carry the week/day they belong to: the component stays mounted
+  // across day changes, and a menu/edit left open must not point at
+  // the previous day's tag.
+  const [tagMenu, setTagMenu] = useState(null); // { tag, x, y, weekId, dayName }
+  const [editingTag, setEditingTag] = useState(null); // { tag, weekId, dayName }
+  const [editTagValue, setEditTagValue] = useState('');
+  const tagsRowRef = useRef(null);
+  const tagMenuRef = useRef(null);
+  const editingTagRef = useRef(null); // commit guard: Enter then blur commits once
   const [tradeDate, setTradeDateState] = useState(() => getTradeDate(weekId, dayName));
   const [pickerValue, setPickerValue] = useState(() => getTradeDate(weekId, dayName));
   const dateInputRef = useRef(null);
@@ -1420,6 +1431,73 @@ export default function TradeDetail() {
     triggerSaveIndicator();
   };
 
+  /* Right-click a tag chip for an Edit option (requested 2026-12-11).
+     The menu is positioned absolute inside the tags row (like the
+     Evaluation parameter menu inside its face), so it stays glued to
+     the chip while the page scrolls. Edit turns the chip into an
+     inline input with the tag filled in, cursor at the end; Enter or
+     clicking away commits, Escape cancels. Clearing the text removes
+     the tag (same as its ×); renaming onto an existing tag merges
+     into it (case-insensitive, like addTag's duplicate guard). The
+     rename keeps the tag's place in the row and touches this day
+     only — tags are per day. */
+  const openTagMenu = (e, tag) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const row = tagsRowRef.current;
+    const rect = row?.getBoundingClientRect();
+    if (!rect) return;
+    const x = Math.max(0, Math.min(e.clientX - rect.left, rect.width - 110));
+    const y = e.clientY - rect.top + 4;
+    setTagMenu({ tag, x, y, weekId, dayName });
+  };
+  useEffect(() => {
+    if (!tagMenu) return;
+    const onDown = (e) => {
+      if (tagMenuRef.current && !tagMenuRef.current.contains(e.target)) setTagMenu(null);
+    };
+    const onKey = (e) => { if (e.key === 'Escape') setTagMenu(null); };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [tagMenu]);
+  const startEditTag = (tag) => {
+    setTagMenu(null);
+    editingTagRef.current = { tag, weekId, dayName };
+    setEditingTag({ tag, weekId, dayName });
+    setEditTagValue(tag);
+  };
+  const commitEditTag = () => {
+    const ed = editingTagRef.current;
+    if (!ed) return;
+    editingTagRef.current = null;
+    setEditingTag(null);
+    if (ed.weekId !== weekId || ed.dayName !== dayName) return;
+    const original = ed.tag;
+    const next = editTagValue.trim();
+    if (next === original) return;
+    let newTags;
+    if (!next || tags.some((t) => t !== original && t.toLowerCase() === next.toLowerCase())) {
+      newTags = tags.filter((t) => t !== original);
+    } else {
+      newTags = tags.map((t) => (t === original ? next : t));
+    }
+    setTagsState(newTags);
+    setTags(weekId, dayName, newTags);
+    triggerSaveIndicator();
+  };
+  const cancelEditTag = () => {
+    editingTagRef.current = null;
+    setEditingTag(null);
+  };
+  // Focus once when the edit input mounts, cursor at the end of the tag.
+  const focusEditTag = useCallback((el) => {
+    if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+  }, []);
+
 
 
   if (!trade) {
@@ -2136,16 +2214,35 @@ export default function TradeDetail() {
           </div>
         )}
 
-        {/* Tags — under the chart, on top of the notes section */}
-        <div className="flex items-center gap-2 flex-wrap text-sm" data-testid="tags-row">
-          {tags.map(tag => (
-            <span key={tag} className="flex items-center gap-1 bg-[#000000] text-white font-bold border border-[#424242] px-2 py-0.5 rounded-md text-[12px]">
+        {/* Tags — under the chart, on top of the notes section.
+            Right-click a chip for Edit; the chip turns into an inline
+            input (blue border while editing, like the comment box). */}
+        <div ref={tagsRowRef} className="relative flex items-center gap-2 flex-wrap text-sm" data-testid="tags-row">
+          {tags.map(tag => (editingTag && editingTag.tag === tag && editingTag.weekId === weekId && editingTag.dayName === dayName ? (
+            <span key={tag} className="flex items-center gap-1 bg-[#000000] text-white font-bold border border-[#2962ff] px-2 py-0.5 rounded-md text-[12px]">
+              <input
+                ref={focusEditTag}
+                type="text"
+                data-testid="tag-edit-input"
+                value={editTagValue}
+                onChange={(e) => setEditTagValue(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') { e.preventDefault(); commitEditTag(); }
+                  else if (e.key === 'Escape') { e.preventDefault(); cancelEditTag(); }
+                }}
+                onBlur={commitEditTag}
+                className="bg-transparent border-none p-0 text-[12px] text-white font-bold focus:outline-none focus:ring-0"
+                style={{ width: `${Math.max(editTagValue.length, 3) + 1}ch` }}
+              />
+            </span>
+          ) : (
+            <span key={tag} data-testid="tag-chip" onContextMenu={(e) => openTagMenu(e, tag)} className="flex items-center gap-1 bg-[#000000] text-white font-bold border border-[#424242] px-2 py-0.5 rounded-md text-[12px]">
               {tag}
               <button onClick={() => removeTag(tag)} className="text-white/60 hover:text-white mt-0.5">
                 <span className="material-symbols-outlined text-[12px]">close</span>
               </button>
             </span>
-          ))}
+          )))}
           <input
             type="text"
             placeholder="Add tag..."
@@ -2154,6 +2251,17 @@ export default function TradeDetail() {
             onKeyDown={addTag}
             className="bg-transparent border-none p-0 text-[12px] text-white font-bold focus:outline-none focus:ring-0 placeholder-on-surface-variant w-24"
           />
+          {tagMenu && tagMenu.weekId === weekId && tagMenu.dayName === dayName && (
+            <div ref={tagMenuRef} data-testid="tag-ctx-menu" className="absolute z-50 bg-black border border-[#424242] rounded-lg p-1.5 flex flex-col gap-1 shadow-lg" style={{ left: tagMenu.x, top: tagMenu.y }}>
+              <button
+                onClick={() => startEditTag(tagMenu.tag)}
+                data-testid="tag-ctx-edit"
+                className="text-[12px] font-bold text-white rounded-full px-3 py-1.5 border border-[#424242] hover:bg-[#2f2f2f] text-left"
+              >
+                Edit
+              </button>
+            </div>
+          )}
         </div>
 
         {/* ── Notes / freewrite area (seamless blank space, no rectangle) ── */}
