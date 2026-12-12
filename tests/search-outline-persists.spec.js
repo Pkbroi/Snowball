@@ -104,3 +104,37 @@ test('opening the remarks modal does not rewrite the stored remarks', async ({ p
   expect(st.rows).toEqual([A]);
   expect(st.outlined).toEqual([`remarks-cell-${A}`]);
 });
+
+test('tag search outline survives the return highlight expiring', async ({ page }) => {
+  // The return-from-detail highlight used to add ring-2 to the cell
+  // and remove it after 2s — removing the search ring's ring-2 with
+  // it, so the visited cell lost its blue perimeter while the search
+  // was still on (reported 2026-12-12). The older test above only
+  // waited 500ms after returning, inside the highlight window.
+  await page.goto('/');
+  const [A, B] = await addWeeks(page, 2);
+  await page.evaluate(async ([a, b]) => {
+    const s = await import('/src/data/storage.js');
+    s.setTags(a, 'Monday', ['gapup']);
+    s.setTags(b, 'Monday', ['gapup']);
+  }, [A, B]);
+
+  await page.getByTestId('search-input').fill('tag=gapup');
+  await page.waitForTimeout(500);
+  let st = await searchState(page);
+  expect(st.outlined.sort()).toEqual([`day-cell-${A}-Monday`, `day-cell-${B}-Monday`].sort());
+
+  await page.getByTestId(`day-cell-${A}-Monday`).dblclick();
+  await expect(page).toHaveURL(/\/trade\/.*/);
+  await page.getByLabel('Back to Journal').click();
+  await expect(page.getByTestId('add-week-btn')).toBeVisible();
+
+  // Wait past the 2s return-highlight expiry: both cells must still
+  // carry the full blue search ring.
+  await page.waitForTimeout(2600);
+  st = await searchState(page);
+  expect(st.input).toBe('tag=gapup');
+  expect(st.outlined.sort()).toEqual([`day-cell-${A}-Monday`, `day-cell-${B}-Monday`].sort());
+  await expect(page.getByTestId(`day-cell-${A}-Monday`)).toHaveClass(/ring-2/);
+  await expect(page.getByTestId(`day-cell-${A}-Monday`)).toHaveClass(/ring-\[#2962ff\]/);
+});

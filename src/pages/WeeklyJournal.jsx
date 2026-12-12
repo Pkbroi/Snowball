@@ -1869,9 +1869,16 @@ export default function WeeklyJournal() {
           cellEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
         }
 
-        cellEl.classList.add('ring-2', 'ring-primary', 'ring-offset-2', 'ring-offset-black');
+        // Return highlight via inline outline, NOT ring classes: the
+        // old classList add/remove of ring-2 also removed the search
+        // ring's ring-2 (same class), so the visited cell lost its
+        // blue search perimeter when the highlight expired, while the
+        // search was still on (reported 2026-12-12). Inline style
+        // composes with the ring and clears cleanly.
+        cellEl.style.outline = '2px solid #ffffff';
+        cellEl.style.outlineOffset = '2px';
         setTimeout(() => {
-          cellEl?.classList.remove('ring-2', 'ring-primary', 'ring-offset-2', 'ring-offset-black');
+          if (cellEl) { cellEl.style.outline = ''; cellEl.style.outlineOffset = ''; }
         }, 2000);
 
         finishRestore();

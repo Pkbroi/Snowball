@@ -36,7 +36,9 @@ async function cellInView(page, weekId, day) {
     return {
       found: true,
       inView: r.top >= c.top - tol && r.bottom <= c.bottom + tol && r.left >= c.left - tol && r.right <= c.right + tol,
-      ring: cell.className.includes('ring-primary'),
+      // Return highlight is an inline outline since 2026-12-12 (ring
+      // classes clobbered the search ring's ring-2 on expiry).
+      ring: cell.style.outline.includes('solid'),
     };
   }, { weekId, day });
 }
