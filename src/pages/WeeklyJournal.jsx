@@ -16,7 +16,7 @@ import {
   getExtraWeeks, setExtraWeeks, deleteWeekData,
   exportDatabase, importDatabase, formatDatabase, deleteDataset, deleteIndex, getTradeDate,
   getDatasets, getCurrentDataset, createDataset, switchDataset, datasetIdFor, datasetLabel,
-  getGroups, createGroup, deleteGroup, renameGroup, scanGroupMatches, scanGroupCounts, scanDays, getStoredThumbFor,
+  getGroups, createGroup, deleteGroup, renameGroup, scanGroupMatches, scanGroupCounts, scanIndexStack, flushAllWeekDocs, getStoredThumbFor,
   getEvents, createEvent, deleteEvent, renameEvent,
   subscribeThumbs, resolveMediumAsync, getSearchIndex, flushWeekDoc, normalizeRichTextHtml,
   hasStoredThumb, hasThumbBlob, loadThumb, scheduleThumbEviction, cancelThumbEviction,
@@ -1161,16 +1161,16 @@ function GroupDayCell({ week, day, onOpen, evaluation = false }) {
               className="w-full h-full object-cover opacity-90" />
           ) : (
             <div className="w-full h-full flex items-center justify-center">
-              <span className="text-white/40 font-label-md text-[11px] uppercase tracking-wide">No Trade</span>
+              <span className="text-white/40 font-label-md text-[calc(11px*var(--tz,1))] uppercase tracking-wide">No Trade</span>
             </div>
           )}
         </div>
         <EvalReportFace scores={day.rules ?? {}} params={week.params} />
       </div>
-      <div className="absolute bottom-0 left-0 right-0 bg-black/70 px-2 py-1">
-        <div className="text-white text-[12px] font-bold leading-tight">{day.day}{day.date ? ` · ${fmtGroupDate(day.date)}` : ''}</div>
+      <div className="absolute bottom-0 left-0 right-0 bg-black/70 px-[calc(8px*var(--tz,1))] py-[calc(4px*var(--tz,1))]">
+        <div className="text-white text-[calc(12px*var(--tz,1))] font-bold leading-tight">{day.day}{day.date ? ` · ${fmtGroupDate(day.date)}` : ''}</div>
         {day.tags.length > 0 && (
-          <div className="text-white/60 text-[11px] leading-tight truncate">{day.tags.join(' · ')}</div>
+          <div className="text-white/60 text-[calc(11px*var(--tz,1))] leading-tight truncate">{day.tags.join(' · ')}</div>
         )}
       </div>
     </div>
@@ -1183,20 +1183,23 @@ function GroupDayCell({ week, day, onOpen, evaluation = false }) {
    GroupDayCells. The group view passes the group's matches; the
    All-years view passes every day of the index — or the search matches
    when a search is active. */
-function CrossYearView({ testid, title, subtitle, totalText, emptyText, weeks, onOpen, actionLabel, onAction, evaluation = false }) {
+function CrossYearView({ testid, title, subtitle, totalText, emptyText, weeks, onOpen, actionLabel, onAction, evaluation = false, zoom = 1 }) {
   return (
     <div
       data-testid={testid}
-      className="bg-[#212121] border border-[#424242] rounded-xl shadow-sm flex flex-col w-full"
-      style={{ minWidth: 'calc(1481px * var(--tz, 1))' }}
+      className="bg-[#212121] border border-[#424242] rounded-xl shadow-sm flex flex-col"
+      // Zoom (2026-12-12): --tz was never set on this panel, so the
+      // zoom buttons changed nothing in Groups. Same true-zoom width
+      // as the normal table; inner sizes scale via calc(* var(--tz)).
+      style={{ '--tz': zoom, width: 'calc(100% * var(--tz))', minWidth: 'calc(1481px * var(--tz))' }}
     >
-      <div className="flex items-center gap-3 px-4 py-3 border-b border-[#424242] flex-wrap">
-        <span className="font-bold text-white text-[15px]">{title}</span>
-        {subtitle && <span className="text-white/50 text-[12px] font-bold">{subtitle}</span>}
-        <span className="text-white/50 text-[12px]">{totalText}</span>
+      <div className="flex items-center gap-[calc(12px*var(--tz))] px-[calc(16px*var(--tz))] py-[calc(12px*var(--tz))] border-b border-[#424242] flex-wrap">
+        <span className="font-bold text-white text-[calc(15px*var(--tz))]">{title}</span>
+        {subtitle && <span className="text-white/50 text-[calc(12px*var(--tz))] font-bold">{subtitle}</span>}
+        <span className="text-white/50 text-[calc(12px*var(--tz))]">{totalText}</span>
         <button
           onClick={onAction}
-          className="ml-auto rounded-full bg-black border border-black px-3 py-1.5 text-[12px] font-bold text-white hover:bg-[#1a1a1a] transition-colors"
+          className="ml-auto rounded-full bg-black border border-black px-[calc(12px*var(--tz))] py-[calc(6px*var(--tz))] text-[calc(12px*var(--tz))] font-bold text-white hover:bg-[#1a1a1a] transition-colors"
         >
           {actionLabel}
         </button>
@@ -1207,11 +1210,11 @@ function CrossYearView({ testid, title, subtitle, totalText, emptyText, weeks, o
         <div className="py-16 text-center text-on-surface-variant font-label-md text-label-md">{emptyText}</div>
       ) : (
         weeks.map((week) => (
-          <div key={`${week.datasetId}|${week.weekId}`} className="border-b border-[#424242] last:border-b-0 px-4 py-3">
-            <div className="font-bold text-white text-[13px] mb-2">
+          <div key={`${week.datasetId}|${week.weekId}`} className="border-b border-[#424242] last:border-b-0 px-[calc(16px*var(--tz))] py-[calc(12px*var(--tz))]">
+            <div className="font-bold text-white text-[calc(13px*var(--tz))] mb-[calc(8px*var(--tz))]">
               {datasetLabel(week.dataset)}{week.label ? ` — ${week.label}` : ''}
             </div>
-            <div className="grid grid-cols-5 gap-2">
+            <div className="grid grid-cols-5 gap-[calc(8px*var(--tz))]">
               {week.days.map((day) => (
                 <GroupDayCell key={day.day} week={week} day={day} onOpen={onOpen} evaluation={evaluation} />
               ))}
@@ -1222,6 +1225,95 @@ function CrossYearView({ testid, title, subtitle, totalText, emptyText, weeks, o
     </div>
   );
 }
+
+/* ── All-years stacked rows (2026-12-12) ──
+   Selecting All in the year pill stacks the years' rows in the normal
+   journal table: latest year's rows first, then the previous year's
+   chunk below it, and so on — same interface, just stacked. These
+   rows mirror WeekRow/DayCell exactly (same columns, cells, blue
+   search perimeter, evaluation flip) but read across datasets, so
+   they are browse-only: double-click opens the day (switching to its
+   year), remarks click opens that year's remarks. Editing happens in
+   the year's own view / detail page, as before. Virtualised like the
+   normal grid, so every year stays reachable by scrolling. */
+function AllYearDayCell({ week, day, onOpen, matchesSearch = false, evaluation = false }) {
+  const [thumbState, setThumbState] = useState({ key: '', url: null });
+  const cellKey = `${week.datasetId}|${week.weekId}|${day.day}`;
+  const thumb = thumbState.key === cellKey ? thumbState.url : null;
+  useEffect(() => {
+    let cancelled = false;
+    if (day.hasChart) {
+      getStoredThumbFor(week.datasetId, week.weekId, day.day).then((u) => { if (!cancelled) setThumbState({ key: cellKey, url: u }); });
+    }
+    return () => { cancelled = true; };
+  }, [cellKey, week.datasetId, week.weekId, day.day, day.hasChart]);
+  return (
+    <div
+      data-testid={`all-day-cell-${week.datasetId}-${week.weekId}-${day.day}`}
+      onDoubleClick={() => onOpen(week, day)}
+      title="Double-click to open"
+      className={`relative border-r border-[#424242] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
+      style={{ perspective: '900px' }}
+    >
+      <div className="absolute inset-[calc(4px*var(--tz))]" style={{ transformStyle: 'preserve-3d', transform: evaluation ? 'rotateY(180deg)' : 'rotateY(0deg)', transition: 'transform 0.6s ease' }}>
+        <div className={`absolute inset-0 rounded border overflow-hidden ${thumb ? 'border-outline-variant/50 bg-surface-container-lowest' : 'border-outline-variant/50 border-dashed bg-surface-container-lowest flex flex-col items-center justify-center gap-[calc(2px*var(--tz))]'}`} style={{ backfaceVisibility: 'hidden' }}>
+          {thumb ? (
+            <img alt={`${day.day} chart`} src={thumb} decoding="async" loading="lazy" draggable={false}
+              className="w-full h-full object-cover opacity-90 hover:opacity-100 transition-opacity" />
+          ) : (
+            <span className="text-on-surface-variant/40 font-label-md text-[calc(9px*var(--tz))] uppercase tracking-wide text-center px-[calc(4px*var(--tz))]">No Trade</span>
+          )}
+        </div>
+        <EvalReportFace scores={day.rules ?? {}} params={week.params} />
+      </div>
+    </div>
+  );
+}
+
+const AllYearRow = memo(function AllYearRow({ week, gridCols, parsedQuery, onOpen, onOpenRemarks, evaluation = false }) {
+  const remarksMatch = parsedQuery ? remarksMatchQuery(parsedQuery, week.remarks) : false;
+  return (
+    <div
+      className="grid hover:bg-surface-container-high transition-colors group w-full"
+      data-testid={`all-week-row-${week.datasetId}-${week.weekId}`}
+      style={{ gridTemplateColumns: gridCols }}
+    >
+      {/* Week label — same Month/Dates lines as the normal row, with
+          the year under them so the stacked chunks stay identifiable. */}
+      <div className="p-[calc(12px*var(--tz))] border-r border-outline-variant flex flex-col justify-center gap-[calc(4px*var(--tz))]">
+        <div className="font-label-md font-bold text-on-surface px-[calc(4px*var(--tz))] py-[calc(2px*var(--tz))] w-full" style={{ fontSize: 'calc(14px * var(--tz))', lineHeight: 'calc(20px * var(--tz))' }}>
+          {week.weekStart || 'Month'}
+        </div>
+        <div className="font-label-md font-bold text-on-surface-variant opacity-70 px-[calc(4px*var(--tz))] py-[calc(2px*var(--tz))] w-full" style={{ fontSize: 'calc(14px * var(--tz))', lineHeight: 'calc(20px * var(--tz))' }}>
+          {week.weekEnd || 'Dates'}
+        </div>
+        <div data-testid={`all-week-year-${week.datasetId}-${week.weekId}`} className="font-label-md font-bold text-white/40 px-[calc(4px*var(--tz))] w-full" style={{ fontSize: 'calc(11px * var(--tz))', lineHeight: 'calc(14px * var(--tz))' }}>
+          {week.dataset.year}
+        </div>
+      </div>
+      {week.days.map((day) => (
+        <AllYearDayCell
+          key={day.day}
+          week={week}
+          day={day}
+          onOpen={onOpen}
+          matchesSearch={parsedQuery ? dayOutlineMatchesQuery(parsedQuery, { tags: day.tags.map((t) => String(t).toLowerCase()), notes: day.notes }) : false}
+          evaluation={evaluation}
+        />
+      ))}
+      <div
+        className={`p-[calc(12px*var(--tz))] flex items-start relative group/rem cursor-pointer hover:bg-surface-bright transition-colors ${remarksMatch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
+        data-testid={`all-remarks-cell-${week.datasetId}-${week.weekId}`}
+        onClick={() => onOpenRemarks(week)}
+        title="Click to add or edit remarks"
+      >
+        <div className="w-full font-body-md text-[calc(13px*var(--tz))] leading-snug text-primary font-bold line-clamp-5 whitespace-pre-line">
+          {week.remarksPreview || <span className="text-on-surface-variant/50 font-normal">Click to add remarks…</span>}
+        </div>
+      </div>
+    </div>
+  );
+});
 
 /* ── Dataset menu: the index list, split into Indices and Events ──
    The header button shows the current index (or the open event's
@@ -1548,10 +1640,12 @@ export default function WeeklyJournal() {
   const [renameDraft, setRenameDraft] = useState('');
   const activeGroup = groups.find((g) => g.id === activeGroupId) ?? null;
 
-  // Year = All: every chart of the index, all years, in the cross-year view.
-  // Group starts at None on open — no group selected until one is picked.
+  // Year = All: the years' rows stacked in the normal table, latest
+  // year first (scanIndexStack). Group starts at None on open — no
+  // group selected until one is picked.
   const [allYears, setAllYears] = useState(false);
-  const [allYearsMatches, setAllYearsMatches] = useState(null); // null = not scanned yet
+  const [allYearsStack, setAllYearsStack] = useState(null); // null = not scanned yet
+  const [stackRefresh, setStackRefresh] = useState(0);
 
   const [dateFilter, setDateFilter] = useState(() => {
     try {
@@ -1606,8 +1700,10 @@ export default function WeeklyJournal() {
     prevZoomRef.current = tableZoom;
     const container = scrollContainerRef.current;
     const savedTop = zoomScrollTopRef.current;
-    if (!container || savedTop <= 0) return;
+    const savedLeft = zoomScrollLeftRef.current;
+    if (!container || (savedTop <= 0 && savedLeft <= 0)) return;
     const targetTop = savedTop * ratio;
+    const targetLeft = savedLeft * ratio;
     // The fresh Virtuoso instance measures its rows over the next few
     // frames; until its total height can hold the target, the browser
     // clamps the assignment. Retry until it sticks (or 10 frames pass,
@@ -1617,7 +1713,8 @@ export default function WeeklyJournal() {
       const el = scrollContainerRef.current;
       if (!el || prevZoomRef.current !== tableZoom) return;
       if (el.scrollTop !== targetTop) el.scrollTop = targetTop;
-      if (el.scrollTop !== targetTop && attempts++ < 10) {
+      if (el.scrollLeft !== targetLeft) el.scrollLeft = targetLeft;
+      if ((el.scrollTop !== targetTop || el.scrollLeft !== targetLeft) && attempts++ < 10) {
         requestAnimationFrame(restore);
       }
     };
@@ -1733,16 +1830,22 @@ export default function WeeklyJournal() {
     scanGroupMatches(parseSearchQuery(group.query)).then((m) => { if (!cancelled) setGroupMatches(m); });
     return () => { cancelled = true; };
   }, [activeGroupId, groups]);
-  // All-years view: every day of the index, or the search matches when
-  // a search is active — the search then runs across all years, which
-  // is what a group gets made from. allTrades is a dep so a week added
-  // with + rescans into the view.
+  // All-years stack: every week row of the index, years stacked
+  // latest-first. Scanned once per entry/refresh (search then filters
+  // the stack in memory, same semantics as the single-year grid — a
+  // week shows when any day matches, matching cells get the blue
+  // perimeter). Pending week saves flush first so the current year's
+  // chunk never reads stale documents. allTrades is a dep so a week
+  // added with + rescans into the view.
   useEffect(() => {
-    if (!allYears || activeGroupId) { setAllYearsMatches(null); return; }
+    if (!allYears || activeGroupId) { setAllYearsStack(null); return; }
     let cancelled = false;
-    scanDays({ index: currentDataset.index, parsed: parseSearchQuery(search) || null }).then((m) => { if (!cancelled) setAllYearsMatches(m); });
+    flushAllWeekDocs()
+      .catch(() => {})
+      .then(() => scanIndexStack(currentDataset.index))
+      .then((m) => { if (!cancelled) setAllYearsStack(m); });
     return () => { cancelled = true; };
-  }, [allYears, activeGroupId, currentDataset.index, search, allTrades]);
+  }, [allYears, activeGroupId, currentDataset.index, allTrades, stackRefresh]);
   // Match counts for the dropdown — scanned when it opens, so the list
   // shows how many days each group holds across all years. One scan
   // bucketed over all groups (L8), not one scan per group.
@@ -1962,8 +2065,10 @@ export default function WeeklyJournal() {
   // scrollPos.current via handleScroll. So the pre-zoom position must be
   // saved here, at the moment the user asks to zoom.
   const zoomScrollTopRef = useRef(0);
+  const zoomScrollLeftRef = useRef(0);
   const captureZoomScroll = useCallback(() => {
     zoomScrollTopRef.current = scrollContainerRef.current?.scrollTop ?? 0;
+    zoomScrollLeftRef.current = scrollContainerRef.current?.scrollLeft ?? 0;
   }, []);
   const zoomIn  = useCallback(() => { captureZoomScroll(); setTableZoom(z => Math.min(3.0, parseFloat((z + 0.1).toFixed(1)))); }, [captureZoomScroll]);
   const zoomOut = useCallback(() => { captureZoomScroll(); setTableZoom(z => Math.max(0.5, parseFloat((z - 0.1).toFixed(1)))); }, [captureZoomScroll]);
@@ -2241,6 +2346,30 @@ export default function WeeklyJournal() {
     return hits;
   }, [search, searchIndex, parsedQuery]);
 
+  // All-years stack filtered by the search, exactly like the
+  // single-year grid: a week row shows when any of its days matches
+  // the whole query (rem= reads the week's remarks).
+  const filteredStack = useMemo(() => {
+    if (!allYearsStack) return null;
+    if (!search.trim() || !parsedQuery) return allYearsStack;
+    return allYearsStack.filter((w) => w.days.some((d) => dayMatchesQuery(parsedQuery, {
+      tags: d.tags.map((t) => String(t).toLowerCase()), notes: d.notes, remarks: w.remarks,
+    })));
+  }, [allYearsStack, search, parsedQuery]);
+
+  // Remarks click in the stack: switch to that week’s year first (the
+  // modal edits the current dataset), then open. The stack rescans on
+  // modal close so the preview shows the edit.
+  const openStackRemarks = useCallback(async (week) => {
+    if (week.datasetId !== currentDataset.id) {
+      await handleSwitchDataset(week.datasetId);
+      if (getCurrentDataset().id !== week.datasetId) return;
+    }
+    setRemarksModal({ id: week.weekId, remarks: '' });
+  }, [currentDataset.id, handleSwitchDataset]);
+
+  const gridTemplateColumns = 'calc(96px * var(--tz)) repeat(5, minmax(calc(225px * var(--tz)), 1fr)) calc(260px * var(--tz))';
+
   const initialIndex = useMemo(() => {
     if (!targetWeekId) return 0;
     const idx = filtered.findIndex((t) => t.id === targetWeekId);
@@ -2251,7 +2380,7 @@ export default function WeeklyJournal() {
     <>
       {/* ── Remarks modal ── */}
       {remarksModal && (
-        <RemarksModal trade={remarksModal} onClose={() => { flushWeekDoc(remarksModal.id); setRemarksVersions((prev) => ({ ...prev, [remarksModal.id]: (prev[remarksModal.id] ?? 0) + 1 })); setRemarksModal(null); }} />
+        <RemarksModal trade={remarksModal} onClose={() => { flushWeekDoc(remarksModal.id); setRemarksVersions((prev) => ({ ...prev, [remarksModal.id]: (prev[remarksModal.id] ?? 0) + 1 })); if (allYears) setStackRefresh((n) => n + 1); setRemarksModal(null); }} />
       )}
 
       {/* ── Settings modal ── */}
@@ -2326,9 +2455,9 @@ export default function WeeklyJournal() {
                   </button>
                 )}
               </div>
-              {search && !allYears && !eventMode && (
+              {search && !eventMode && (
                 <span className="text-[11px] font-label-sm text-on-surface-variant shrink-0 whitespace-nowrap">
-                  {filtered.length} matched
+                  {allYears ? (filteredStack?.length ?? 0) : filtered.length} matched
                 </span>
               )}
               
@@ -2622,23 +2751,12 @@ export default function WeeklyJournal() {
                   actionLabel="Show all charts"
                   onAction={clearGroup}
                   evaluation={evaluation}
-                />
-              ) : allYears ? (
-                <CrossYearView
-                  testid="all-years-view"
-                  title={`${currentDataset.index} · All years`}
-                  subtitle={search || 'Every chart, every year'}
-                  totalText={search
-                    ? `${(allYearsMatches ?? []).reduce((n, w) => n + w.days.length, 0)} matched`
-                    : `${(allYearsMatches ?? []).reduce((n, w) => n + w.days.length, 0)} days`}
-                  emptyText={search ? `No days match “${search}” in any year` : 'No weeks yet — click + to add a week'}
-                  weeks={allYearsMatches}
-                  onOpen={openGroupCell}
-                  actionLabel={`Show ${currentDataset.year} only`}
-                  onAction={() => setAllYears(false)}
-                  evaluation={evaluation}
+                  zoom={tableZoom}
                 />
               ) : (() => {
+                // Normal grid — and, when the year pill is All, the
+                // stacked years in the same table (latest year's rows,
+                // then the previous year's chunk below, and so on).
                 // Zoom is REAL layout scaling, not CSS `zoom`: the grid
                 // carries a --tz variable and every size is calc(Npx *
                 // var(--tz)). CSS `zoom` made Virtuoso measure rows in
@@ -2647,14 +2765,20 @@ export default function WeeklyJournal() {
                 // rows vanished from 110% up (worse at 120%). With layout
                 // scaling, measured == scrolled at every zoom, and
                 // WeekRow props (and their memo) still never change.
-                const gridTemplateColumns = 'calc(96px * var(--tz)) repeat(5, minmax(calc(225px * var(--tz)), 1fr)) calc(260px * var(--tz))';
 
                 return (
                   <div
+                    data-testid={allYears ? 'all-years-view' : undefined}
                     className="bg-[#212121] border border-[#424242] rounded-xl shadow-sm flex flex-col custom-scrollbar"
                     style={{
                       '--tz': tableZoom,
-                      width: '100%',
+                      // True zoom (2026-12-12): the table width scales
+                      // with --tz too. At width:100% zooming out shrank
+                      // only fonts/padding/min-columns while the 1fr
+                      // day cells kept filling the screen — cells at
+                      // 50% measured BIGGER than at 100%. Now 50% is
+                      // half the width, 150% is 1.5× (horizontal scroll).
+                      width: 'calc(100% * var(--tz))',
                       minWidth: 'calc(1481px * var(--tz))',
                     }}
                   >
@@ -2679,7 +2803,9 @@ export default function WeeklyJournal() {
 
                     {/* Data rows */}
                     <div className="flex flex-col divide-y divide-[#424242] w-full">
-                      {filtered.length > 0 ? (
+                      {allYears && filteredStack === null ? (
+                        <div className="py-16 text-center text-on-surface-variant font-label-md text-label-md">Loading all years…</div>
+                      ) : (allYears ? filteredStack.length : filtered.length) > 0 ? (
                         <Virtuoso
                           ref={virtuosoRef}
                           // Remount on zoom change: Virtuoso caches measured
@@ -2691,10 +2817,10 @@ export default function WeeklyJournal() {
                           // The scroll container itself is not remounted,
                           // so scrollTop survives; only the first mount
                           // takes initialTopMostItemIndex.
-                          key={tableZoom}
+                          key={`${tableZoom}-${allYears ? 'all' : 'year'}`}
                           customScrollParent={scrollParent}
-                          data={filtered}
-                          initialTopMostItemIndex={isFirstVirtuosoMount.current ? initialIndex : undefined}
+                          data={allYears ? filteredStack : filtered}
+                          initialTopMostItemIndex={!allYears && isFirstVirtuosoMount.current ? initialIndex : undefined}
                           // 600px overscan + 500px extra viewport rendered
                           // ~3x more rows (and decoded thumbnails) than the
                           // viewport needs — the main scroll-jank contributor
@@ -2702,7 +2828,17 @@ export default function WeeklyJournal() {
                           // 200px is plenty for a smooth, gap-free scroll.
                           overscan={{ main: 200, reverse: 200 }}
                           increaseViewportBy={{ top: 200, bottom: 200 }}
-                          itemContent={(index, trade) => (
+                          itemContent={(index, trade) => allYears ? (
+                            <AllYearRow
+                              key={`${trade.datasetId}|${trade.weekId}`}
+                              week={trade}
+                              gridCols={gridTemplateColumns}
+                              parsedQuery={search.trim() ? parsedQuery : null}
+                              onOpen={openGroupCell}
+                              onOpenRemarks={openStackRemarks}
+                              evaluation={evaluation}
+                            />
+                          ) : (
                             <WeekRow 
                               key={trade.id} 
                               trade={trade} 

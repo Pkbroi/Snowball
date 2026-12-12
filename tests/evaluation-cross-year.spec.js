@@ -81,9 +81,9 @@ test('All-years cells flip to the evaluation report', async ({ page }) => {
   // Open All years from the year pill.
   await page.getByTestId('dataset-year-select').selectOption('__all__');
   await expect(page.getByTestId('dataset-year-select')).toHaveValue('__all__');
-  const mon26 = `group-cell-nifty-50_2026-${w26}-Monday`;
-  const tue26 = `group-cell-nifty-50_2026-${w26}-Tuesday`;
-  const mon25 = `group-cell-nifty-50_2025-${w25}-Monday`;
+  const mon26 = `all-day-cell-nifty-50_2026-${w26}-Monday`;
+  const tue26 = `all-day-cell-nifty-50_2026-${w26}-Tuesday`;
+  const mon25 = `all-day-cell-nifty-50_2025-${w25}-Monday`;
   await expect(page.getByTestId(mon26)).toBeVisible({ timeout: 30000 });
   await expect(page.getByTestId(mon25)).toBeVisible({ timeout: 30000 });
   // Charts mode: no flip.

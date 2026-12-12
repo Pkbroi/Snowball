@@ -328,13 +328,17 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   return (
     <div
       data-testid="event-grid"
-      className="bg-[#212121] border border-[#424242] rounded-xl shadow-sm flex flex-col w-full"
-      style={{ minWidth: 'calc(1481px * var(--tz, 1))' }}
+      className="bg-[#212121] border border-[#424242] rounded-xl shadow-sm flex flex-col"
+      // Zoom (2026-12-12): --tz was never set here, so the panel kept
+      // its 100% width at every zoom and the zoomed grid scrolled
+      // inside a nested box. Panel now scales like the normal table;
+      // the grid itself keeps CSS zoom (resize math divides by it).
+      style={{ '--tz': zoom || 1, width: 'calc(100% * var(--tz))', minWidth: 'calc(1481px * var(--tz))' }}
     >
-      <div className="flex items-center gap-3 px-4 py-3 border-b border-[#424242] flex-wrap">
-        <span className="font-bold text-white text-[15px]">{event.name}</span>
-        <span className="text-white/50 text-[12px] font-bold">{event.index}</span>
-        <span className="text-white/50 text-[12px]">
+      <div className="flex items-center gap-[calc(12px*var(--tz))] px-[calc(16px*var(--tz))] py-[calc(12px*var(--tz))] border-b border-[#424242] flex-wrap">
+        <span className="font-bold text-white text-[calc(15px*var(--tz))]">{event.name}</span>
+        <span className="text-white/50 text-[calc(12px*var(--tz))] font-bold">{event.index}</span>
+        <span className="text-white/50 text-[calc(12px*var(--tz))]">
           {grid ? `${grid.rows.length} row${grid.rows.length === 1 ? '' : 's'} · ${grid.cols.length} column${grid.cols.length === 1 ? '' : 's'}` : 'Loading…'}
         </span>
         {/* Lock the row/column adjustments: while locked, resizing and
@@ -361,7 +365,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       {grid === null ? (
         <div className="py-16 text-center text-on-surface-variant font-label-md text-label-md">Loading event…</div>
       ) : (
-        <div className="overflow-auto p-4">
+        <div className="p-[calc(16px*var(--tz))]">
           <div style={{ zoom: zoom || 1 }} className="inline-block">
             {grid.rows.map((row) => (
               <div key={row.id} data-testid={`event-row-${row.id}`} className="flex relative" style={{ height: row.h }}>

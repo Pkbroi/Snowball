@@ -114,13 +114,19 @@ test.describe('Chart groups preview', () => {
     test.setTimeout(180000);
     await seed(page);
     const view = await selectAllYears(page);
-    await expect(view).toContainText('Nifty 50 · All years');
-    await expect(view).toContainText('15 days');
-    await expect(view).toContainText('Nifty 50 · 2026');
-    await expect(view).toContainText('Nifty 50 · 2025');
+    // Stacked rows in the normal table (2026-12-12): the 2026 chunk
+    // first, the 2025 chunk below it, year shown in each week cell.
+    await expect(view).toContainText('2026');
+    await expect(view).toContainText('2025');
+    const rowIds = await page.locator('[data-testid^="all-week-row-"]').evaluateAll(
+      (els) => els.map((e) => e.getAttribute('data-testid')));
+    expect(rowIds).toHaveLength(3);
+    expect(rowIds[0]).toContain('nifty-50_2026');
+    expect(rowIds[1]).toContain('nifty-50_2026');
+    expect(rowIds[2]).toContain('nifty-50_2025');
     // Three weeks × five days (empty days show as No Trade, like the grid).
-    await expect(page.locator('[data-testid^="group-cell-"]')).toHaveCount(15);
-    await expect(page.locator('[data-testid^="group-cell-"] img').first()).toBeVisible({ timeout: 15000 });
+    await expect(page.locator('[data-testid^="all-day-cell-"]')).toHaveCount(15);
+    await expect(page.locator('[data-testid^="all-day-cell-"] img').first()).toBeVisible({ timeout: 15000 });
     await page.screenshot({ path: `${OUT}/groups-all-years.png` });
   });
 
@@ -129,8 +135,11 @@ test.describe('Chart groups preview', () => {
     await seed(page);
     const view = await selectAllYears(page);
     await page.getByTestId('search-input').fill('tag=(gapup+loss)');
-    await expect(view).toContainText('3 matched');
-    await expect(page.locator('[data-testid^="group-cell-"]')).toHaveCount(3);
+    // Same as the single-year grid: matching week rows stay, matching
+    // cells get the blue perimeter (3 days across the two years).
+    await expect(page.locator('[data-testid^="all-week-row-"]')).toHaveCount(3);
+    await expect.poll(async () => page.evaluate(() => [...document.querySelectorAll('[data-testid^="all-day-cell-"]')]
+      .filter((el) => el.className.includes('ring-[#2962ff]')).length)).toBe(3);
     await page.screenshot({ path: `${OUT}/groups-all-search.png` });
   });
 
@@ -139,7 +148,7 @@ test.describe('Chart groups preview', () => {
     await seed(page);
     await selectAllYears(page);
     await page.getByTestId('search-input').fill('tag=(gapup+loss)');
-    await expect(page.getByTestId('all-years-view')).toContainText('3 matched');
+    await expect(page.locator('[data-testid^="all-week-row-"]')).toHaveCount(3);
     await page.getByTestId('groups-btn').click();
     await expect(page.getByTestId('groups-menu')).toBeVisible();
     await page.getByTestId('groups-save-search').click();

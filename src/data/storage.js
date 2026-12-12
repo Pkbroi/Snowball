@@ -2159,15 +2159,17 @@ export const getRemarksText = (weekId, fallback = '') => {
 /** First N non-empty lines of the remarks, for the front-page cell.
     Quill stores one <p> per line, so block ends and <br> are the line
     breaks; the rest of the markup is stripped. Blank lines don't count. */
-export const getRemarksPreview = (weekId, fallback = '', maxLines = 5) => {
-  const html = getRemarks(weekId) ?? fallback;
+/** First N non-empty lines of remarks HTML — pure form, so the
+ *  All-years stack can preview other datasets' remarks straight from
+ *  their week documents. */
+const remarksPreviewFromHtml = (html, maxLines = 5) => {
   if (!html) return '';
   // Scan fix #29: the entity decoding here used to run in a different
   // order than the shared decodeHtmlEntities (&amp; before &lt;), so
   // '&amp;lt;' previewed as '<' while search saw '&lt;'. Strip tags
   // first (so a literal '&lt;div&gt;' in the text never becomes a tag),
   // then decode with the shared helper.
-  const lines = decodeHtmlEntities(html
+  const lines = decodeHtmlEntities(String(html)
     .replace(/<(p|div|li|h[1-6]|blockquote)[^>]*>/gi, '\n')
     .replace(/<\/(p|div|li|h[1-6]|blockquote)>/gi, '\n')
     .replace(/<br\s*\/?>/gi, '\n')
@@ -2178,6 +2180,9 @@ export const getRemarksPreview = (weekId, fallback = '', maxLines = 5) => {
     .slice(0, maxLines);
   return lines.join('\n');
 };
+
+export const getRemarksPreview = (weekId, fallback = '', maxLines = 5) =>
+  remarksPreviewFromHtml(getRemarks(weekId) ?? fallback, maxLines);
 
 /* ─── Week label overrides ─── */
 export const getWeekLabel = (weekId) => {
@@ -2566,6 +2571,96 @@ export const scanDays = async ({ index = null, parsed = null } = {}) => {
     return dates.length ? dates[dates.length - 1] : '';
   };
   return weeks.sort((a, b) => weekDate(b).localeCompare(weekDate(a)));
+};
+
+/**
+ * All-years stack (2026-12-12): every week row of one index, years
+ * stacked as chunks — latest year first, then the previous year below
+ * it, and so on — each chunk in the same row order as that year's own
+ * view (extra_weeks order; weeks holding a document but missing from
+ * extra_weeks follow in their chunk, oldest date first, so nothing is
+ * hidden). The All-years view renders these as the normal journal
+ * rows, virtualised, instead of the old cross-year panel that
+ * rendered every week of every year at once (older years, e.g. 2022,
+ * effectively unreachable). Each week carries everything a row needs
+ * without touching the current dataset's memCache:
+ *   [{ dataset, datasetId, weekId, weekStart, weekEnd, label,
+ *      remarksPreview, remarks (lowercase text), params,
+ *      days: [{ day, tags, date, hasChart, notes (lowercase), rules }] }]
+ * Days always expand to Mon–Fri, like the grid.
+ */
+export const scanIndexStack = async (index) => {
+  const datasets = getDatasets()
+    .filter((d) => d.index === index)
+    .sort((a, b) => b.year - a.year);
+  const allKeys = await keys();
+  const stack = [];
+  for (const ds of datasets) {
+    const prefix = `sb_ds_${ds.id}__wk_`;
+    const docs = new Map();
+    for (const k of allKeys) {
+      if (typeof k !== 'string' || !k.startsWith(prefix)) continue;
+      const doc = await get(k).catch(() => null);
+      if (doc && typeof doc === 'object') docs.set(k.slice(prefix.length), doc);
+    }
+    const extra = await get(`sb_ds_${ds.id}__extra_weeks`).catch(() => null);
+    const ordered = [];
+    const seen = new Set();
+    if (Array.isArray(extra)) {
+      for (const w of extra) {
+        if (!w || typeof w !== 'object' || typeof w.id !== 'string' || seen.has(w.id)) continue;
+        seen.add(w.id);
+        ordered.push({ weekId: w.id, extraWeek: w });
+      }
+    }
+    const docOnly = [...docs.keys()].filter((id) => !seen.has(id));
+    const docDate = (id) => {
+      const days = docs.get(id)?.days;
+      const dates = days && typeof days === 'object'
+        ? Object.values(days).map((d) => (d && typeof d.date === 'string' ? d.date : '')).filter(Boolean).sort()
+        : [];
+      return dates.length ? dates[dates.length - 1] : '';
+    };
+    docOnly.sort((a, b) => docDate(a).localeCompare(docDate(b)) || a.localeCompare(b));
+    for (const id of docOnly) ordered.push({ weekId: id, extraWeek: null });
+
+    const params = await getParametersFor(ds.id);
+    for (const { weekId, extraWeek } of ordered) {
+      const doc = docs.get(weekId) ?? {};
+      const lbl = doc.label && typeof doc.label === 'object' ? doc.label : {};
+      const weekStart = typeof lbl.weekStart === 'string' ? lbl.weekStart
+        : typeof doc.label === 'string' ? doc.label
+        : typeof extraWeek?.weekStart === 'string' ? extraWeek.weekStart : '';
+      const weekEnd = typeof lbl.weekEnd === 'string' ? lbl.weekEnd
+        : typeof extraWeek?.weekEnd === 'string' ? extraWeek.weekEnd : '';
+      const remarksText = plainTextFromHtml(doc.remarks ?? '');
+      const docDays = doc.days && typeof doc.days === 'object' ? doc.days : {};
+      stack.push({
+        dataset: ds,
+        datasetId: ds.id,
+        weekId,
+        weekStart,
+        weekEnd,
+        label: `${weekStart}${weekEnd ? ` – ${weekEnd}` : ''}`,
+        remarksPreview: remarksPreviewFromHtml(doc.remarks ?? ''),
+        remarks: remarksText,
+        params,
+        days: DAYS.map((dayName) => {
+          const d = docDays[dayName] && typeof docDays[dayName] === 'object' ? docDays[dayName] : {};
+          return {
+            day: dayName,
+            tags: Array.isArray(d.tags) ? d.tags : [],
+            date: typeof d.date === 'string' ? d.date : '',
+            hasChart: d.meta != null,
+            notes: plainTextFromHtml(d.notes ?? ''),
+            remarks: remarksText,
+            rules: (d.rules && typeof d.rules === 'object') ? d.rules : {},
+          };
+        }),
+      });
+    }
+  }
+  return stack;
 };
 
 /** Group membership: every day in every dataset matching a saved query. */

@@ -133,7 +133,9 @@ test.describe('Zoom out', () => {
       const midIds = await rowIds(page);
       expect(midIds.length).toBeGreaterThanOrEqual(5);
       expect(midIds).not.toContain(firstId);
-      expect(midIds).not.toContain(lastId);
+      // True zoom (2026-12-12): at 50% rows are half height, so the
+      // middle window legitimately reaches the last row of 30.
+      if (label !== '50%') expect(midIds).not.toContain(lastId);
 
       await scrollTo(page, 0);
       await page.waitForTimeout(800);
