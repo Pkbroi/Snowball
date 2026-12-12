@@ -243,9 +243,12 @@ export default function TradeDetail() {
   }, [weekId, dayName]);
 
   // Inline chart (notes page): the same marks, read-only, over the chart
-  // at the top of the detail page. The inline image is object-cover in a
-  // fixed-aspect box, so the overlay is sized to the displayed picture
-  // rect (cover math) — % coords then map exactly as in the lightbox.
+  // at the top of the detail page. The inline image is object-contain in
+  // a fixed-aspect box — the WHOLE picture is always visible (cover
+  // cropped the edges whenever the chart's aspect differed from the
+  // box, reported 2026-12-12) — so the overlay is sized to the
+  // displayed picture rect (contain math) and % coords map exactly as
+  // in the lightbox.
   const inlineContainerRef = useRef(null);
   const inlineImgRef = useRef(null);
   const [inlinePicRect, setInlinePicRect] = useState(null);
@@ -255,7 +258,7 @@ export default function TradeDetail() {
     const cont = inlineContainerRef.current;
     if (!img || !cont || !img.naturalWidth) return null;
     const r = cont.getBoundingClientRect();
-    const scale = Math.max(r.width / img.naturalWidth, r.height / img.naturalHeight);
+    const scale = Math.min(r.width / img.naturalWidth, r.height / img.naturalHeight);
     const w = img.naturalWidth * scale;
     const h = img.naturalHeight * scale;
     return { left: (r.width - w) / 2, top: (r.height - h) / 2, width: w, height: h };
@@ -961,7 +964,7 @@ export default function TradeDetail() {
                 fetchPriority="high"
                 draggable={false}
                 onLoad={() => setInlinePicRect(computeInlinePicRect())}
-                className={`w-full h-full object-cover pointer-events-none transition-opacity duration-300 ${mediumLoaded || fullLoaded ? 'opacity-100' : 'opacity-70'}`}
+                className={`w-full h-full object-contain pointer-events-none transition-opacity duration-300 ${mediumLoaded || fullLoaded ? 'opacity-100' : 'opacity-70'}`}
               />
               {/* Read-only marks over the inline chart — the same arrows,
                   line, comments and pencil strokes from the fullscreen

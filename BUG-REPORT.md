@@ -1317,3 +1317,11 @@ After round-2 improvement 4 evicted a row's thumb Blob (30 s after it scrolled o
 - **Improvements:** (1) export reads keys first and loads only exportable values — previously `entries()` loaded every thumbnail/medium into memory just to discard them; (2) export completeness guard — if any image key present at scan time can't be read, export fails loudly instead of producing a short backup; (3) SHA-256 manifest (`sb_backup_manifest`) written into the backup, verified per image on import before anything is wiped — silent file corruption now fails with a checksum error instead of restoring damaged charts; old backups without a manifest still import; (4) import decode+verify batched 8-wide, image writes 8-wide.
 - **After:** export ~4.3 s (hashing cost), import ~2.9 s — integrity essentially free. New spec `tests/backup-manifest.spec.js` (manifest present, tampered image rejected, clean backup restores).
 - **Pushed:** main `cc27ede6`; exe 100,060,519 bytes, asar verified (24 /dist/ entries, 0 node_modules), Drive size verified. Docs follow-up records it.
+
+## Notes-page chart edges cropped (2026-12-12)
+
+- **Reported 2026-12-12** — chart edges hidden in small proportion on the notes page, visible on the front page and fullscreen; full picture needed there.
+- **Cause:** the inline chart was `object-cover` in a fixed 1916/1000 box — any chart whose aspect differed from the box had its edges cropped (front-page cells are thumbnails; fullscreen is object-contain).
+- **Fix:** inline chart is now `object-contain` (whole picture, letterboxed on the panel background); the read-only marks overlay rect uses contain math (`Math.min` scale) so marks still map exactly.
+- **Verified:** new spec `tests/inline-chart-contain.spec.js` (wide 2000×800 chart: contain fit, overlay full-width letterboxed and centred).
+- **Pushed:** pending — recorded in the docs follow-up.
