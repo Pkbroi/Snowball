@@ -1630,7 +1630,18 @@ export default function WeeklyJournal() {
   // Chart groups — saved property queries across every index/year.
   const [groups, setGroups] = useState(() => getGroups());
   const [groupsOpen, setGroupsOpen] = useState(false);
-  const [activeGroupId, setActiveGroupId] = useState(null);
+  // Selected group persists in sessionStorage (like All/Evaluation):
+  // entering a cell and coming back remounts the journal, and the
+  // group must stay selected until the user changes it (reported
+  // 2026-12-12 — it reset to the default index/year).
+  const [activeGroupId, setActiveGroupId] = useState(() => {
+    const saved = sessionStorage.getItem('sb_active_group');
+    return saved && getGroups().some((g) => g.id === saved) ? saved : null;
+  });
+  useEffect(() => {
+    if (activeGroupId) sessionStorage.setItem('sb_active_group', activeGroupId);
+    else sessionStorage.removeItem('sb_active_group');
+  }, [activeGroupId]);
   const [groupMatches, setGroupMatches] = useState(null); // null = not scanned yet
   const [groupCounts, setGroupCounts] = useState({});
   const [showNewGroup, setShowNewGroup] = useState(false);
@@ -1641,8 +1652,7 @@ export default function WeeklyJournal() {
   const activeGroup = groups.find((g) => g.id === activeGroupId) ?? null;
 
   // Year = All: the years' rows stacked in the normal table, latest
-  // year first (scanIndexStack). Group starts at None on open — no
-  // group selected until one is picked. Persisted in sessionStorage
+  // year first (scanIndexStack). Persisted in sessionStorage
   // (like viewMode): opening a cell and coming back remounts the
   // journal, and All must still be selected on return (reported
   // 2026-12-12 — it fell back to a single year).

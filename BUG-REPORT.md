@@ -1290,3 +1290,11 @@ After round-2 improvement 4 evicted a row's thumb Blob (30 s after it scrolled o
 - **Change:** the year selector already hid in event mode; it now also hides when a saved group is active (`!eventMode && !activeGroupId`). Normal/search view (group creation) unchanged. Returning from a group cell stays in the group, year selector hidden there too.
 - **Verification:** new spec `tests/year-selector-visibility.spec.js` (visible normally and while creating, absent with saved group selected, back on None, absent in saved event) — failed before (present in group), passes after; groups-preview return assertion updated to the hidden-year behaviour; groups/events specs 11/11, build passes.
 - **Pushed:** to main 2026-12-12 as commit 6f89bafc13ecaccad46bb8e603c0173f0aa6b921, verified on GitHub. New Windows exe (100,056,936 bytes, asar verified — 24 /dist/ entries, 0 node_modules) built and uploaded to Drive, replacing the file at the same link (file id 1xJkjEqCcsfwAYZHa1rKCR7h2rDAeZrtM), Drive size verified.
+
+## Selected group retained on return (2026-12-12)
+
+- **Reported 2026-12-12** — entering a cell with a group selected and exiting reset to the default index/year instead of staying in the group; it must stay until changed.
+- **Cause:** `activeGroupId` was plain component state, reset when the journal remounted after the detail page (same class as All/Evaluation before their fixes).
+- **Fix:** the selected group persists in sessionStorage (`sb_active_group`), restored on mount when the group still exists, cleared when None/an event/another view is chosen — stays until the user changes it, across cell round trips and reloads within the session.
+- **Verification:** new spec `tests/group-retained.spec.js` (select group → open cell → Back → still in group with year selector hidden → reload → still in group) — failed before, passes after; groups/year/evaluation specs 9/9.
+- **Pushed:** pending — recorded in the docs follow-up.
