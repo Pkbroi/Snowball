@@ -1642,8 +1642,14 @@ export default function WeeklyJournal() {
 
   // Year = All: the years' rows stacked in the normal table, latest
   // year first (scanIndexStack). Group starts at None on open — no
-  // group selected until one is picked.
-  const [allYears, setAllYears] = useState(false);
+  // group selected until one is picked. Persisted in sessionStorage
+  // (like viewMode): opening a cell and coming back remounts the
+  // journal, and All must still be selected on return (reported
+  // 2026-12-12 — it fell back to a single year).
+  const [allYears, setAllYears] = useState(() => sessionStorage.getItem('sb_all_years') === '1');
+  useEffect(() => {
+    sessionStorage.setItem('sb_all_years', allYears ? '1' : '0');
+  }, [allYears]);
   const [allYearsStack, setAllYearsStack] = useState(null); // null = not scanned yet
   const [stackRefresh, setStackRefresh] = useState(0);
 
@@ -1886,6 +1892,11 @@ export default function WeeklyJournal() {
   // so switch first when the cell lives in another year, then navigate
   // the way DayCell does (full-res image preloaded).
   const openGroupCell = useCallback(async (week, dayEntry) => {
+    const container = document.querySelector('[data-testid="main-scroll-container"]');
+    if (container) {
+      sessionStorage.setItem('sb_scroll_top', container.scrollTop.toString());
+      sessionStorage.setItem('sb_scroll_left', container.scrollLeft.toString());
+    }
     if (week.datasetId !== currentDataset.id) {
       await handleSwitchDataset(week.datasetId);
       // L9: a second switch may have landed while this one was in
@@ -1944,7 +1955,10 @@ export default function WeeklyJournal() {
 
       let cellEl = null;
       if (targetWeekId && targetDay) {
-        cellEl = container.querySelector(`[data-testid="day-cell-${targetWeekId}-${targetDay}"]`);
+        // Normal cell, or the stacked All-years cell (its testid
+        // carries the dataset id before the week id).
+        cellEl = container.querySelector(`[data-testid="day-cell-${targetWeekId}-${targetDay}"]`)
+          || container.querySelector(`[data-testid^="all-day-cell-"][data-testid$="-${targetWeekId}-${targetDay}"]`);
       }
 
       let restored = false;
@@ -2372,9 +2386,13 @@ export default function WeeklyJournal() {
 
   const initialIndex = useMemo(() => {
     if (!targetWeekId) return 0;
+    if (allYears) {
+      const idx = (filteredStack ?? []).findIndex((w) => w.weekId === targetWeekId);
+      return idx >= 0 ? idx : 0;
+    }
     const idx = filtered.findIndex((t) => t.id === targetWeekId);
     return idx >= 0 ? idx : 0;
-  }, [filtered, targetWeekId]);
+  }, [filtered, filteredStack, allYears, targetWeekId]);
 
   return (
     <>
@@ -2820,7 +2838,7 @@ export default function WeeklyJournal() {
                           key={`${tableZoom}-${allYears ? 'all' : 'year'}`}
                           customScrollParent={scrollParent}
                           data={allYears ? filteredStack : filtered}
-                          initialTopMostItemIndex={!allYears && isFirstVirtuosoMount.current ? initialIndex : undefined}
+                          initialTopMostItemIndex={isFirstVirtuosoMount.current ? initialIndex : undefined}
                           // 600px overscan + 500px extra viewport rendered
                           // ~3x more rows (and decoded thumbnails) than the
                           // viewport needs — the main scroll-jank contributor

@@ -2594,6 +2594,11 @@ export const scanIndexStack = async (index) => {
     .filter((d) => d.index === index)
     .sort((a, b) => b.year - a.year);
   const allKeys = await keys();
+  // A day has a chart when an image or thumbnail key exists — NOT only
+  // when the week doc carries image meta. Legacy/imported charts have
+  // the image but no meta; gating on meta hid them in the stack
+  // (reported 2026-12-12, "charts not visible for a lot of cells").
+  const chartKeys = new Set(allKeys.filter((k) => typeof k === 'string' && /^sb_ds_.+__(img|thumb)_.+_(Monday|Tuesday|Wednesday|Thursday|Friday)$/.test(k)));
   const stack = [];
   for (const ds of datasets) {
     const prefix = `sb_ds_${ds.id}__wk_`;
@@ -2651,7 +2656,9 @@ export const scanIndexStack = async (index) => {
             day: dayName,
             tags: Array.isArray(d.tags) ? d.tags : [],
             date: typeof d.date === 'string' ? d.date : '',
-            hasChart: d.meta != null,
+            hasChart: d.meta != null
+              || chartKeys.has(`sb_ds_${ds.id}__img_${weekId}_${dayName}`)
+              || chartKeys.has(`sb_ds_${ds.id}__thumb_${weekId}_${dayName}`),
             notes: plainTextFromHtml(d.notes ?? ''),
             remarks: remarksText,
             rules: (d.rules && typeof d.rules === 'object') ? d.rules : {},
