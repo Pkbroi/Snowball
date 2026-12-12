@@ -1324,4 +1324,4 @@ After round-2 improvement 4 evicted a row's thumb Blob (30 s after it scrolled o
 - **Cause:** the inline chart was `object-cover` in a fixed 1916/1000 box — any chart whose aspect differed from the box had its edges cropped (front-page cells are thumbnails; fullscreen is object-contain).
 - **Fix:** inline chart is now `object-contain` (whole picture, letterboxed on the panel background); the read-only marks overlay rect uses contain math (`Math.min` scale) so marks still map exactly.
 - **Verified:** new spec `tests/inline-chart-contain.spec.js` (wide 2000×800 chart: contain fit, overlay full-width letterboxed and centred).
-- **Pushed:** pending — recorded in the docs follow-up.
+- **Pushed:** main `acebeebc`; exe 100,061,327 bytes, asar verified (24 /dist/ entries, 0 node_modules), Drive size verified. Docs follow-up records it.
