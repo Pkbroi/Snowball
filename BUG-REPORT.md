@@ -1297,4 +1297,4 @@ After round-2 improvement 4 evicted a row's thumb Blob (30 s after it scrolled o
 - **Cause:** `activeGroupId` was plain component state, reset when the journal remounted after the detail page (same class as All/Evaluation before their fixes).
 - **Fix:** the selected group persists in sessionStorage (`sb_active_group`), restored on mount when the group still exists, cleared when None/an event/another view is chosen — stays until the user changes it, across cell round trips and reloads within the session.
 - **Verification:** new spec `tests/group-retained.spec.js` (select group → open cell → Back → still in group with year selector hidden → reload → still in group) — failed before, passes after; groups/year/evaluation specs 9/9.
-- **Pushed:** pending — recorded in the docs follow-up.
+- **Pushed:** to main 2026-12-12 as commit 4e4be28f0043bf2f35db8f0395cc11f6189e2459, verified on GitHub. New Windows exe (100,061,216 bytes, asar verified — 24 /dist/ entries, 0 node_modules) built and uploaded to Drive, replacing the file at the same link (file id 1xJkjEqCcsfwAYZHa1rKCR7h2rDAeZrtM), Drive size verified.
