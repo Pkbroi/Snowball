@@ -1554,12 +1554,24 @@ export default function WeeklyJournal() {
   const navigate = useNavigate();
   const search = searchParams.get('q') || '';
   const setSearch = useCallback((val) => {
+    // Stability round 4: mirror into sessionStorage so returning
+    // from a cell (Back navigates to plain '/') restores the search
+    // instead of dropping it.
+    if (val) sessionStorage.setItem('sb_search', val);
+    else sessionStorage.removeItem('sb_search');
     if (val) {
       setSearchParams({ q: val });
     } else {
       setSearchParams({});
     }
   }, [setSearchParams]);
+  useEffect(() => {
+    if (!searchParams.get('q')) {
+      const saved = sessionStorage.getItem('sb_search');
+      if (saved) setSearchParams({ q: saved }, { replace: true });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Debounced search input (perf step 11): the input updates instantly
   // (the draft is local state), but the URL query — which drives the
@@ -1769,8 +1781,8 @@ export default function WeeklyJournal() {
   }, []);
 
   /* ── Switch index/year dataset: reloads the grid with that dataset's weeks ── */
-  const handleSwitchDataset = useCallback(async (id) => {
-    if (id === getCurrentDataset().id || switchingDataset) return;
+  const handleSwitchDataset = useCallback(async (id, { preserveSearch = false } = {}) => {
+    if (id === getCurrentDataset().id || switchingDataset) return false;
     setSwitchingDataset(true);
     try {
       await switchDataset(id);
@@ -1782,9 +1794,13 @@ export default function WeeklyJournal() {
       // pending, and that timer would re-apply the old search to the
       // new dataset within 100ms. And reset the date filter, which
       // belongs to the dataset just left, not the one just opened.
-      clearSearch();
-      setDateFilter(null);
-      sessionStorage.removeItem('sb_date_filter');
+      // Stability round 4: a browse-open from All/group (other-year
+      // cell) returns to the same view — its search must survive.
+      if (!preserveSearch) {
+        clearSearch();
+        setDateFilter(null);
+        sessionStorage.removeItem('sb_date_filter');
+      }
       sessionStorage.removeItem('sb_last_week_id');
       sessionStorage.removeItem('sb_last_day');
       // Scan fix #25: the old dataset's scroll position must not be
@@ -1795,7 +1811,8 @@ export default function WeeklyJournal() {
       sessionStorage.removeItem('sb_scroll_left');
       restoreEpochRef.current++;
       isRestoringRef.current = false;
-      scrollContainerRef.current?.scrollTo({ top: 0, left: 0 });
+      if (!preserveSearch) scrollContainerRef.current?.scrollTo({ top: 0, left: 0 });
+      return true;
     } catch (err) {
       // A failed switch used to be a silent unhandled rejection: the
       // UI kept showing the old dataset while storage may have moved.
@@ -1804,6 +1821,7 @@ export default function WeeklyJournal() {
       setDatasets(getDatasets());
       setCurrentDataset(getCurrentDataset());
       setAllTrades([...trades, ...getExtraWeeks()]);
+      return false;
     } finally {
       setSwitchingDataset(false);
     }
@@ -1831,11 +1849,14 @@ export default function WeeklyJournal() {
   // All). Another index lands on its latest year; the current index
   // is a no-op (it just closes an open event, if any).
   const openDatasetFromMenu = useCallback((index) => {
-    closeEvent();
-    if (index === getCurrentDataset().index) return;
+    if (index === getCurrentDataset().index) { closeEvent(); clearGroup(); return; }
     const years = datasets.filter((d) => d.index === index).map((d) => d.year);
-    handleSwitchDataset(datasetIdFor(index, Math.max(...years)));
-  }, [closeEvent, datasets, handleSwitchDataset]);
+    // Leave event/group only once the switch lands — a stalled or
+    // failed switch must not strand the user out of their view.
+    handleSwitchDataset(datasetIdFor(index, Math.max(...years))).then((ok) => {
+      if (ok) { closeEvent(); clearGroup(); }
+    });
+  }, [closeEvent, clearGroup, datasets, handleSwitchDataset]);
   const addEventRow = useCallback(() => { eventGridRef.current?.addRow(); }, []);
   // Scan the active group's matches across every dataset.
   useEffect(() => {
@@ -1843,7 +1864,7 @@ export default function WeeklyJournal() {
     const group = groups.find((g) => g.id === activeGroupId);
     if (!group) { setGroupMatches(null); return; }
     let cancelled = false;
-    scanGroupMatches(parseSearchQuery(group.query)).then((m) => { if (!cancelled) setGroupMatches(m); });
+    scanGroupMatches(parseSearchQuery(group.query)).then((m) => { if (!cancelled) setGroupMatches(m); }).catch((e) => { console.warn('Group scan failed:', e); if (!cancelled) setGroupMatches([]); });
     return () => { cancelled = true; };
   }, [activeGroupId, groups]);
   // All-years stack: every week row of the index, years stacked
@@ -1854,21 +1875,22 @@ export default function WeeklyJournal() {
   // chunk never reads stale documents. allTrades is a dep so a week
   // added with + rescans into the view.
   useEffect(() => {
-    if (!allYears || activeGroupId) { setAllYearsStack(null); return; }
+    if (!allYears || activeGroup) { setAllYearsStack(null); return; }
     let cancelled = false;
     flushAllWeekDocs()
       .catch(() => {})
       .then(() => scanIndexStack(currentDataset.index))
-      .then((m) => { if (!cancelled) setAllYearsStack(m); });
+      .then((m) => { if (!cancelled) setAllYearsStack(m); })
+      .catch((e) => { console.warn('All-years scan failed:', e); if (!cancelled) setAllYearsStack([]); });
     return () => { cancelled = true; };
-  }, [allYears, activeGroupId, currentDataset.index, allTrades, stackRefresh]);
+  }, [allYears, activeGroup, currentDataset.index, allTrades, stackRefresh]);
   // Match counts for the dropdown — scanned when it opens, so the list
   // shows how many days each group holds across all years. One scan
   // bucketed over all groups (L8), not one scan per group.
   useEffect(() => {
     if (!groupsOpen) return;
     let cancelled = false;
-    scanGroupCounts(groups).then((c) => { if (!cancelled) setGroupCounts(c); });
+    scanGroupCounts(groups).then((c) => { if (!cancelled) setGroupCounts(c); }).catch(() => {});
     return () => { cancelled = true; };
   }, [groupsOpen, groups]);
   const saveNewGroup = useCallback(async () => {
@@ -1901,14 +1923,16 @@ export default function WeeklyJournal() {
   // Open a group cell: the detail page only knows the current dataset,
   // so switch first when the cell lives in another year, then navigate
   // the way DayCell does (full-res image preloaded).
+  const groupNavEpochRef = useRef(0);
   const openGroupCell = useCallback(async (week, dayEntry) => {
+    const epoch = ++groupNavEpochRef.current;
     const container = document.querySelector('[data-testid="main-scroll-container"]');
     if (container) {
       sessionStorage.setItem('sb_scroll_top', container.scrollTop.toString());
       sessionStorage.setItem('sb_scroll_left', container.scrollLeft.toString());
     }
     if (week.datasetId !== currentDataset.id) {
-      await handleSwitchDataset(week.datasetId);
+      await handleSwitchDataset(week.datasetId, { preserveSearch: true });
       // L9: a second switch may have landed while this one was in
       // flight (double-clicking a group cell during a switch). If the
       // current dataset is no longer the cell's, navigating would open
@@ -1916,6 +1940,7 @@ export default function WeeklyJournal() {
       if (getCurrentDataset().id !== week.datasetId) return;
     }
     const fullImg = await getStoredImgAsync(week.weekId, dayEntry.day).catch(() => null);
+    if (epoch !== groupNavEpochRef.current) return; // a newer click wins
     sessionStorage.setItem('sb_last_week_id', week.weekId);
     sessionStorage.setItem('sb_last_day', dayEntry.day);
     const [weekStart = '', weekEnd = ''] = (week.label || '').split(' – ');
@@ -1950,7 +1975,10 @@ export default function WeeklyJournal() {
     // instead of restoring the old list's position onto the new one.
     const epoch = restoreEpochRef.current;
     let attempts = 0;
-    const maxAttempts = 15; // ~250ms at 60fps — enough for Virtuoso's initial render
+    // Stability round 4: All/group scans can take well over 250ms on
+    // a big journal — keep trying (up to ~5s) while the view is still
+    // loading, instead of clamping the saved position away.
+    const maxAttempts = 300;
     let animationFrameId = null;
     const finishRestore = () => {
       scrollPos.current = { top: scrollParent.scrollTop, left: scrollParent.scrollLeft };
@@ -1968,7 +1996,8 @@ export default function WeeklyJournal() {
         // Normal cell, or the stacked All-years cell (its testid
         // carries the dataset id before the week id).
         cellEl = container.querySelector(`[data-testid="day-cell-${targetWeekId}-${targetDay}"]`)
-          || container.querySelector(`[data-testid^="all-day-cell-"][data-testid$="-${targetWeekId}-${targetDay}"]`);
+          || container.querySelector(`[data-testid^="all-day-cell-"][data-testid$="-${targetWeekId}-${targetDay}"]`)
+          || container.querySelector(`[data-testid^="group-cell-"][data-testid$="-${targetWeekId}-${targetDay}"]`);
       }
 
       let restored = false;
@@ -2013,6 +2042,13 @@ export default function WeeklyJournal() {
       }
 
       if (restored && !targetWeekId && attempts >= 3) {
+        finishRestore();
+        return;
+      }
+      // View rendered and position applied, cell simply not in the
+      // current filter — stop once loading placeholders are gone.
+      const stillLoading = container.textContent?.includes('Loading');
+      if (restored && targetWeekId && !stillLoading && attempts >= 30) {
         finishRestore();
         return;
       }
@@ -2107,7 +2143,12 @@ export default function WeeklyJournal() {
     // lose the new week.
     const saved = setExtraWeeks(extras);
     setAllTrades([...trades, ...extras]);
-    await saved;
+    try { await saved; } catch (e) { console.warn('Add week failed:', e); alert('Could not save the new week. Please try again.'); }
+
+    // Stability round 4: in All the new row sits in the current
+    // year's chunk, not at the stack bottom — leave All so the row
+    // is where the scroll lands.
+    setAllYears(false);
 
     // Scan fix #7: adding a row while searching used to silently show
     // nothing — the new empty week fails the search filter, so the
@@ -2143,7 +2184,7 @@ export default function WeeklyJournal() {
     // then await the IndexedDB write.
     const saved = setExtraWeeks(next);
     setAllTrades([...trades, ...next]);
-    await saved;
+    try { await saved; } catch (e) { console.warn('Insert week failed:', e); alert('Could not save the new week. Please try again.'); }
 
     // Scan fix #7: same as addRow — an inserted row is empty, so while
     // searching it would be filtered out and the journal would look
@@ -2170,7 +2211,7 @@ export default function WeeklyJournal() {
       const saved = setExtraWeeks(extras);
       const removed = deleteWeekData(weekId);
       setAllTrades([...trades, ...extras]);
-      await Promise.all([saved, removed]);
+      try { await Promise.all([saved, removed]); } catch (e) { console.warn('Delete week failed:', e); alert('Could not delete the week. It may reappear when you reload.'); }
     }
   }, []);
 
@@ -2386,7 +2427,7 @@ export default function WeeklyJournal() {
   // modal close so the preview shows the edit.
   const openStackRemarks = useCallback(async (week) => {
     if (week.datasetId !== currentDataset.id) {
-      await handleSwitchDataset(week.datasetId);
+      await handleSwitchDataset(week.datasetId, { preserveSearch: true });
       if (getCurrentDataset().id !== week.datasetId) return;
     }
     setRemarksModal({ id: week.weekId, remarks: '' });
@@ -2426,7 +2467,7 @@ export default function WeeklyJournal() {
       {showNewEvent && <NewEventModal onClose={() => setShowNewEvent(false)} onCreated={(ev) => { refreshEvents(); openEvent(ev); }} />}
       
       {/* ── GoTo modal ── */}
-      {showGoTo && <GoToModal onClose={() => setShowGoTo(false)} onApply={setDateFilter} />}
+      {showGoTo && <GoToModal onClose={() => setShowGoTo(false)} onApply={(f) => { if (!allYears && !activeGroup && !eventMode) setDateFilter(f); }} />}
 
       {/* ── Week context menu — right-click a Week cell ── */}
       {weekCtxMenu && (
@@ -2483,7 +2524,7 @@ export default function WeeklyJournal() {
                   </button>
                 )}
               </div>
-              {search && !eventMode && (
+              {search && !eventMode && !activeGroup && (
                 <span className="text-[11px] font-label-sm text-on-surface-variant shrink-0 whitespace-nowrap">
                   {allYears ? (filteredStack?.length ?? 0) : filtered.length} matched
                 </span>
@@ -2527,7 +2568,7 @@ export default function WeeklyJournal() {
               {/* Year option: hidden in a saved event or saved group —
                   a preset view has no year variable. It stays while
                   creating a group (normal/search view). */}
-              {!eventMode && !activeGroupId && (
+              {!eventMode && !activeGroup && (
               <div className="relative">
                 <select
                   data-testid="dataset-year-select"
@@ -2546,8 +2587,11 @@ export default function WeeklyJournal() {
                       setAllYears(true);
                       return;
                     }
-                    setAllYears(false);
-                    handleSwitchDataset(datasetIdFor(currentDataset.index, Number(e.target.value)));
+                    const targetId = datasetIdFor(currentDataset.index, Number(e.target.value));
+                    if (targetId === currentDataset.id) { setAllYears(false); return; }
+                    // Leave All only once the switch lands — a failed
+                    // switch must not dump the user out of All.
+                    handleSwitchDataset(targetId).then((ok) => { if (ok) setAllYears(false); });
                   }}
                   className="appearance-none bg-black border border-black rounded-full pl-3 pr-7 py-1.5 text-[13px] font-label-md font-bold text-white focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer disabled:opacity-50"
                 >
@@ -2769,7 +2813,7 @@ export default function WeeklyJournal() {
               {/* Grid */}
               <div className="w-full">
               {eventMode ? (
-                <EventGrid ref={eventGridRef} event={activeEvent} search={search} zoom={tableZoom} />
+                <EventGrid key={activeEvent.id} ref={eventGridRef} event={activeEvent} search={search} zoom={tableZoom} />
               ) : activeGroup ? (
                 <CrossYearView
                   testid="group-view"

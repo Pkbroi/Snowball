@@ -1,4 +1,4 @@
-import { Routes, Route } from 'react-router-dom';
+import { Routes, Route, Navigate } from 'react-router-dom';
 import { useState, useEffect, useCallback, lazy, Suspense } from 'react';
 import { initStorage } from './data/storage.js';
 import ErrorBoundary from './components/ErrorBoundary.jsx';
@@ -116,6 +116,7 @@ export default function App() {
         <Routes>
           <Route path="/"           element={<WeeklyJournal />} />
           <Route path="/trade/:id"  element={<TradeDetail />}   />
+          <Route path="*"           element={<Navigate to="/" replace />} />
         </Routes>
       </ErrorBoundary>
     </Suspense>

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, powerSaveBlocker } = require('electron');
+const { app, BrowserWindow, dialog, powerSaveBlocker, shell } = require('electron');
 const fs = require('fs');
 const path = require('path');
 
@@ -37,6 +37,21 @@ function createWindow() {
   mainWindow.setTitle('');
   mainWindow.webContents.on('page-title-updated', (event) => {
     event.preventDefault();
+  });
+
+  // Navigation guard (stability round 4): notes are rich text and can
+  // hold links — clicking one must never navigate the app window away
+  // (no back button, journal gone until restart). External links open
+  // in the system browser; in-app navigation stays on the app itself.
+  const isAppUrl = (url) => url.startsWith('file://') || url.startsWith('http://localhost:5173');
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (isAppUrl(url)) return;
+    event.preventDefault();
+    if (/^https?:\/\//.test(url)) shell.openExternal(url);
+  });
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//.test(url)) shell.openExternal(url);
+    return { action: 'deny' };
   });
 
   // Prevent display sleep while journal is open

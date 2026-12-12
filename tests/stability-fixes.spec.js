@@ -110,8 +110,12 @@ test.describe('Stability fixes (2026-12-10)', () => {
     await expect(page.getByTestId('all-years-view')).toBeVisible();
     await openFirstGroup(page);
     await expect(page.getByTestId('group-view')).toBeVisible();
-    await expect(page.getByTestId('dataset-year-select')).toHaveValue('2026');
-    // Pick a group, then All: the group must clear.
+    // Year pill hides in a saved group (2026-12-12); All is off.
+    await expect(page.getByTestId('dataset-year-select')).toHaveCount(0);
+    await expect(page.getByTestId('all-years-view')).toHaveCount(0);
+    // Clear the group, then All: the group stays cleared.
+    await page.getByTestId('groups-btn').click();
+    await page.getByTestId('groups-none').click();
     await page.getByTestId('dataset-year-select').selectOption('__all__');
     await expect(page.getByTestId('all-years-view')).toBeVisible();
     await expect(page.getByTestId('group-view')).toHaveCount(0);
@@ -312,6 +316,7 @@ test.describe('Stability fixes (2026-12-10)', () => {
       s.setNotes('week-2025', 'Monday', '<p>gapup 2025</p>');
       s.setTradeDate('week-2025', 'Monday', '2025-11-24');
       await s.flushAllWeekDocs();
+      await s.createDataset('Bank Nifty', 2026);
       await s.switchDataset('nifty-50_2026');
       const g = await s.createGroup('Gapup', 'tag=gapup');
       return g.id;
@@ -347,24 +352,27 @@ test.describe('Stability fixes (2026-12-10)', () => {
       // flush fires it immediately and awaits it.
       s.setTags('week-2026', 'Monday', ['pending']);
     });
-    // Start a switch to 2025 from the year pill; it stalls on the flush.
-    // (The menu lists indices only now — a same-index year change
-    // comes from the year pill.)
-    await page.getByTestId('dataset-year-select').selectOption('2025');
+    // Start a switch to Bank Nifty from the menu; it stalls on the
+    // flush. (The year pill hides in a saved group since 2026-12-12,
+    // so the menu is the switch a user can start from a group.)
+    await page.getByTestId('dataset-menu-btn').click();
+    await page.getByTestId('menu-index-bank-nifty').click();
     // While the switch is in flight, double-click the group cell.
     // Negative control: without the L9 bail, handleSwitchDataset
     // returns early on the switching guard and the cell navigates
-    // immediately into the still-current 2026 dataset — "Trade not
-    // found".
+    // immediately into the still-current dataset — "Trade not found".
     await cell.dblclick();
     await expect(page.getByText('Trade not found')).toHaveCount(0);
-    await expect(page.getByTestId('dataset-year-select')).toHaveValue('2026');
-    // Let the switch land, then open the cell for real: it opens in 2025.
+    // Let the switch land (it clears the group), reopen the group,
+    // then open the cell for real: it opens in 2025.
     await page.evaluate(() => {
       window.__slowSwitch = false;
       Object.defineProperty(IDBTransaction.prototype, 'oncomplete', window.__txOncompleteDesc);
     });
-    await expect(page.getByTestId('dataset-year-select')).toHaveValue('2025', { timeout: 10000 });
+    await expect(page.getByTestId('dataset-menu-btn-label')).toHaveText('Bank Nifty', { timeout: 10000 });
+    await page.getByTestId('groups-btn').click();
+    await page.getByTestId(`group-item-${groupId}`).click();
+    await expect(cell).toBeVisible();
     await cell.dblclick();
     await expect(page).toHaveURL(/\/trade\/week-2025/);
     await expect(page.locator('body')).toContainText('gapup 2025');

@@ -17,6 +17,26 @@ const NotesEditor = lazy(() => import('./NotesEditor.jsx'));
 /* Placeholder shown while the editor is not yet mounted: the notes as
    read-only text (same bold look), or the hint when empty. Clicking or
    focusing it mounts the real editor — see onMount in TradeDetail. */
+// Stability round 4: stored notes HTML renders here before Quill
+// mounts — strip anything executable (imported backups are untrusted).
+const sanitizeNotesHtml = (html) => {
+  try {
+    const doc = new DOMParser().parseFromString(String(html ?? ''), 'text/html');
+    doc.querySelectorAll('script, iframe, object, embed, form, link, meta, base').forEach((el) => el.remove());
+    doc.querySelectorAll('*').forEach((el) => {
+      [...el.attributes].forEach((attr) => {
+        const name = attr.name.toLowerCase();
+        if (name.startsWith('on') || ((name === 'href' || name === 'src') && /^\s*javascript:/i.test(attr.value))) {
+          el.removeAttribute(attr.name);
+        }
+      });
+    });
+    return doc.body.innerHTML;
+  } catch {
+    return '';
+  }
+};
+
 function NotesPlaceholder({ value, onMount }) {
   if (value) {
     return (
@@ -26,7 +46,7 @@ function NotesPlaceholder({ value, onMount }) {
         onPointerDown={onMount}
         onFocus={onMount}
         className="flex-1 text-on-surface font-bold min-h-[200px] cursor-text px-3 py-2 [&_img]:max-w-full"
-        dangerouslySetInnerHTML={{ __html: value }}
+        dangerouslySetInnerHTML={{ __html: sanitizeNotesHtml(value) }}
       />
     );
   }
@@ -379,8 +399,12 @@ export default function TradeDetail() {
       return;
     }
     applyUpload(url);
+    // Stability round 4: a new chart starts clean — the old chart's
+    // marks must not reappear on it (event grid already drops marks
+    // on replace).
+    persistAnnotations([]);
     triggerSaveIndicator();
-  }, [weekId, dayName, triggerSaveIndicator]);
+  }, [weekId, dayName, triggerSaveIndicator, persistAnnotations]);
 
   /* ── Delete main chart ── */
   const deleteChart = useCallback(async () => {
@@ -398,6 +422,10 @@ export default function TradeDetail() {
     setMediumImg(null);
     setMediumLoaded(false);
     setImgMeta(null);
+    // Stability round 4: marks belong to the deleted chart — clear
+    // them so they don't reappear on the next upload to this day.
+    const prevAnnotations = annotations;
+    persistAnnotations([]);
     // Scan fix #5: a failed delete used to fail silently — the chart
     // looked deleted but reappeared on reload. Say so, and show the
     // chart again if it is still stored (reloadStoredImg re-reads the
@@ -416,9 +444,11 @@ export default function TradeDetail() {
       if (url) {
         setChartImg(url); setFullImg(url); setFullLoaded(true);
         setImgMeta(getImageMeta(weekId, dayName));
+        setAnnotationsState(prevAnnotations);
+        persistAnnotations(prevAnnotations);
       }
     }
-  }, [weekId, dayName]);
+  }, [weekId, dayName, persistAnnotations, annotations]);
 
   /* ── Main chart file input ── */
   const handleFileChange = (e) => {
@@ -492,21 +522,23 @@ export default function TradeDetail() {
       label: trimmed,
       points: Math.max(1, Math.min(99, Number(points) || 1)),
     };
-    const next = [...evalParams, param];
-    setEvalParams(next);
+    // Functional update: rapid operations must not lose one another
+    // to a stale closure (stability round 4).
+    let next;
+    setEvalParams((prev) => { next = [...prev, param]; return next; });
     await setParameters(next);
-  }, [evalParams]);
+  }, []);
   const deleteParameter = useCallback(async (paramId) => {
-    const next = evalParams.filter((p) => p.id !== paramId);
-    setEvalParams(next);
+    let next;
+    setEvalParams((prev) => { next = prev.filter((p) => p.id !== paramId); return next; });
     await setParameters(next);
-  }, [evalParams]);
+  }, []);
   const setParameterPoints = useCallback(async (paramId, points) => {
     const pts = Math.max(1, Math.min(99, Number(points) || 1));
-    const next = evalParams.map((p) => (p.id === paramId ? { ...p, points: pts } : p));
-    setEvalParams(next);
+    let next;
+    setEvalParams((prev) => { next = prev.map((p) => (p.id === paramId ? { ...p, points: pts } : p)); return next; });
     await setParameters(next);
-  }, [evalParams]);
+  }, []);
   // Scan fix #17: the per-row points input was controlled directly by
   // the stored number, so it could never be cleared to retype — every
   // keystroke re-clamped through setParameterPoints ('' → 1). Hold the
@@ -582,11 +614,11 @@ export default function TradeDetail() {
     const trimmed = (editName || '').trim();
     if (!trimmed || !editingParamId) return;
     const pts = Math.max(1, Math.min(99, Number(editPoints) || 1));
-    const next = evalParams.map((p) => (p.id === editingParamId ? { ...p, label: trimmed, short: trimmed.slice(0, 12), points: pts } : p));
-    setEvalParams(next);
+    let next;
+    setEvalParams((prev) => { next = prev.map((p) => (p.id === editingParamId ? { ...p, label: trimmed, short: trimmed.slice(0, 12), points: pts } : p)); return next; });
     await setParameters(next);
     setEditingParamId(null);
-  }, [editName, editPoints, editingParamId, evalParams]);
+  }, [editName, editPoints, editingParamId]);
   const cancelEditParameter = useCallback(() => setEditingParamId(null), []);
   // Focus once when the edit form mounts, cursor at the end of the filled name.
   const focusEditName = useCallback((el) => {
@@ -1068,7 +1100,8 @@ export default function TradeDetail() {
               e.preventDefault();
               e.stopPropagation();
               const dropDayKey = dayKeyRef.current;
-              const dataUrl = await fileToDataUrl(file);
+              const dataUrl = await fileToDataUrl(file).catch(() => null);
+              if (!dataUrl) return;
               // The editor instance is shared across day changes: if
               // the day changed while the file converted, inserting
               // now would put the picture in the wrong day's notes.
@@ -1079,7 +1112,7 @@ export default function TradeDetail() {
                 quill.insertEmbed(range.index, 'image', dataUrl);
                 quill.setSelection(range.index + 1);
               } else {
-                persistNotes((notesContent || '') + `<p><img src="${dataUrl}" /></p>`);
+                persistNotes((getNotes(weekId, dayName) || '') + `<p><img src="${dataUrl}" /></p>`);
               }
             }
           }}

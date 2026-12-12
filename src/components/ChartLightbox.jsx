@@ -126,13 +126,13 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations,
     const onKey = (e) => {
       // While typing in a comment box, Escape only leaves the box.
       const ae = document.activeElement;
-      if (e.key === 'Escape' && ae && (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT')) { ae.blur(); return; }
+      if (e.key === 'Escape' && ae && (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT' || ae.isContentEditable)) { ae.blur(); return; }
       // With a tool armed or a mark selected, Escape disarms/deselects
       // instead of closing the lightbox.
       if (e.key === 'Escape' && annActionsRef.current.disarm?.()) return;
       if (e.key === 'Escape') onCloseRef.current();
       // Delete / Backspace removes the selected mark (never while typing).
-      if ((e.key === 'Delete' || e.key === 'Backspace') && ae?.tagName !== 'TEXTAREA' && ae?.tagName !== 'INPUT') {
+      if ((e.key === 'Delete' || e.key === 'Backspace') && ae?.tagName !== 'TEXTAREA' && ae?.tagName !== 'INPUT' && !ae?.isContentEditable) {
         annActionsRef.current.deleteSelected?.();
       }
     };
@@ -907,7 +907,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations,
                       onPointerMove={(e) => {
                         if (trendEndRef.current) return;
                         const m = trendMoveRef.current;
-                        if (m && m.id === a.id) {
+                        if (m && m.id === a.id && (e.buttons & 1)) {
                           if (Math.hypot(e.clientX - m.startX, e.clientY - m.startY) > 7) {
                             // The double-click became a drag: move the line.
                             trendMoveRef.current = null;
@@ -980,7 +980,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations,
                       }}
                       onPointerMove={(e) => {
                         const d = dblDragRef.current;
-                        if (d && d.id === a.id) {
+                        if (d && d.id === a.id && (e.buttons & 1)) {
                           if (Math.hypot(e.clientX - d.startX, e.clientY - d.startY) > 7) {
                             // The double-click became a drag: move the box.
                             dblDragRef.current = null;

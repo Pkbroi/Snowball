@@ -114,7 +114,14 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     if (!needed.length) return;
     (async () => {
       const entries = await Promise.all(needed.map(async ([r, c]) => [`${r}|${c}`, await getEventCellImage(event.id, r, c)]));
-      if (!cancelled) setImgUrls((prev) => ({ ...prev, ...Object.fromEntries(entries.filter(([, u]) => u)) }));
+      // Stability round 4: only fill cells still missing a URL — a
+      // picture replaced while its load was in flight must not be
+      // overwritten by the old URL resolving late.
+      if (!cancelled) setImgUrls((prev) => {
+        const next = { ...prev };
+        for (const [k, u] of entries) if (u && !next[k]) next[k] = u;
+        return next;
+      });
     })();
     return () => { cancelled = true; };
     // imgUrls intentionally not a dep: the check above is the guard, and
