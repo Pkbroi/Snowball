@@ -2514,7 +2514,10 @@ export default function WeeklyJournal() {
                 onNewIndex={() => setShowAddDataset(true)}
                 onNewEvent={() => setShowNewEvent(true)}
               />
-              {!eventMode && (
+              {/* Year option: hidden in a saved event or saved group —
+                  a preset view has no year variable. It stays while
+                  creating a group (normal/search view). */}
+              {!eventMode && !activeGroupId && (
               <div className="relative">
                 <select
                   data-testid="dataset-year-select"

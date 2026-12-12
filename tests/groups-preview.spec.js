@@ -181,6 +181,9 @@ test.describe('Chart groups preview', () => {
     await page.locator(`[data-testid^="group-cell-nifty-50_2025-${w25}-Monday"]`).dblclick();
     await expect(page).toHaveURL(/\/trade\/.*/);
     await page.goBack();
-    await expect(page.getByTestId('dataset-year-select')).toHaveValue('2025');
+    // Still in the saved group on return — and the year selector is
+    // hidden there (preset view, no year variable; 2026-12-12).
+    await expect(page.getByTestId('group-view')).toBeVisible();
+    await expect(page.getByTestId('dataset-year-select')).toHaveCount(0);
   });
 });
