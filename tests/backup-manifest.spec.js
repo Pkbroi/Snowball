@@ -1,0 +1,40 @@
+import { test, expect } from '@playwright/test';
+import { makeChartPng } from './helpers/chart-png.js';
+
+// Backup quality: export carries a SHA-256 manifest; import verifies
+// every image byte-for-byte and rejects a tampered backup before wiping.
+test('backup manifest verifies images and rejects tampering', async ({ page }) => {
+  test.setTimeout(180000);
+  await page.goto('/');
+  await expect(page.getByTestId('add-week-btn')).toBeVisible({ timeout: 30000 });
+  await page.getByTestId('add-week-btn').click();
+  await page.waitForTimeout(500);
+  const weekId = await page.locator('[data-testid^="week-row-"]').first()
+    .evaluate((el) => el.getAttribute('data-testid').replace('week-row-', ''));
+  const png = makeChartPng(800, 450);
+  const out = await page.evaluate(async ({ pngB64, weekId }) => {
+    const s = await import('/src/data/storage.js');
+    const bytes = Uint8Array.from(atob(pngB64), (c) => c.charCodeAt(0));
+    await s.setStoredImg(weekId, 'Monday', new File([bytes], 'chart.png', { type: 'image/png' }));
+    await s.flushAllWeekDocs();
+    const json = await s.exportDatabase();
+    const hasManifest = json.includes('sb_backup_manifest');
+    // Tamper one base64 character inside the image payload.
+    const data = JSON.parse(json);
+    const imgEntry = data.find(([k]) => k.includes('__img_'));
+    const v = imgEntry[1];
+    const pos = v.indexOf(',') + 100;
+    imgEntry[1] = v.slice(0, pos) + (v[pos] === 'A' ? 'B' : 'A') + v.slice(pos + 1);
+    let tamperError = '';
+    try {
+      await s.importDatabase(new File([JSON.stringify(data)], 'b.json', { type: 'application/json' }));
+    } catch (err) { tamperError = err.message; }
+    // Clean backup still imports and the chart survives.
+    await s.importDatabase(new File([json], 'b.json', { type: 'application/json' }));
+    const url = await s.getStoredImgAsync(weekId, 'Monday');
+    return { hasManifest, tamperError, restored: !!url };
+  }, { pngB64: png.toString('base64'), weekId });
+  expect(out.hasManifest).toBe(true);
+  expect(out.tamperError).toContain('checksum');
+  expect(out.restored).toBe(true);
+});

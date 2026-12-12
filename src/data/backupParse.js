@@ -91,6 +91,9 @@ export const parseBackup = async (
   //  3. Legacy flat backup (pre-datasets): keys without a dataset prefix
   //     are migrated into Nifty 50 / 2026, replacing the whole database
   //     exactly as the old whole-database backups did.
+  const manifestEntry = data.find(([k]) => k === 'sb_backup_manifest');
+  const manifest = manifestEntry?.[1]?.v === 1 && manifestEntry[1].images && typeof manifestEntry[1].images === 'object'
+    ? manifestEntry[1].images : null;
   const marker = data.find(([k]) => k === 'sb_dataset');
   const hasRegistry = data.some(([k]) => k === 'sb_datasets');
 
@@ -123,7 +126,7 @@ export const parseBackup = async (
       }
     }
     for (const [k, v] of data) {
-      if (k === 'sb_dataset' || typeof k !== 'string' || !k.startsWith('sb_')) continue;
+      if (k === 'sb_dataset' || k === 'sb_backup_manifest' || typeof k !== 'string' || !k.startsWith('sb_')) continue;
       if (k === 'sb_datasets' || k === 'sb_current_dataset' || k === 'sb_groups' || k === 'sb_events' || k.startsWith('sb_ds_') || k.startsWith('sb_ev_')) {
         normalised.push([k, v]);
       } else {
@@ -145,7 +148,7 @@ export const parseBackup = async (
     const targetPrefix = dsPrefixFor(target.id);
     wipePrefix = targetPrefix;
     for (const [k, v] of data) {
-      if (k === 'sb_dataset' || typeof k !== 'string' || !k.startsWith('sb_')) continue;
+      if (k === 'sb_dataset' || k === 'sb_backup_manifest' || typeof k !== 'string' || !k.startsWith('sb_')) continue;
       if (k.startsWith('sb_ds_')) {
         const entryDs = k.slice(6).split('__')[0];
         if (entryDs !== target.id) {
@@ -183,26 +186,40 @@ export const parseBackup = async (
   // after the wipe, so each image is decoded exactly once.
   const imageBlobs = new Map();
   const skippedEmptyImages = [];
-  for (let i = 0; i < imageEntries.length; i++) {
-    const [k, v] = imageEntries[i];
-    let blob;
-    try {
-      blob = dataURLtoBlob(v);
-    } catch {
-      throw new Error(`Invalid backup: the image stored under "${k}" is corrupted (bad base64 data). Nothing was changed.`);
-    }
-    if (blob.size === 0) {
-      // L6: a 0-byte image used to fail the WHOLE import, even though
-      // the rest of the backup was fine. Skip it (the cell keeps its
-      // metadata but no picture) and report it, so the import succeeds.
-      skippedEmptyImages.push(k);
-      continue;
-    }
-    imageBlobs.set(k, blob);
-    // Yield periodically so a huge backup doesn't freeze the UI while
-    // decoding on the main-thread fallback path (in the worker this is
-    // harmless — the decode is already off-thread).
-    if ((i + 1) % 20 === 0) await new Promise((r) => setTimeout(r, 0));
+  // Batched 8-wide: checksum hashing is native/async, so overlapping
+  // it with the next decodes keeps verification near-free.
+  for (let i = 0; i < imageEntries.length; i += 8) {
+    await Promise.all(imageEntries.slice(i, i + 8).map(async ([k, v]) => {
+      let blob;
+      try {
+        blob = dataURLtoBlob(v);
+      } catch {
+        throw new Error(`Invalid backup: the image stored under "${k}" is corrupted (bad base64 data). Nothing was changed.`);
+      }
+      if (blob.size === 0) {
+        // L6: skip 0-byte images, report them, import the rest.
+        skippedEmptyImages.push(k);
+        return;
+      }
+      // Integrity: when the backup carries a manifest, every image
+      // must match its SHA-256 — silent file corruption fails here,
+      // before anything is wiped, instead of restoring damaged charts.
+      if (manifest && manifest[k]) {
+        try {
+          const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+          const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+          if (hex !== manifest[k]) {
+            throw new Error(`Invalid backup: the image stored under "${k}" does not match its checksum — the backup file is corrupted. Nothing was changed.`);
+          }
+        } catch (err) {
+          if (err.message?.includes('checksum')) throw err;
+          // No WebCrypto (old environment): skip verification.
+        }
+      }
+      imageBlobs.set(k, blob);
+    }));
+    // Yield between batches so the main-thread fallback stays alive.
+    await new Promise((r) => setTimeout(r, 0));
   }
 
   return { otherEntries, imageBlobs, importTargetId, wipeAll, wipePrefix, skippedEmptyImages };

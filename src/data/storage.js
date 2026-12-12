@@ -186,7 +186,7 @@ const revokeBlobUrl = (url) => {
  */
 const runBatched = async (items, task, batchSize = 8) => {
   for (let i = 0; i < items.length; i += batchSize) {
-    await Promise.all(items.slice(i, i + batchSize).map(task));
+    await Promise.all(items.slice(i, i + batchSize).map((item, j) => task(item, j, i + j)));
   }
 };
 
@@ -2823,6 +2823,13 @@ const clearWeekStashByPrefix = (prefix) => {
   } catch { /* best effort */ }
 };
 
+const sha256Hex = async (blob) => {
+  try {
+    const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  } catch { return null; }
+};
+
 export const exportDatabase = async (onProgress) => {
   // Flush pending week-document saves first, so the backup includes the
   // latest edits (a note typed seconds ago is otherwise still only in
@@ -2841,48 +2848,63 @@ export const exportDatabase = async (onProgress) => {
   // deterministic and grouped by dataset.
   // Exclude thumbnails and mediums — they are derived from full images and
   // will be regenerated automatically by initStorage after import.
-  const allEntries = await entries();
+  // Keys first, values second: entries() would load every thumbnail
+  // and medium into memory only to throw them away — on a big journal
+  // that is hundreds of MB of derived images read for nothing.
   const isDerived = (k) => k.includes('__thumb_') || k.includes('__med_');
-  const exportable = allEntries
-    .filter(([k]) =>
+  const exportKeys = (await keys())
+    .filter((k) =>
       typeof k === 'string' &&
       (k === 'sb_datasets' || k === 'sb_current_dataset' || k === 'sb_groups' || k === 'sb_events' || k.startsWith('sb_ds_') || k.startsWith('sb_ev_')) &&
       !isDerived(k))
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    .sort();
 
-  const blobEntries = exportable.filter(([, v]) => v instanceof Blob);
-  const total = blobEntries.length;
+  // Progress total = image keys (chart + event pictures); metadata
+  // entries ride along without counting.
+  const total = exportKeys.filter((k) => k.includes('__img_')).length;
   let done = 0;
   if (onProgress && total > 0) onProgress(0, total);
 
-  // Collect results (order preserved by index to avoid race-condition push issues)
-  const result = new Array(exportable.length);
-  const idxByKey = new Map(exportable.map(([k], i) => [k, i]));
-
-  await runBatched(exportable, async ([k, v], _i) => {
-    const idx = idxByKey.get(k);
+  const result = new Array(exportKeys.length);
+  const manifestImages = {};
+  let blobsExported = 0;
+  await runBatched(exportKeys, async (k, _i, idx) => {
+    const v = await get(k);
+    if (v === undefined) return; // deleted mid-export; gap filtered below
     if (v instanceof Blob) {
-      // Lossless read — no re-compression whatsoever
-      result[idx] = [k, await blobToDataURL(v)];
+      // Lossless read — no re-compression whatsoever. The manifest
+      // hash lets import prove every image arrived byte-for-byte.
+      const [dataUrl, hash] = await Promise.all([blobToDataURL(v), sha256Hex(v)]);
+      if (hash) manifestImages[k] = hash;
+      result[idx] = [k, dataUrl];
+      blobsExported++;
       done++;
-      if (onProgress && total > 0) onProgress(done, total);
+      if (onProgress && total > 0) onProgress(Math.min(done, total), total);
     } else {
       result[idx] = [k, v];
     }
-  }, 4); // 4 concurrent FileReader ops keeps memory manageable
+  }, 8);
+
+  // Completeness guard: every image key present at scan time must be
+  // in the file. A short backup that looks fine is the worst outcome.
+  if (blobsExported < total) {
+    throw new Error(`Export incomplete: ${total - blobsExported} image(s) could not be read. Nothing was downloaded — try again.`);
+  }
 
   // Serialize in yielding chunks so the main thread stays alive
   // (a single JSON.stringify on 100 MB of base64 can freeze for 3+ seconds)
-  let json = '[';
+  const parts = ['['];
   const finalResult = result.filter(Boolean); // remove any gaps
+  if (Object.keys(manifestImages).length > 0) {
+    finalResult.push(['sb_backup_manifest', { v: 1, images: manifestImages }]);
+  }
   for (let i = 0; i < finalResult.length; i++) {
-    if (i > 0) json += ',';
-    json += JSON.stringify(finalResult[i]);
-    // Yield every 20 items so the browser can paint progress updates
+    if (i > 0) parts.push(',');
+    parts.push(JSON.stringify(finalResult[i]));
     if ((i + 1) % 20 === 0) await new Promise(r => setTimeout(r, 0));
   }
-  json += ']';
-  return json;
+  parts.push(']');
+  return parts.join('');
 };
 
 
@@ -3013,7 +3035,7 @@ export const importDatabase = async (input, onProgress) => {
       await set(k, imageBlobs.get(k));
       done++;
       if (onProgress && total > 0) onProgress(done, total);
-    }, 4); // 4 concurrent IDB writes for large blobs
+    }, 8); // 8 concurrent IDB writes for large blobs
 
     // Re-initialize: warms the memory cache and regenerates any missing thumbnails
     await initStorage(onProgress);

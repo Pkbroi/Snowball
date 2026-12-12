@@ -1309,3 +1309,11 @@ After round-2 improvement 4 evicted a row's thumb Blob (30 s after it scrolled o
 - **Not fixed (deliberate):** cross-year thumbnail cache unbounded; index slug collisions; ensureMedium narrow race; week-doc unknown-field round-trip; CrossYearView unvirtualised; per-view scroll keys; group rescan on unrelated rename.
 - **Verification:** build passes, vitest 128/128, oxlint 0 errors, new spec `tests/stability-round-4.spec.js` 3/3 (marks cleared on replace, search survives other-year All open, rem= remarks-only week); Playwright effectively 235/235 (228 in the full run — 5 known load flakes confirmed in isolation, 2 old specs updated for the year-pill-hidden-in-group design and passing). Exe 100,059,174 bytes, asar verified (24 /dist/ entries vs 23 disk, 0 node_modules), Drive size verified.
 - **Pushed:** main `666605f3`; docs follow-up records the exe.
+
+## Backup import/export performance + integrity (2026-12-12)
+
+- **Requested 2026-12-12** — check import/export performance with all the new changes, improve if needed, best-quality backup.
+- **Measured** (250 charts × ~600 KB = ~150 MB images, 195 MB backup file, this machine): export ~4.1 s, import ~2.9 s, round-trip SHA-256 identical. Already lossless: originals stored as base64 data-URLs, never re-encoded; thumbnails/mediums excluded and regenerated; notes pictures, event pictures, groups, events, parameters all included.
+- **Improvements:** (1) export reads keys first and loads only exportable values — previously `entries()` loaded every thumbnail/medium into memory just to discard them; (2) export completeness guard — if any image key present at scan time can't be read, export fails loudly instead of producing a short backup; (3) SHA-256 manifest (`sb_backup_manifest`) written into the backup, verified per image on import before anything is wiped — silent file corruption now fails with a checksum error instead of restoring damaged charts; old backups without a manifest still import; (4) import decode+verify batched 8-wide, image writes 8-wide.
+- **After:** export ~4.3 s (hashing cost), import ~2.9 s — integrity essentially free. New spec `tests/backup-manifest.spec.js` (manifest present, tampered image rejected, clean backup restores).
+- **Pushed:** pending — recorded in the docs follow-up.
