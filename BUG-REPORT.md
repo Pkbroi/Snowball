@@ -1333,4 +1333,4 @@ After round-2 improvement 4 evicted a row's thumb Blob (30 s after it scrolled o
 - **Fix:** guard now tracks missing image keys by name; legacy data-URL images export as-is and get manifest hashes like Blob images. Import also now rejects a backup whose manifest lists images absent from the file (truncation), before wiping.
 - **Audit:** every IndexedDB key the app writes rides the export prefixes (`sb_ds_*`, `sb_ev_*`, `sb_groups`, `sb_events`, registry) except derived thumbs/mediums; legacy flat keys are migrated into a dataset at startup, before any export can run.
 - **Verified:** new spec — legacy data-URL chart exports with manifest entry and restores; backup specs 3/3.
-- **Pushed:** pending — recorded in the docs follow-up.
+- **Pushed:** main `69bbf37f`; exe 100,059,877 bytes, asar verified (24 /dist/ entries, 0 node_modules), Drive size verified. Docs follow-up records it.
