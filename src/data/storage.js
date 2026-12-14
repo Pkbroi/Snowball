@@ -2867,28 +2867,41 @@ export const exportDatabase = async (onProgress) => {
 
   const result = new Array(exportKeys.length);
   const manifestImages = {};
-  let blobsExported = 0;
+  const missingImages = [];
   await runBatched(exportKeys, async (k, _i, idx) => {
     const v = await get(k);
-    if (v === undefined) return; // deleted mid-export; gap filtered below
+    const isImageKey = k.includes('__img_');
+    if (v === undefined) {
+      if (isImageKey) missingImages.push(k);
+      return; // deleted mid-export; gap filtered below
+    }
     if (v instanceof Blob) {
       // Lossless read — no re-compression whatsoever. The manifest
       // hash lets import prove every image arrived byte-for-byte.
       const [dataUrl, hash] = await Promise.all([blobToDataURL(v), sha256Hex(v)]);
       if (hash) manifestImages[k] = hash;
       result[idx] = [k, dataUrl];
-      blobsExported++;
-      done++;
-      if (onProgress && total > 0) onProgress(Math.min(done, total), total);
+    } else if (isImageKey && typeof v === 'string' && v.startsWith('data:image')) {
+      // Legacy charts stored as data-URL strings (pre-Blob era): they
+      // export as-is, and get a manifest hash like every other image.
+      // Counting only Blobs here made the completeness guard reject
+      // real journals with legacy charts (reported 2026-12-15).
+      const hash = await sha256Hex(dataURLtoBlob(v)).catch(() => null);
+      if (hash) manifestImages[k] = hash;
+      result[idx] = [k, v];
     } else {
       result[idx] = [k, v];
+    }
+    if (isImageKey) {
+      done++;
+      if (onProgress && total > 0) onProgress(Math.min(done, total), total);
     }
   }, 8);
 
   // Completeness guard: every image key present at scan time must be
   // in the file. A short backup that looks fine is the worst outcome.
-  if (blobsExported < total) {
-    throw new Error(`Export incomplete: ${total - blobsExported} image(s) could not be read. Nothing was downloaded — try again.`);
+  if (missingImages.length > 0) {
+    throw new Error(`Export incomplete: ${missingImages.length} image(s) could not be read (${missingImages.slice(0, 3).join(', ')}). Nothing was downloaded — try again.`);
   }
 
   // Serialize in yielding chunks so the main thread stays alive

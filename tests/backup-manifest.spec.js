@@ -38,3 +38,37 @@ test('backup manifest verifies images and rejects tampering', async ({ page }) =
   expect(out.tamperError).toContain('checksum');
   expect(out.restored).toBe(true);
 });
+
+test('legacy data-URL chart exports with manifest and restores', async ({ page }) => {
+  test.setTimeout(180000);
+  await page.goto('/');
+  await expect(page.getByTestId('add-week-btn')).toBeVisible({ timeout: 30000 });
+  const out = await page.evaluate(async () => {
+    const s = await import('/src/data/storage.js');
+    for (let i = 0; i < 100 && s.getDatasets().length === 0; i++) await new Promise((r) => setTimeout(r, 100));
+    // Seed a legacy chart directly in IndexedDB as a data-URL string.
+    const c = document.createElement('canvas');
+    c.width = 64; c.height = 32;
+    c.getContext('2d').fillRect(0, 0, 64, 32);
+    const dataUrl = c.toDataURL('image/png');
+    await new Promise((resolve, reject) => {
+      const req = indexedDB.open('keyval-store');
+      req.onsuccess = () => {
+        const tx = req.result.transaction('keyval', 'readwrite');
+        tx.objectStore('keyval').put(dataUrl, 'sb_ds_nifty-50_2026__img_legacyweek_Monday');
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+      };
+      req.onerror = () => reject(req.error);
+    });
+    const json = await s.exportDatabase();
+    const data = JSON.parse(json);
+    const manifest = data.find(([k]) => k === 'sb_backup_manifest')?.[1];
+    const inManifest = !!manifest?.images?.['sb_ds_nifty-50_2026__img_legacyweek_Monday'];
+    await s.importDatabase(new File([json], 'b.json', { type: 'application/json' }));
+    const url = await s.getStoredImgAsync('legacyweek', 'Monday');
+    return { inManifest, restored: !!url };
+  });
+  expect(out.inManifest).toBe(true);
+  expect(out.restored).toBe(true);
+});

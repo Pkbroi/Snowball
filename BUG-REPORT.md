@@ -1325,3 +1325,12 @@ After round-2 improvement 4 evicted a row's thumb Blob (30 s after it scrolled o
 - **Fix:** inline chart is now `object-contain` (whole picture, letterboxed on the panel background); the read-only marks overlay rect uses contain math (`Math.min` scale) so marks still map exactly.
 - **Verified:** new spec `tests/inline-chart-contain.spec.js` (wide 2000×800 chart: contain fit, overlay full-width letterboxed and centred).
 - **Pushed:** main `acebeebc`; exe 100,061,327 bytes, asar verified (24 /dist/ entries, 0 node_modules), Drive size verified. Docs follow-up records it.
+
+## Export rejected legacy charts (2026-12-15)
+
+- **Reported 2026-12-15** — "Export incomplete: 7 image(s) could not be read" on the user's real journal.
+- **Cause:** my completeness guard counted only Blob-valued images, but legacy charts are stored as data-URL strings under the same `__img_` keys. Those 7 exported fine — the guard miscounted and rejected a good backup. They also had no manifest checksum.
+- **Fix:** guard now tracks missing image keys by name; legacy data-URL images export as-is and get manifest hashes like Blob images. Import also now rejects a backup whose manifest lists images absent from the file (truncation), before wiping.
+- **Audit:** every IndexedDB key the app writes rides the export prefixes (`sb_ds_*`, `sb_ev_*`, `sb_groups`, `sb_events`, registry) except derived thumbs/mediums; legacy flat keys are migrated into a dataset at startup, before any export can run.
+- **Verified:** new spec — legacy data-URL chart exports with manifest entry and restores; backup specs 3/3.
+- **Pushed:** pending — recorded in the docs follow-up.

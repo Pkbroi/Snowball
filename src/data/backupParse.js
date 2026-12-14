@@ -184,6 +184,15 @@ export const parseBackup = async (
   // database is still intact — never after the wipe, which used to leave
   // a half-restored database. The Blobs are held in memory and written
   // after the wipe, so each image is decoded exactly once.
+  // Manifest completeness: an image listed in the manifest but absent
+  // from the file means the backup was truncated — fail before wiping.
+  if (manifest) {
+    const present = new Set(imageEntries.map(([k]) => k));
+    const absent = Object.keys(manifest).filter((k) => !present.has(k));
+    if (absent.length > 0) {
+      throw new Error(`Invalid backup: ${absent.length} image(s) listed in the checksum manifest are missing from the file — it is truncated or corrupted. Nothing was changed.`);
+    }
+  }
   const imageBlobs = new Map();
   const skippedEmptyImages = [];
   // Batched 8-wide: checksum hashing is native/async, so overlapping
