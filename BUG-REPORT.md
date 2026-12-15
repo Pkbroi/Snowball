@@ -1356,3 +1356,8 @@ guard only intercepts file drops (text drops work again).
 Verified: build, vitest, Playwright (counts in commit), new
 tests/stability-round-5.spec.js (typeless-blob backup round-trip, event
 survives reload).
+Shipped: feature d20ba13d. Playwright full run 233/240 with 7 load
+flakes; event-lock specs updated for event-persists-on-reload and pass,
+trendline/import-responsiveness/notes-images/stale-stash are the known
+load flakes. Exe 100,060,944 bytes, asar verified (24 /dist/, 0
+node_modules), Drive size verified.

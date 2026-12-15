@@ -113,8 +113,8 @@ test('lock button locks adjustments; + copies the last row height', async ({ pag
   // Lock + new row survive a reload.
   await page.waitForTimeout(1200);
   await page.reload();
-  await expect(page.locator('[data-testid^="week-row-"]').first()).toBeVisible({ timeout: 30000 });
-  await openEvent(page, evId);
+  // Round 5: the open event itself survives reload.
+  await expect(page.getByTestId('event-grid')).toBeVisible({ timeout: 30000 });
   await expect(page.getByTestId('event-lock-btn')).toHaveAttribute('aria-pressed', 'true');
   await expect(page.locator('[data-testid^="event-row-"]')).toHaveCount(3);
 
@@ -180,7 +180,7 @@ test('double-click a picture opens fullscreen with the toolkit; marks persist', 
   await expect(page.locator('[data-testid="event-ann-mark"]')).toHaveCount(4);
   await page.waitForTimeout(1200);
   await page.reload();
-  await expect(page.locator('[data-testid^="week-row-"]').first()).toBeVisible({ timeout: 30000 });
-  await openEvent(page, evId);
+  // Round 5: the open event itself survives reload.
+  await expect(page.getByTestId('event-grid')).toBeVisible({ timeout: 30000 });
   await expect(page.locator('[data-testid="event-ann-mark"]')).toHaveCount(4);
 });
