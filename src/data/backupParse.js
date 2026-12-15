@@ -92,8 +92,12 @@ export const parseBackup = async (
   //     are migrated into Nifty 50 / 2026, replacing the whole database
   //     exactly as the old whole-database backups did.
   const manifestEntry = data.find(([k]) => k === 'sb_backup_manifest');
-  const manifest = manifestEntry?.[1]?.v === 1 && manifestEntry[1].images && typeof manifestEntry[1].images === 'object'
-    ? manifestEntry[1].images : null;
+  // A present-but-malformed manifest must fail, not silently disable
+  // verification (round 5).
+  if (manifestEntry !== undefined && !(manifestEntry[1]?.v === 1 && manifestEntry[1].images && typeof manifestEntry[1].images === 'object')) {
+    throw new Error('Invalid backup: the checksum manifest is malformed. Nothing was changed.');
+  }
+  const manifest = manifestEntry ? manifestEntry[1].images : null;
   const marker = data.find(([k]) => k === 'sb_dataset');
   const hasRegistry = data.some(([k]) => k === 'sb_datasets');
 
@@ -172,12 +176,12 @@ export const parseBackup = async (
   // else, BEFORE wiping — the split is needed for the validation below.
   // Thumbnails are skipped: initStorage regenerates them from the full
   // images after import.
-  const imageEntries = normalised.filter(([k, v]) =>
-    typeof v === 'string' && v.startsWith('data:image') && !String(k).includes('__thumb_')
-  );
-  const otherEntries = normalised.filter(([, v]) =>
-    !(typeof v === 'string' && v.startsWith('data:image'))
-  );
+  const isImageValue = (k, v) => typeof v === 'string'
+    && (v.startsWith('data:image') || (String(k).includes('__img_') && v.startsWith('data:')))
+    && !String(k).includes('__thumb_');
+  const imageEntries = normalised.filter(([k, v]) => isImageValue(k, v));
+  const otherEntries = normalised.filter(([k, v]) => !isImageValue(k, v)
+    && !(typeof v === 'string' && v.startsWith('data:image')));
 
   // Decode every image BEFORE wiping: a corrupt/truncated base64 image
   // (atob throws InvalidCharacterError) must fail here, while the old
@@ -189,6 +193,10 @@ export const parseBackup = async (
   if (manifest) {
     const present = new Set(imageEntries.map(([k]) => k));
     const absent = Object.keys(manifest).filter((k) => !present.has(k));
+    const uncovered = [...present].filter((k) => !manifest[k]);
+    if (uncovered.length > 0) {
+      throw new Error(`Invalid backup: ${uncovered.length} image(s) have no checksum in the manifest — the file is corrupted or tampered. Nothing was changed.`);
+    }
     if (absent.length > 0) {
       throw new Error(`Invalid backup: ${absent.length} image(s) listed in the checksum manifest are missing from the file — it is truncated or corrupted. Nothing was changed.`);
     }

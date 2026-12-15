@@ -20,7 +20,7 @@ import {
   getEvents, createEvent, deleteEvent, renameEvent,
   subscribeThumbs, resolveMediumAsync, getSearchIndex, flushWeekDoc, normalizeRichTextHtml,
   hasStoredThumb, hasThumbBlob, loadThumb, scheduleThumbEviction, cancelThumbEviction,
-  getRuleScores, getParameters, onWeekSaveStatus
+  getRuleScores, getParameters, onWeekSaveStatus, setAnnotations
 } from '../data/storage.js';
 import EventGrid from './EventGrid.jsx';
 import { scoreParamMap, scoreVerdict } from '../data/rules.js';
@@ -296,6 +296,9 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
       return;
     }
     if (!url) return;
+    // Marks belong to their chart (round 5): replacing from the grid
+    // clears them, same as the detail page.
+    await setAnnotations(weekId, day.day, []).catch(() => {});
     setCellImg(getStoredThumb(weekId, day.day) || url);
   }, [weekId, day.day]);
 
@@ -1504,9 +1507,11 @@ function EventSettingsPanel({ event, onClose, onRenamed, onDeleted }) {
         disabled={saving || !name.trim() || name.trim() === event.name}
         onClick={async () => {
           setSaving(true);
-          const ev = await renameEvent(event.id, name);
-          setSaving(false);
-          if (ev) onRenamed(ev);
+          try {
+            const ev = await renameEvent(event.id, name);
+            if (ev) onRenamed(ev);
+          } catch { alert('Could not rename the event. Please try again.'); }
+          finally { setSaving(false); }
         }}
         className="w-full bg-black border border-black text-white font-bold rounded-full py-2 hover:bg-[#1a1a1a] transition-colors disabled:opacity-30"
       >
@@ -1526,7 +1531,7 @@ function EventSettingsPanel({ event, onClose, onRenamed, onDeleted }) {
           <div className="flex gap-2">
             <button
               data-testid="event-delete-confirm-btn"
-              onClick={async () => { await deleteEvent(event.id); onDeleted(); }}
+              onClick={async () => { try { await deleteEvent(event.id); onDeleted(); } catch { alert('Could not delete the event. Please try again.'); } }}
               className="flex-1 bg-[#dc2626] text-white font-bold rounded-full py-2 hover:opacity-90 transition-colors"
             >
               Delete
@@ -1833,7 +1838,11 @@ export default function WeeklyJournal() {
 
   // ── Events: freeform grids, separate from Index × Year datasets ──
   const [events, setEvents] = useState(() => getEvents());
-  const [activeEventId, setActiveEventId] = useState(null);
+  const [activeEventId, setActiveEventId] = useState(() => sessionStorage.getItem('sb_active_event'));
+  useEffect(() => {
+    if (activeEventId) sessionStorage.setItem('sb_active_event', activeEventId);
+    else sessionStorage.removeItem('sb_active_event');
+  }, [activeEventId]);
   const [showNewEvent, setShowNewEvent] = useState(false);
   const activeEvent = events.find((e) => e.id === activeEventId) ?? null;
   const eventMode = activeEvent !== null;
@@ -1894,7 +1903,9 @@ export default function WeeklyJournal() {
     return () => { cancelled = true; };
   }, [groupsOpen, groups]);
   const saveNewGroup = useCallback(async () => {
-    const g = await createGroup(newGroupName, newGroupQuery);
+    let g;
+    try { g = await createGroup(newGroupName, newGroupQuery); }
+    catch { alert('Could not save the group. Please try again.'); return; }
     refreshGroups();
     setShowNewGroup(false);
     setNewGroupName('');
@@ -1907,7 +1918,7 @@ export default function WeeklyJournal() {
   const removeGroup = useCallback(async (id) => {
     const g = groups.find((x) => x.id === id);
     if (!window.confirm(`Delete the group "${g?.name ?? ''}"? The saved search will be removed; no charts are deleted.`)) return;
-    await deleteGroup(id);
+    try { await deleteGroup(id); } catch { alert('Could not delete the group. Please try again.'); return; }
     refreshGroups();
     if (id === activeGroupId) { setActiveGroupId(null); setGroupMatches(null); }
   }, [activeGroupId, groups, refreshGroups]);
@@ -1915,8 +1926,8 @@ export default function WeeklyJournal() {
   const saveRename = useCallback(async () => {
     if (renameCancelledRef.current) { renameCancelledRef.current = false; setRenamingGroupId(null); return; }
     if (renamingGroupId && renameDraft.trim()) {
-      await renameGroup(renamingGroupId, renameDraft.trim());
-      refreshGroups();
+      try { await renameGroup(renamingGroupId, renameDraft.trim()); refreshGroups(); }
+      catch { alert('Could not rename the group. Please try again.'); }
     }
     setRenamingGroupId(null);
   }, [renamingGroupId, renameDraft, refreshGroups]);
@@ -2047,7 +2058,7 @@ export default function WeeklyJournal() {
       }
       // View rendered and position applied, cell simply not in the
       // current filter — stop once loading placeholders are gone.
-      const stillLoading = container.textContent?.includes('Loading');
+      const stillLoading = container.textContent?.includes('Loading matches…') || container.textContent?.includes('Loading all years…');
       if (restored && targetWeekId && !stillLoading && attempts >= 30) {
         finishRestore();
         return;
@@ -2513,8 +2524,10 @@ export default function WeeklyJournal() {
                   type="text"
                   data-testid="search-input"
                   value={searchDraft}
+                  disabled={!!activeGroup}
+                  title={activeGroup ? 'Search does not apply inside a saved group' : undefined}
                   onChange={(e) => handleSearchChange(e.target.value)}
-                  className="w-full bg-black rounded-full border border-black py-1.5 pl-9 pr-8 text-white font-bold placeholder:text-white/50 focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent font-body-md text-body-md text-[13px]"
+                  className="w-full bg-black rounded-full border border-black py-1.5 pl-9 pr-8 text-white font-bold placeholder:text-white/50 focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent font-body-md text-body-md text-[13px] disabled:opacity-40"
                   placeholder="Search… tag=(gapup+loss) + loss"
                 />
                 {searchDraft && (
@@ -2658,7 +2671,7 @@ export default function WeeklyJournal() {
                               </span>
                             </button>
                             <button
-                              onClick={() => { setRenamingGroupId(g.id); setRenameDraft(g.name); }}
+                              onClick={() => { renameCancelledRef.current = false; setRenamingGroupId(g.id); setRenameDraft(g.name); }}
                               aria-label={`Rename ${g.name}`}
                               className="w-7 h-7 shrink-0 flex items-center justify-center rounded-full text-white/50 hover:text-white transition-colors"
                             >

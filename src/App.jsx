@@ -52,7 +52,7 @@ export default function App() {
     // and dropzones with their own handlers still receive the drop
     // first (their React handlers run before this window listener in
     // the bubble phase) and handle it themselves.
-    const prevent = (e) => e.preventDefault();
+    const prevent = (e) => { if (e.dataTransfer?.types?.includes('Files')) e.preventDefault(); };
     window.addEventListener('dragover', prevent);
     window.addEventListener('drop', prevent);
     return () => {

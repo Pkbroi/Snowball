@@ -587,14 +587,19 @@ export const revokeEventCellImages = (eventId) => {
     }
   }
 };
+let saveGeneration = 0; // bumped on wipe/import: queued writes from before must not land after
 const eventImgChains = new Map(); // cacheKey -> chain serialising picture set/delete
 const chainEventImg = (cacheKey, fn) => {
+  const gen = saveGeneration;
   const prev = eventImgChains.get(cacheKey) ?? Promise.resolve();
-  const run = prev.then(fn);
+  const run = prev.then(() => (gen === saveGeneration ? fn() : undefined));
   eventImgChains.set(cacheKey, run.catch(() => {}));
   return run;
 };
-export const setEventCellImage = (eventId, rowId, colId, file) => chainEventImg(`${eventId}|${rowId}|${colId}`, async () => {
+const normalizeImageBlob = (blob) =>
+  (blob && (!blob.type || !blob.type.startsWith('image/')) ? new Blob([blob], { type: 'image/png' }) : blob);
+export const setEventCellImage = (eventId, rowId, colId, rawFile) => chainEventImg(`${eventId}|${rowId}|${colId}`, async () => {
+  const file = normalizeImageBlob(rawFile);
   // L6: same as setStoredImg — a 0-byte file is not a picture.
   if (file instanceof Blob && file.size === 0) throw new Error('Empty image file: the file has no data.');
   const key = eventImgKey(eventId, rowId, colId);
@@ -1956,10 +1961,11 @@ export const setStoredImg = async (weekId, dayName, val) => {
   // as-is; a data-URL string (lossless FileReader output, or a legacy
   // stored value) is converted byte-for-byte to a Blob. No resize, no
   // re-encode — the IndexedDB value is the original file.
-  const blob = val instanceof Blob
+  let blob = val instanceof Blob
     ? val
     : (typeof val === 'string' && val.startsWith('data:image') ? dataURLtoBlob(val) : null);
   if (!blob) return null;
+  blob = normalizeImageBlob(blob);
 
   // L6: a 0-byte file is not a picture — storing it used to poison the
   // database (every later backup containing it failed to import). Reject
@@ -2426,8 +2432,10 @@ export const setAnnotations = (weekId, dayName, anns) => {
   // write per keystroke and IndexedDB completion order isn't
   // guaranteed — a slow earlier write landing last reverted the
   // comment text on reload.
+  const gen = saveGeneration;
   const prev = annSaveChains.get(key) ?? Promise.resolve();
   const run = prev.then(async () => {
+    if (gen !== saveGeneration) return; // wipe/import happened: drop
     if (anns && anns.length > 0) await set(key, anns);
     else await del(key);
   });
@@ -2786,6 +2794,7 @@ const blobToDataURL = (blob) =>
  *  stash replaying over it at next launch, a deleted week's id in
  *  weekSaveDead making the restored week silently un-saveable). */
 const clearAllSaveState = () => {
+  saveGeneration++; // queued annotation/event-picture writes belong to wiped data
   thumbGeneration++; // in-flight derivative writes belong to wiped data
   for (const t of weekSaveTimers.values()) clearTimeout(t);
   weekSaveTimers.clear();
@@ -2836,6 +2845,7 @@ export const exportDatabase = async (onProgress) => {
   // the memory cache).
   await flushAllWeekDocs();
   await flushPendingEventGrids(); // the backup must hold the latest event edit too
+  await Promise.allSettled([...annSaveChains.values()]); // latest marks too
   // Stability round 4: never silently export a stale backup — if a
   // flush failed, the latest edits aren't in IndexedDB and the backup
   // would omit them without a word.
@@ -2851,7 +2861,7 @@ export const exportDatabase = async (onProgress) => {
   // Keys first, values second: entries() would load every thumbnail
   // and medium into memory only to throw them away — on a big journal
   // that is hundreds of MB of derived images read for nothing.
-  const isDerived = (k) => k.includes('__thumb_') || k.includes('__med_');
+  const isDerived = (k) => /__(thumb|med)_[^_]+_(Monday|Tuesday|Wednesday|Thursday|Friday)$/.test(k) && !k.includes('__img_');
   const exportKeys = (await keys())
     .filter((k) =>
       typeof k === 'string' &&

@@ -43,7 +43,13 @@ function createWindow() {
   // hold links — clicking one must never navigate the app window away
   // (no back button, journal gone until restart). External links open
   // in the system browser; in-app navigation stays on the app itself.
-  const isAppUrl = (url) => url.startsWith('file://') || url.startsWith('http://localhost:5173');
+  const isAppUrl = (url) => {
+    try {
+      const u = new URL(url);
+      if (isDev) return u.origin === 'http://localhost:5173';
+      return u.protocol === 'file:' && decodeURIComponent(u.pathname).endsWith('/dist/index.html');
+    } catch { return false; }
+  };
   mainWindow.webContents.on('will-navigate', (event, url) => {
     if (isAppUrl(url)) return;
     event.preventDefault();

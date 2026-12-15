@@ -1334,3 +1334,25 @@ After round-2 improvement 4 evicted a row's thumb Blob (30 s after it scrolled o
 - **Audit:** every IndexedDB key the app writes rides the export prefixes (`sb_ds_*`, `sb_ev_*`, `sb_groups`, `sb_events`, registry) except derived thumbs/mediums; legacy flat keys are migrated into a dataset at startup, before any export can run.
 - **Verified:** new spec — legacy data-URL chart exports with manifest entry and restores; backup specs 3/3.
 - **Pushed:** main `69bbf37f`; exe 100,059,877 bytes, asar verified (24 /dist/ entries, 0 node_modules), Drive size verified. Docs follow-up records it.
+
+## Stability round 5 (2026-12-15)
+
+Three-area scan, new findings only. Fixed: grid drop/paste chart replace
+now clears marks (detail already did); replaced chart no longer shows old
+medium inline; navigation guard parses URL (exact dist/index.html / dev
+origin, prefix bypass closed); typeless/non-image MIME blobs normalised to
+image/png at upload and `data:;base64` under `__img_` accepted on import
+(export-succeeds-restore-fails closed); queued annotation/event-picture
+writes generation-guarded so wipe/import can't be overwritten by backlog;
+export flushes annotation chains; manifest malformed/uncovered images now
+fail import instead of silently disabling verification; derived-tier
+export filter anchored; open event persists across reload
+(`sb_active_event`); group rename Escape flag cleared on new rename;
+group/event write failures alert instead of silent rejection/wedged
+panel; search disabled inside saved group (was inert then ambushed);
+scroll-restore loading sniff uses exact placeholder text; notes
+sanitiser strips `<style>`, `style=`, `xlink:href=javascript:`; app drop
+guard only intercepts file drops (text drops work again).
+Verified: build, vitest, Playwright (counts in commit), new
+tests/stability-round-5.spec.js (typeless-blob backup round-trip, event
+survives reload).

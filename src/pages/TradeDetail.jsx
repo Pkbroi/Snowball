@@ -22,11 +22,11 @@ const NotesEditor = lazy(() => import('./NotesEditor.jsx'));
 const sanitizeNotesHtml = (html) => {
   try {
     const doc = new DOMParser().parseFromString(String(html ?? ''), 'text/html');
-    doc.querySelectorAll('script, iframe, object, embed, form, link, meta, base').forEach((el) => el.remove());
+    doc.querySelectorAll('script, iframe, object, embed, form, link, meta, base, style').forEach((el) => el.remove());
     doc.querySelectorAll('*').forEach((el) => {
       [...el.attributes].forEach((attr) => {
         const name = attr.name.toLowerCase();
-        if (name.startsWith('on') || ((name === 'href' || name === 'src') && /^\s*javascript:/i.test(attr.value))) {
+        if (name.startsWith('on') || name === 'style' || ((name === 'href' || name === 'src' || name.endsWith(':href')) && /^\s*javascript:/i.test(attr.value))) {
           el.removeAttribute(attr.name);
         }
       });
@@ -374,7 +374,7 @@ export default function TradeDetail() {
     // Blob losslessly. Do NOT run them through fileToDataUrl() first:
     // that used to compress them (max 1920px / 1MB) before storage.
     const applyUpload = (url) => {
-      setChartImg(url); setFullImg(url); setFullLoaded(true); setImgMeta(getImageMeta(weekId, dayName));
+      setChartImg(url); setFullImg(url); setFullLoaded(true); setMediumImg(null); setMediumLoaded(false); setImgMeta(getImageMeta(weekId, dayName));
       // Swap the inline chart to the 1600px medium once it exists (it is
       // generated in the background by setStoredImg, or on demand here).
       // Without this the inline chart stayed on the full 2560px image
