@@ -1361,3 +1361,8 @@ flakes; event-lock specs updated for event-persists-on-reload and pass,
 trendline/import-responsiveness/notes-images/stale-stash are the known
 load flakes. Exe 100,060,944 bytes, asar verified (24 /dist/, 0
 node_modules), Drive size verified.
+
+## Week column width 96px -> 80px (2026-12-20)
+User asked to shrink the Week column to fit its texts, screenshot first,
+nothing else changed. 76px clipped the last letter; 80px chosen.
+gridTemplateColumns + fallback + table minWidth 1481 -> 1465.

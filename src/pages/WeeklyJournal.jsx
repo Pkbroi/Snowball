@@ -504,7 +504,7 @@ const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWe
     setWeekLabel(trade.id, { weekStart: newStart || trade.weekStart, weekEnd: newEnd || trade.weekEnd });
   };
 
-  const colStyle = gridCols || '96px repeat(5, minmax(225px, 1fr)) 260px';
+  const colStyle = gridCols || '80px repeat(5, minmax(225px, 1fr)) 260px';
 
   return (
     <div 
@@ -2444,7 +2444,7 @@ export default function WeeklyJournal() {
     setRemarksModal({ id: week.weekId, remarks: '' });
   }, [currentDataset.id, handleSwitchDataset]);
 
-  const gridTemplateColumns = 'calc(96px * var(--tz)) repeat(5, minmax(calc(225px * var(--tz)), 1fr)) calc(260px * var(--tz))';
+  const gridTemplateColumns = 'calc(80px * var(--tz)) repeat(5, minmax(calc(225px * var(--tz)), 1fr)) calc(260px * var(--tz))';
 
   const initialIndex = useMemo(() => {
     if (!targetWeekId) return 0;
@@ -2867,7 +2867,7 @@ export default function WeeklyJournal() {
                       // 50% measured BIGGER than at 100%. Now 50% is
                       // half the width, 150% is 1.5× (horizontal scroll).
                       width: 'calc(100% * var(--tz))',
-                      minWidth: 'calc(1481px * var(--tz))',
+                      minWidth: 'calc(1465px * var(--tz))',
                     }}
                   >
                     {/* Header row — matte black with bold white text, like the header buttons */}
