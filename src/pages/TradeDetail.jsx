@@ -412,7 +412,12 @@ export default function TradeDetail() {
       alert('Could not save the chart. Please try again.');
       return;
     }
-    if (gen !== imgGenRef.current) return;
+    if (gen !== imgGenRef.current) {
+      // Day changed mid-upload: the new chart is stored, so its old
+      // marks must still be cleared for that day.
+      if (url) setAnnotations(weekId, dayName, []).catch(() => {});
+      return;
+    }
     if (!url) {
       alert('That file is not a valid image. Please choose another file.');
       return;
@@ -444,6 +449,7 @@ export default function TradeDetail() {
     // Stability round 4: marks belong to the deleted chart — clear
     // them so they don't reappear on the next upload to this day.
     const prevAnnotations = annotations;
+    const deleteGen = imgGenRef.current;
     persistAnnotations([]);
     // Scan fix #5: a failed delete used to fail silently — the chart
     // looked deleted but reappeared on reload. Say so, and show the
@@ -457,9 +463,8 @@ export default function TradeDetail() {
     } catch (e) {
       console.warn('Chart delete failed:', e);
       alert('Could not delete the chart. It may reappear when you reload the page.');
-      const gen = imgGenRef.current;
       const url = await reloadStoredImg(weekId, dayName).catch(() => null);
-      if (gen !== imgGenRef.current) return;
+      if (deleteGen !== imgGenRef.current) return; // day changed: don't restore into it
       if (url) {
         setChartImg(url); setFullImg(url); setFullLoaded(true);
         setImgMeta(getImageMeta(weekId, dayName));

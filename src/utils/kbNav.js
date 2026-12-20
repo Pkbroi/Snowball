@@ -12,14 +12,14 @@ export function handleKbNav(e, { enterAction = 'dblclick' } = {}) {
   if (!current) return false;
   e.preventDefault();
   if (e.key === 'Enter') {
-    sessionStorage.setItem('sb_kb_focus', current.dataset.testid || '');
+    if (enterAction === 'dblclick') sessionStorage.setItem('sb_kb_focus', current.dataset.testid || '');
     current.dispatchEvent(new MouseEvent(enterAction, { bubbles: true }));
     return true;
   }
   const cells = [...document.querySelectorAll('[data-kb-cell]')];
   const row = Number(current.dataset.kbRow);
   const col = Number(current.dataset.kbCol);
-  const maxRow = Math.max(...cells.map((c) => Number(c.dataset.kbRow)));
+  let maxRow = 0; for (const c of cells) maxRow = Math.max(maxRow, Number(c.dataset.kbRow));
   const find = (r, c) => cells.find((x) => Number(x.dataset.kbRow) === r && Number(x.dataset.kbCol) === c);
   const focusCell = (cell) => { cell.focus(); cell.scrollIntoView({ block: 'nearest' }); };
 
@@ -39,6 +39,13 @@ export function handleKbNav(e, { enterAction = 'dblclick' } = {}) {
     return true;
   }
   const delta = { ArrowUp: -1, ArrowDown: 1, PageUp: -10, PageDown: 10 }[e.key];
+  // At the rendered bottom edge the true last row may be below
+  // (virtualised): allow scrolling only when current is near it.
+  if (delta > 0 && row >= maxRow && !find(row + delta, col)) {
+    const container = document.querySelector('[data-testid="main-scroll-container"]');
+    const atBottom = !container || container.scrollTop + container.clientHeight >= container.scrollHeight - 4;
+    if (atBottom) return true;
+  }
   return moveToRow(row + delta, col, current, find, maxRow);
 }
 
@@ -63,6 +70,7 @@ function retryFocus(r, c) {
         || cells.find((x) => Number(x.dataset.kbRow) === r);
     if (target) { target.focus(); target.scrollIntoView({ block: 'nearest' }); return; }
     if (++tries < 30) requestAnimationFrame(attempt);
+    else document.querySelector('[data-kb-cell]:focus')?.scrollIntoView({ block: 'nearest' });
   };
   requestAnimationFrame(attempt);
 }

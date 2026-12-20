@@ -1383,3 +1383,17 @@ space so the next phrase starts fresh (same after space/+/,/().
 tag=(a+lo completes inside syntax; rem= shows nothing. Arrow keys +
 Enter/Tab pick, Esc closes. collectIndexTags in storage.js (batched
 week-doc reads, cached by data version). Spec 1/1.
+
+## Stability + performance round 6 (2026-12-20)
+Export flushes event-picture chains and fails on rejected mark/picture
+writes; checksum failure fails export (no partial manifest).
+collectIndexTags flushes week docs first, evicts cache on rejection,
+excludes syntax-breaking tags. scanDays/scanIndexStack batched IDB
+reads (50-wide). Cross-year thumbnail cache LRU-capped at 200.
+Evaluation scores not read in Charts mode. Event-grid Enter edits
+(click, was dblclick no-op); sb_kb_focus journal-only; kbNav bottom
+clamp + focus restore; exact tag stays in suggestions; picking tag=
+reopens full tag list. Event drop clears editor; picture loads
+allSettled. Detail: upload finishing after day-change still clears
+that day's marks; failed-delete restore gen captured before await.
+Verified build, vitest 128/128, targeted Playwright 5/5.

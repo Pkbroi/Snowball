@@ -359,7 +359,7 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
   // the evaluation toggle re-renders the cells, and a return from the
   // detail page remounts the journal, so the flip always shows the
   // latest scores.
-  const ruleScores = getRuleScores(weekId, day.day);
+  const ruleScores = evaluation ? getRuleScores(weekId, day.day) : {};
 
   if (cellImg) {
     return (
@@ -1653,7 +1653,7 @@ export default function WeeklyJournal() {
       setAcOpen(false); setAcToken(null); return; // rem= etc: not tags
     } else {
       if ('tag='.startsWith(lower)) items.push({ name: 'tag=', count: null });
-      items = items.concat(tags.filter((x) => x.name.startsWith(lower) && x.name !== lower));
+      items = items.concat(tags.filter((x) => x.name.startsWith(lower)));
     }
     items = items.slice(0, 8);
     if (items.length === 0) { setAcOpen(false); setAcToken(null); return; }
@@ -1673,13 +1673,16 @@ export default function WeeklyJournal() {
     const insert = item.name === 'tag=' ? 'tag=' : `${item.name} `;
     const next = searchDraft.slice(0, acToken.start) + insert + searchDraft.slice(acToken.end);
     handleSearchChange(next);
-    setAcOpen(false);
-    setAcToken(null);
+    if (item.name === 'tag=') {
+      const items = acTags.slice(0, 8);
+      if (items.length) { setAcToken({ start: acToken.start + 4, end: acToken.start + 4, items }); setAcIndex(0); setAcOpen(true); }
+      else { setAcOpen(false); setAcToken(null); }
+    } else { setAcOpen(false); setAcToken(null); }
     requestAnimationFrame(() => {
       const el = searchInputRef.current;
       if (el) { el.focus(); const pos = acToken.start + insert.length; el.setSelectionRange(pos, pos); }
     });
-  }, [acToken, searchDraft, handleSearchChange]);
+  }, [acToken, searchDraft, handleSearchChange, acTags]);
   const acKeyDown = useCallback((e) => {
     if (!acOpen || !acToken) return;
     if (e.key === 'ArrowDown') { e.preventDefault(); setAcIndex((i) => (i + 1) % acToken.items.length); }
@@ -2393,11 +2396,11 @@ export default function WeeklyJournal() {
   useEffect(() => {
     const fn = (e) => {
       if (showSettings || remarksModal || showGoTo || showAddDataset || showNewEvent || showNewGroup) return;
-      handleKbNav(e);
+      handleKbNav(e, { enterAction: eventMode ? 'click' : 'dblclick' });
     };
     window.addEventListener('keydown', fn);
     return () => window.removeEventListener('keydown', fn);
-  }, [showSettings, remarksModal, showGoTo, showAddDataset, showNewEvent, showNewGroup]);
+  }, [showSettings, remarksModal, showGoTo, showAddDataset, showNewEvent, showNewGroup, eventMode]);
 
   // Return from a day opened with Enter: focus lands back on its cell.
   useEffect(() => {

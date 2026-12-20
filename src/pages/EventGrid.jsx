@@ -2,7 +2,6 @@ import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 're
 import { getEventCellImage, getEventGrid, saveEventGrid, scheduleEventGridSave, revokeEventCellImages, setEventCellImage, deleteEventCellImage, deleteEventColumn, deleteEventRow, onEventSaveStatus, getFailedEventSaves } from '../data/storage.js';
 import ChartLightbox from '../components/ChartLightbox.jsx';
 import ReadOnlyMarks from '../components/ReadOnlyMarks.jsx';
-import { handleKbNav } from '../utils/kbNav.js';
 
 /* ── Event grid ──
    The freeform grid for one event: plain boxes, no names, no day
@@ -114,7 +113,8 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     }
     if (!needed.length) return;
     (async () => {
-      const entries = await Promise.all(needed.map(async ([r, c]) => [`${r}|${c}`, await getEventCellImage(event.id, r, c)]));
+      const settled = await Promise.allSettled(needed.map(async ([r, c]) => [`${r}|${c}`, await getEventCellImage(event.id, r, c)]));
+      const entries = settled.filter((s) => s.status === 'fulfilled').map((s) => s.value);
       // Stability round 4: only fill cells still missing a URL — a
       // picture replaced while its load was in flight must not be
       // overwritten by the old URL resolving late.
@@ -325,6 +325,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       alert('Could not save the picture. Please try again.');
       return;
     }
+    setEditing((cur) => (cur?.rowId === rowId && cur?.colId === colId ? null : cur));
     setImgUrls((prev) => ({ ...prev, [`${rowId}|${colId}`]: url }));
     setImgNatural((prev) => { const next = { ...prev }; delete next[`${rowId}|${colId}`]; return next; });
     const g = gridRef.current;

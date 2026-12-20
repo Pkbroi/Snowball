@@ -1664,7 +1664,14 @@ export const getStoredThumbFor = async (datasetId, weekId, dayName) => {
     if (url && url.startsWith('blob:')) revokeBlobUrl(url);
     return null;
   }
-  if (url) groupThumbUrlCache.set(tKey, url);
+  if (url) {
+    groupThumbUrlCache.set(tKey, url);
+    while (groupThumbUrlCache.size > 200) {
+      const [oldKey, oldUrl] = groupThumbUrlCache.entries().next().value;
+      groupThumbUrlCache.delete(oldKey);
+      revokeBlobUrl(oldUrl);
+    }
+  }
   return url;
 };
 
@@ -2476,6 +2483,7 @@ export const collectIndexTags = () => {
     return tagListCache.promise;
   }
   const promise = (async () => {
+    await flushAllWeekDocs(); // tags added seconds ago must be included
     const counts = new Map();
     const ids = getDatasets().filter((d) => d.index === index).map((d) => d.id);
     const allKeys = await keys();
@@ -2488,7 +2496,7 @@ export const collectIndexTags = () => {
         for (const day of Object.values(doc.days)) {
           for (const tag of day?.tags ?? []) {
             const name = String(tag).trim();
-            if (name) counts.set(name.toLowerCase(), (counts.get(name.toLowerCase()) ?? 0) + 1);
+            if (name && !/[\s+,()=]/.test(name)) counts.set(name.toLowerCase(), (counts.get(name.toLowerCase()) ?? 0) + 1);
           }
         }
       }
@@ -2498,6 +2506,7 @@ export const collectIndexTags = () => {
       .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
   })();
   tagListCache = { version: searchDataVersion, index, promise };
+  promise.catch(() => { if (tagListCache?.promise === promise) tagListCache = null; });
   return promise;
 };
 /**
@@ -2568,6 +2577,15 @@ const plainTextFromHtml = (html) =>
  * The notes/remarks fields (lowercased plain text) are what scanGroupCounts
  * buckets on (L8); the All-years/group views ignore them.
  */
+const batchedGet = async (ks) => {
+  const out = new Map();
+  for (let i = 0; i < ks.length; i += 50) {
+    const vals = await Promise.all(ks.slice(i, i + 50).map((k) => get(k).catch(() => null)));
+    ks.slice(i, i + 50).forEach((k, j) => out.set(k, vals[j]));
+  }
+  return out;
+};
+
 export const scanDays = async ({ index = null, parsed = null } = {}) => {
   const allKeys = await keys();
   const wkKeys = allKeys.filter((k) => typeof k === 'string' && /^sb_ds_.+__wk_.+$/.test(k));
@@ -2577,6 +2595,7 @@ export const scanDays = async ({ index = null, parsed = null } = {}) => {
   const datasets = getDatasets();
   const datasetFor = (id) => datasets.find((d) => d.id === id) ?? null;
   const byWeek = new Map();
+  const prefetched = await batchedGet(wkKeys);
   for (const k of wkKeys) {
     const m = /^sb_ds_(.+)__wk_(.+)$/.exec(k);
     if (!m) continue;
@@ -2584,7 +2603,7 @@ export const scanDays = async ({ index = null, parsed = null } = {}) => {
     const ds = datasetFor(datasetId);
     if (!ds) continue; // orphan week doc of an unregistered dataset
     if (index !== null && ds.index !== index) continue;
-    const doc = await get(k).catch(() => null);
+    const doc = prefetched.get(k);
     if (!doc || typeof doc !== 'object') continue;
     const lbl = doc.label && typeof doc.label === 'object' ? doc.label : {};
     const label = `${lbl.weekStart ?? ''}${lbl.weekEnd ? ` – ${lbl.weekEnd}` : ''}`;
@@ -2701,9 +2720,10 @@ export const scanIndexStack = async (index) => {
   for (const ds of datasets) {
     const prefix = `sb_ds_${ds.id}__wk_`;
     const docs = new Map();
-    for (const k of allKeys) {
-      if (typeof k !== 'string' || !k.startsWith(prefix)) continue;
-      const doc = await get(k).catch(() => null);
+    const dsKeys = allKeys.filter((k) => typeof k === 'string' && k.startsWith(prefix));
+    const prefetched = await batchedGet(dsKeys);
+    for (const k of dsKeys) {
+      const doc = prefetched.get(k);
       if (doc && typeof doc === 'object') docs.set(k.slice(prefix.length), doc);
     }
     const extra = await get(`sb_ds_${ds.id}__extra_weeks`).catch(() => null);
@@ -2880,7 +2900,10 @@ export const exportDatabase = async (onProgress) => {
   // the memory cache).
   await flushAllWeekDocs();
   await flushPendingEventGrids(); // the backup must hold the latest event edit too
-  await Promise.allSettled([...annSaveChains.values()]); // latest marks too
+  const chainResults = await Promise.allSettled([...annSaveChains.values(), ...eventImgChains.values()]);
+  if (chainResults.some((r) => r.status === 'rejected')) {
+    throw new Error('Some recent marks or event pictures could not be saved, so the backup would be incomplete. Free up disk space and try exporting again.');
+  }
   // Stability round 4: never silently export a stale backup — if a
   // flush failed, the latest edits aren't in IndexedDB and the backup
   // would omit them without a word.
@@ -2924,7 +2947,8 @@ export const exportDatabase = async (onProgress) => {
       // Lossless read — no re-compression whatsoever. The manifest
       // hash lets import prove every image arrived byte-for-byte.
       const [dataUrl, hash] = await Promise.all([blobToDataURL(v), sha256Hex(v)]);
-      if (hash) manifestImages[k] = hash;
+      if (!hash) throw new Error('Export failed: an image checksum could not be computed, so the backup would not verify on restore. Nothing was downloaded — try again.');
+      manifestImages[k] = hash;
       result[idx] = [k, dataUrl];
     } else if (isImageKey && typeof v === 'string' && v.startsWith('data:image')) {
       // Legacy charts stored as data-URL strings (pre-Blob era): they
@@ -2932,7 +2956,8 @@ export const exportDatabase = async (onProgress) => {
       // Counting only Blobs here made the completeness guard reject
       // real journals with legacy charts (reported 2026-12-15).
       const hash = await sha256Hex(dataURLtoBlob(v)).catch(() => null);
-      if (hash) manifestImages[k] = hash;
+      if (!hash) throw new Error('Export failed: an image checksum could not be computed, so the backup would not verify on restore. Nothing was downloaded — try again.');
+      manifestImages[k] = hash;
       result[idx] = [k, v];
     } else {
       result[idx] = [k, v];
