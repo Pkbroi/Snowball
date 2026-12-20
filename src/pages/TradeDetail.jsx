@@ -177,6 +177,22 @@ export default function TradeDetail() {
     });
   }, [navigate, search]);
 
+  // Keyboard navigation (2026-12-20): ←/→ step days, same as the
+  // margin arrows. Never while typing or with the lightbox open.
+  useEffect(() => {
+    const fn = (e) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const t = e.target;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+      if (document.querySelector('[data-testid="chart-lightbox"]')) return;
+      e.preventDefault();
+      goToDay(e.key === 'ArrowLeft' ? prevDay : nextDay);
+    };
+    window.addEventListener('keydown', fn);
+    return () => window.removeEventListener('keydown', fn);
+  }, [goToDay, prevDay, nextDay]);
+
   // chartImg is the fast placeholder (thumbnail / router-state image).
   // fullImg is the original, uncompressed chart, loaded lazily below.
   // The lightbox MUST use fullImg — showing the 480px thumbnail at

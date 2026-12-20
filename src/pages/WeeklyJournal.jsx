@@ -25,6 +25,7 @@ import {
 import EventGrid from './EventGrid.jsx';
 import { scoreParamMap, scoreVerdict } from '../data/rules.js';
 import { idxSlug } from '../utils/slug.js';
+import { handleKbNav } from '../utils/kbNav.js';
 
 /* ── Evaluation report face ──
    The back of a day cell in Evaluation view: the day's total score,
@@ -202,7 +203,7 @@ const OutcomeBadge = memo(function OutcomeBadge({ outcome }) {
 // the epoch has to live at module level (the journal is a singleton).
 let detailNavEpoch = 0;
 
-const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks, search, matchesSearch = false, thumbsVersion, evaluation = false }) {
+const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks, search, matchesSearch = false, thumbsVersion, evaluation = false, rowIndex = 0, colIndex = 0 }) {
   const navigate = useNavigate();
   // Synchronous, zero-latency retrieval from pre-cached memory!
   // NOTE: this is intentionally the 480px THUMBNAIL, not the full image.
@@ -366,7 +367,7 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
         ref={cellRef}
         tabIndex={0}
         className={`relative border-r border-[#424242] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer focus:ring-1 focus:ring-inset focus:ring-outline transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
-        data-testid={`day-cell-${weekId}-${day.day}`}
+        data-testid={`day-cell-${weekId}-${day.day}`} data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex}
         onDoubleClick={goToDetail}
         onMouseEnter={handleMouseEnter}
         onMouseLeave={handleMouseLeave}
@@ -413,7 +414,7 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
       ref={cellRef}
       tabIndex={0}
       className={`relative border-r border-[#424242] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer focus:ring-1 focus:ring-inset focus:ring-outline transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
-      data-testid={`day-cell-${weekId}-${day.day}`}
+      data-testid={`day-cell-${weekId}-${day.day}`} data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex}
       onDoubleClick={goToDetail}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
@@ -468,7 +469,7 @@ function createEmptyWeek() {
   };
 }
 
-const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWeekContextMenu, search, gridCols, searchHits, remarksVersion, thumbsVersion, evaluation = false }) {
+const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWeekContextMenu, search, gridCols, searchHits, remarksVersion, thumbsVersion, evaluation = false, rowIndex = 0 }) {
   const startRef  = useRef(null);
   const endRef    = useRef(null);
 
@@ -580,9 +581,11 @@ const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWe
       </div>
 
       {/* ── Day cells ── */}
-      {trade.days.map((day) => (
+      {trade.days.map((day, colIndex) => (
         <DayCell
           key={day.day}
+          rowIndex={rowIndex}
+          colIndex={colIndex}
           day={day}
           weekId={trade.id}
           weekStart={weekStart}
@@ -1138,7 +1141,7 @@ function fmtGroupDate(iso) {
   const d = new Date(`${iso}T12:00:00`);
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 }
-function GroupDayCell({ week, day, onOpen, evaluation = false }) {
+function GroupDayCell({ week, day, onOpen, evaluation = false, rowIndex = 0, colIndex = 0 }) {
   const [thumb, setThumb] = useState(null);
   useEffect(() => {
     let cancelled = false;
@@ -1148,6 +1151,8 @@ function GroupDayCell({ week, day, onOpen, evaluation = false }) {
   return (
     <div
       data-testid={`group-cell-${week.datasetId}-${week.weekId}-${day.day}`}
+      data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex} tabIndex={0}
+      onClick={(e) => e.currentTarget.focus()}
       onDoubleClick={() => onOpen(week, day)}
       className="relative border border-[#424242] rounded overflow-hidden aspect-[1916/1000] cursor-pointer bg-black hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] transition-shadow"
       title="Double-click to open"
@@ -1212,14 +1217,14 @@ function CrossYearView({ testid, title, subtitle, totalText, emptyText, weeks, o
       ) : weeks.length === 0 ? (
         <div className="py-16 text-center text-on-surface-variant font-label-md text-label-md">{emptyText}</div>
       ) : (
-        weeks.map((week) => (
+        weeks.map((week, rowIndex) => (
           <div key={`${week.datasetId}|${week.weekId}`} className="border-b border-[#424242] last:border-b-0 px-[calc(16px*var(--tz))] py-[calc(12px*var(--tz))]">
             <div className="font-bold text-white text-[calc(13px*var(--tz))] mb-[calc(8px*var(--tz))]">
               {datasetLabel(week.dataset)}{week.label ? ` — ${week.label}` : ''}
             </div>
             <div className="grid grid-cols-5 gap-[calc(8px*var(--tz))]">
-              {week.days.map((day) => (
-                <GroupDayCell key={day.day} week={week} day={day} onOpen={onOpen} evaluation={evaluation} />
+              {week.days.map((day, colIndex) => (
+                <GroupDayCell key={day.day} week={week} day={day} onOpen={onOpen} evaluation={evaluation} rowIndex={rowIndex} colIndex={colIndex} />
               ))}
             </div>
           </div>
@@ -1239,7 +1244,7 @@ function CrossYearView({ testid, title, subtitle, totalText, emptyText, weeks, o
    year), remarks click opens that year's remarks. Editing happens in
    the year's own view / detail page, as before. Virtualised like the
    normal grid, so every year stays reachable by scrolling. */
-function AllYearDayCell({ week, day, onOpen, matchesSearch = false, evaluation = false }) {
+function AllYearDayCell({ week, day, onOpen, matchesSearch = false, evaluation = false, rowIndex = 0, colIndex = 0 }) {
   const [thumbState, setThumbState] = useState({ key: '', url: null });
   const cellKey = `${week.datasetId}|${week.weekId}|${day.day}`;
   const thumb = thumbState.key === cellKey ? thumbState.url : null;
@@ -1253,6 +1258,8 @@ function AllYearDayCell({ week, day, onOpen, matchesSearch = false, evaluation =
   return (
     <div
       data-testid={`all-day-cell-${week.datasetId}-${week.weekId}-${day.day}`}
+      data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex} tabIndex={0}
+      onClick={(e) => e.currentTarget.focus()}
       onDoubleClick={() => onOpen(week, day)}
       title="Double-click to open"
       className={`relative border-r border-[#424242] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
@@ -1273,7 +1280,7 @@ function AllYearDayCell({ week, day, onOpen, matchesSearch = false, evaluation =
   );
 }
 
-const AllYearRow = memo(function AllYearRow({ week, gridCols, parsedQuery, onOpen, onOpenRemarks, evaluation = false }) {
+const AllYearRow = memo(function AllYearRow({ week, gridCols, parsedQuery, onOpen, onOpenRemarks, evaluation = false, rowIndex = 0 }) {
   const remarksMatch = parsedQuery ? remarksMatchQuery(parsedQuery, week.remarks) : false;
   return (
     <div
@@ -1294,9 +1301,11 @@ const AllYearRow = memo(function AllYearRow({ week, gridCols, parsedQuery, onOpe
           {week.dataset.year}
         </div>
       </div>
-      {week.days.map((day) => (
+      {week.days.map((day, colIndex) => (
         <AllYearDayCell
           key={day.day}
+          rowIndex={rowIndex}
+          colIndex={colIndex}
           week={week}
           day={day}
           onOpen={onOpen}
@@ -2315,6 +2324,30 @@ export default function WeeklyJournal() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [addRow, addEventRow, eventMode, zoomIn, zoomOut, showSettings, remarksModal, showGoTo, showAddDataset, showNewEvent, showNewGroup]);
 
+  /* ── Keyboard navigation (2026-12-20) ── */
+  useEffect(() => {
+    const fn = (e) => {
+      if (showSettings || remarksModal || showGoTo || showAddDataset || showNewEvent || showNewGroup) return;
+      handleKbNav(e);
+    };
+    window.addEventListener('keydown', fn);
+    return () => window.removeEventListener('keydown', fn);
+  }, [showSettings, remarksModal, showGoTo, showAddDataset, showNewEvent, showNewGroup]);
+
+  // Return from a day opened with Enter: focus lands back on its cell.
+  useEffect(() => {
+    const testid = sessionStorage.getItem('sb_kb_focus');
+    if (!testid) return;
+    sessionStorage.removeItem('sb_kb_focus');
+    let tries = 0;
+    const attempt = () => {
+      const el = document.querySelector(`[data-testid="${CSS.escape(testid)}"]`);
+      if (el) { el.focus({ preventScroll: true }); return; }
+      if (++tries < 60) requestAnimationFrame(attempt);
+    };
+    requestAnimationFrame(attempt);
+  }, []);
+
   /* ── Ctrl+Wheel to Zoom ── */
   useEffect(() => {
     // Scan fix #6: a Ctrl+wheel flick fires many wheel events (one per
@@ -2918,6 +2951,7 @@ export default function WeeklyJournal() {
                           increaseViewportBy={{ top: 200, bottom: 200 }}
                           itemContent={(index, trade) => allYears ? (
                             <AllYearRow
+                              rowIndex={index}
                               key={`${trade.datasetId}|${trade.weekId}`}
                               week={trade}
                               gridCols={gridTemplateColumns}
@@ -2928,6 +2962,7 @@ export default function WeeklyJournal() {
                             />
                           ) : (
                             <WeekRow 
+                              rowIndex={index}
                               key={trade.id} 
                               trade={trade} 
                               onOpenRemarks={setRemarksModal} 

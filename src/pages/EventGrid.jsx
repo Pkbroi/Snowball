@@ -2,6 +2,7 @@ import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 're
 import { getEventCellImage, getEventGrid, saveEventGrid, scheduleEventGridSave, revokeEventCellImages, setEventCellImage, deleteEventCellImage, deleteEventColumn, deleteEventRow, onEventSaveStatus, getFailedEventSaves } from '../data/storage.js';
 import ChartLightbox from '../components/ChartLightbox.jsx';
 import ReadOnlyMarks from '../components/ReadOnlyMarks.jsx';
+import { handleKbNav } from '../utils/kbNav.js';
 
 /* ── Event grid ──
    The freeform grid for one event: plain boxes, no names, no day
@@ -374,9 +375,9 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       ) : (
         <div className="p-[calc(16px*var(--tz))]">
           <div style={{ zoom: zoom || 1 }} className="inline-block">
-            {grid.rows.map((row) => (
+            {grid.rows.map((row, rowIndex) => (
               <div key={row.id} data-testid={`event-row-${row.id}`} className="flex relative" style={{ height: row.h }}>
-                {grid.cols.map((col) => {
+                {grid.cols.map((col, colIndex) => {
                   const cell = row.cells[col.id];
                   const key = `${row.id}|${col.id}`;
                   const isEditing = editing?.rowId === row.id && editing?.colId === col.id;
@@ -386,6 +387,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
                     <div
                       key={col.id}
                       data-testid={`event-cell-${row.id}-${col.id}`}
+                      data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex}
                       tabIndex={0}
                       className={`relative shrink-0 border border-[#424242] bg-black overflow-hidden outline-none ${matches ? 'ring-2 ring-[#2962ff] z-10' : ''} ${dragOver === key ? 'ring-2 ring-[#2962ff] z-10' : ''} ${isSelected ? 'ring-2 ring-[#2962ff] z-10' : ''}`}
                       style={{ width: col.w }}

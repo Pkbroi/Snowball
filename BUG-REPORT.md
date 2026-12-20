@@ -1366,3 +1366,11 @@ node_modules), Drive size verified.
 User asked to shrink the Week column to fit its texts, screenshot first,
 nothing else changed. 76px clipped the last letter; 80px chosen.
 gridTemplateColumns + fallback + table minWidth 1481 -> 1465.
+
+## Keyboard navigation (2026-12-20)
+Arrows move cell focus (wrap Fri->next Mon), Up/Down same day week
+above/below, PageUp/Down 10 weeks, Home/End first/last, Enter opens
+(detail return refocuses the cell). Normal/All/Groups/Evaluation +
+event grid (Enter edits/selects) + detail page Left/Right day step.
+White focus ring wins over blue search ring. Typing/modal/lightbox
+guards. src/utils/kbNav.js; tests/keyboard-nav.spec.js 2/2.

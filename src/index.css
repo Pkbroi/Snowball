@@ -172,3 +172,10 @@ img { -webkit-user-drag: none; user-drag: none; }
   direction: ltr;
   -webkit-font-smoothing: antialiased;
 }
+
+/* Keyboard navigation focus ring (2026-12-20): white, wins over the
+   blue search ring while the cell is focused. */
+[data-kb-cell]:focus {
+  box-shadow: inset 0 0 0 2px #ffffff !important;
+  outline: none;
+}
