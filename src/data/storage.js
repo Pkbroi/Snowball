@@ -2465,6 +2465,41 @@ let searchDataVersion = 0;
 const bumpSearchDataVersion = () => { searchDataVersion++; };
 
 let searchIndexCache = null; // { version, trades, index }
+
+// Search autocomplete (2026-12-20): every distinct tag across all
+// years of the current index, with day counts, most-used first.
+// Cached by data version; week docs read in batches.
+let tagListCache = null; // { version, index, promise }
+export const collectIndexTags = () => {
+  const index = getCurrentDataset().index;
+  if (tagListCache && tagListCache.version === searchDataVersion && tagListCache.index === index) {
+    return tagListCache.promise;
+  }
+  const promise = (async () => {
+    const counts = new Map();
+    const ids = getDatasets().filter((d) => d.index === index).map((d) => d.id);
+    const allKeys = await keys();
+    const wkKeys = allKeys.filter((k) => typeof k === 'string'
+      && ids.some((id) => k.startsWith(`sb_ds_${id}__wk_`)));
+    for (let i = 0; i < wkKeys.length; i += 50) {
+      const docs = await Promise.all(wkKeys.slice(i, i + 50).map((k) => get(k).catch(() => null)));
+      for (const doc of docs) {
+        if (!doc || typeof doc !== 'object' || !doc.days) continue;
+        for (const day of Object.values(doc.days)) {
+          for (const tag of day?.tags ?? []) {
+            const name = String(tag).trim();
+            if (name) counts.set(name.toLowerCase(), (counts.get(name.toLowerCase()) ?? 0) + 1);
+          }
+        }
+      }
+    }
+    return [...counts.entries()]
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  })();
+  tagListCache = { version: searchDataVersion, index, promise };
+  return promise;
+};
 /**
  * Lowercased search index over the given trades, cached by data version
  * + trades reference. The journal's row filter and highlight used to

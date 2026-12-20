@@ -20,7 +20,7 @@ import {
   getEvents, createEvent, deleteEvent, renameEvent,
   subscribeThumbs, resolveMediumAsync, getSearchIndex, flushWeekDoc, normalizeRichTextHtml,
   hasStoredThumb, hasThumbBlob, loadThumb, scheduleThumbEviction, cancelThumbEviction,
-  getRuleScores, getParameters, onWeekSaveStatus, setAnnotations
+  getRuleScores, getParameters, onWeekSaveStatus, setAnnotations, collectIndexTags
 } from '../data/storage.js';
 import EventGrid from './EventGrid.jsx';
 import { scoreParamMap, scoreVerdict } from '../data/rules.js';
@@ -1622,6 +1622,71 @@ export default function WeeklyJournal() {
   useEffect(() => () => {
     if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
   }, []);
+
+  /* ── Search autocomplete (2026-12-20) ──
+     Typing shows existing tags (all years of the index) matching the
+     current phrase; 'tag=' is offered while typing t/ta/tag. Picking
+     inserts the plain tag and a space, so the next phrase starts a
+     fresh list. Same after a typed space / + / , / (. */
+  const searchInputRef = useRef(null);
+  const [acTags, setAcTags] = useState([]);
+  const [acOpen, setAcOpen] = useState(false);
+  const [acIndex, setAcIndex] = useState(0);
+  const [acToken, setAcToken] = useState(null); // { start, end, items }
+  const acLoad = useCallback(() => {
+    collectIndexTags().then(setAcTags).catch(() => {});
+  }, []);
+  const acCompute = useCallback((value, cursor, tags) => {
+    const before = value.slice(0, cursor);
+    const m = before.match(/[^\s+,()]*$/);
+    const token = m ? m[0] : '';
+    const start = cursor - token.length;
+    if (!token) { setAcOpen(false); setAcToken(null); return; }
+    const lower = token.toLowerCase();
+    let items = [];
+    let tokenStart = start;
+    if (lower.startsWith('tag=')) {
+      const prefix = lower.slice(4);
+      tokenStart = start + 4; // picking replaces only the tag part
+      items = tags.filter((x) => x.name.startsWith(prefix));
+    } else if (lower.includes('=')) {
+      setAcOpen(false); setAcToken(null); return; // rem= etc: not tags
+    } else {
+      if ('tag='.startsWith(lower)) items.push({ name: 'tag=', count: null });
+      items = items.concat(tags.filter((x) => x.name.startsWith(lower) && x.name !== lower));
+    }
+    items = items.slice(0, 8);
+    if (items.length === 0) { setAcOpen(false); setAcToken(null); return; }
+    setAcToken({ start: tokenStart, end: cursor, items });
+    setAcIndex(0);
+    setAcOpen(true);
+  }, []);
+  useEffect(() => {
+    const el = searchInputRef.current;
+    if (el && document.activeElement === el && searchDraft) {
+      acCompute(searchDraft, el.selectionStart ?? searchDraft.length, acTags);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [acTags]);
+  const acPick = useCallback((item) => {
+    if (!acToken) return;
+    const insert = item.name === 'tag=' ? 'tag=' : `${item.name} `;
+    const next = searchDraft.slice(0, acToken.start) + insert + searchDraft.slice(acToken.end);
+    handleSearchChange(next);
+    setAcOpen(false);
+    setAcToken(null);
+    requestAnimationFrame(() => {
+      const el = searchInputRef.current;
+      if (el) { el.focus(); const pos = acToken.start + insert.length; el.setSelectionRange(pos, pos); }
+    });
+  }, [acToken, searchDraft, handleSearchChange]);
+  const acKeyDown = useCallback((e) => {
+    if (!acOpen || !acToken) return;
+    if (e.key === 'ArrowDown') { e.preventDefault(); setAcIndex((i) => (i + 1) % acToken.items.length); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); setAcIndex((i) => (i - 1 + acToken.items.length) % acToken.items.length); }
+    else if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); acPick(acToken.items[acIndex]); }
+    else if (e.key === 'Escape') { e.preventDefault(); setAcOpen(false); }
+  }, [acOpen, acToken, acIndex, acPick]);
   const [remarksModal, setRemarksModal] = useState(null);  // trade object | null
   // Per-week versions (perf step 10): bumped for ONE week when its
   // remarks modal closes, so only that memoised WeekRow re-reads the
@@ -2554,12 +2619,16 @@ export default function WeeklyJournal() {
               <div className="relative flex items-center w-full max-w-sm">
                 <span className="material-symbols-outlined absolute left-3 text-white text-[18px] pointer-events-none">search</span>
                 <input
+                  ref={searchInputRef}
                   type="text"
                   data-testid="search-input"
                   value={searchDraft}
                   disabled={!!activeGroup}
                   title={activeGroup ? 'Search does not apply inside a saved group' : undefined}
-                  onChange={(e) => handleSearchChange(e.target.value)}
+                  onFocus={() => { acLoad(); }}
+                  onBlur={() => setTimeout(() => setAcOpen(false), 120)}
+                  onKeyDown={acKeyDown}
+                  onChange={(e) => { handleSearchChange(e.target.value); acCompute(e.target.value, e.target.selectionStart ?? e.target.value.length, acTags); }}
                   className="w-full bg-black rounded-full border border-black py-1.5 pl-9 pr-8 text-white font-bold placeholder:text-white/50 focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent font-body-md text-body-md text-[13px] disabled:opacity-40"
                   placeholder="Search… tag=(gapup+loss) + loss"
                 />
@@ -2568,6 +2637,22 @@ export default function WeeklyJournal() {
                     className="absolute right-2 text-white hover:text-primary transition-colors">
                     <span className="material-symbols-outlined text-[16px]">close</span>
                   </button>
+                )}
+                {acOpen && acToken && (
+                  <div data-testid="search-autocomplete" className="absolute left-0 top-[calc(100%+6px)] z-50 w-full rounded-lg border border-[#424242] bg-black shadow-2xl py-1 overflow-hidden">
+                    {acToken.items.map((item, i) => (
+                      <button
+                        key={item.name}
+                        data-testid={`ac-item-${item.name}`}
+                        onMouseDown={(e) => { e.preventDefault(); acPick(item); }}
+                        onMouseEnter={() => setAcIndex(i)}
+                        className={`flex w-full items-center justify-between px-3 py-1.5 text-left text-[13px] font-bold transition-colors ${i === acIndex ? 'bg-[#2f2f2f] text-white' : 'text-white/80'}`}
+                      >
+                        <span>{item.name}</span>
+                        {item.count !== null && <span className="text-[11px] text-white/40 tabular-nums">{item.count}</span>}
+                      </button>
+                    ))}
+                  </div>
                 )}
               </div>
               {search && !eventMode && !activeGroup && (

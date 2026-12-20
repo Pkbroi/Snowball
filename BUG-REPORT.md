@@ -1374,3 +1374,12 @@ above/below, PageUp/Down 10 weeks, Home/End first/last, Enter opens
 event grid (Enter edits/selects) + detail page Left/Right day step.
 White focus ring wins over blue search ring. Typing/modal/lightbox
 guards. src/utils/kbNav.js; tests/keyboard-nav.spec.js 2/2.
+
+## Search autocomplete (2026-12-20)
+Typing in search shows existing tags (all years of the index, counts,
+most-used first) matching the current phrase, narrowing per letter.
+'tag=' offered while typing t/ta/tag; picking inserts the plain tag +
+space so the next phrase starts fresh (same after space/+/,/().
+tag=(a+lo completes inside syntax; rem= shows nothing. Arrow keys +
+Enter/Tab pick, Esc closes. collectIndexTags in storage.js (batched
+week-doc reads, cached by data version). Spec 1/1.
