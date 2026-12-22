@@ -1397,3 +1397,12 @@ reopens full tag list. Event drop clears editor; picture loads
 allSettled. Detail: upload finishing after day-change still clears
 that day's marks; failed-delete restore gen captured before await.
 Verified build, vitest 128/128, targeted Playwright 5/5.
+
+## Stability round 7 (2026-12-22, prepared 2026-12-21)
+Event column/row delete grid-first (Blobs after save lands, serialised,
+rapid deletes can't take last column/row). Import quota preflight
+refuses oversized backup before wipe. Autocomplete tag cache own
+version (tags only). Upload after dataset switch cannot cross-write
+(epoch vs captured key). vitest 133/133. Still open: ledger in
+workspace proactivity round-7 (export snapshot, registry cache,
+import id validation, lightbox drags, Groups virtualisation).

@@ -851,3 +851,48 @@ describe('Off-screen thumbnail eviction (round-2 improvement 4)', () => {
     expect(storage.hasThumbBlob('week-1', 'Monday')).toBe(true);
   });
 });
+
+describe('Round 7 — tag-list cache and import quota preflight', () => {
+  beforeEach(async () => {
+    await clear();
+    await initStorage();
+  });
+
+  it('notes edits do not invalidate the autocomplete tag list; tag edits do', async () => {
+    const storage = await import('./storage');
+    storage.setTags('week-1', 'Monday', ['GapUp']);
+    const first = storage.collectIndexTags();
+    expect(await first).toEqual([{ name: 'gapup', count: 1 }]);
+    // A notes edit bumps the search version but not the tag version:
+    // same cached promise, no all-years rescan.
+    storage.setNotes('week-1', 'Monday', '<p>edited notes</p>');
+    expect(storage.collectIndexTags()).toBe(first);
+    // A tag edit does invalidate, and the new tag appears.
+    storage.setTags('week-1', 'Tuesday', ['Loss']);
+    const second = storage.collectIndexTags();
+    expect(second).not.toBe(first);
+    expect(await second).toEqual([
+      { name: 'gapup', count: 1 },
+      { name: 'loss', count: 1 },
+    ]);
+  });
+
+  it('import refuses a backup larger than the storage quota, before wiping', async () => {
+    const storage = await import('./storage');
+    storage.setTags('week-1', 'Monday', ['KeepMe']);
+    await storage.flushAllWeekDocs();
+    const backup = await storage.exportDatabase();
+    const original = navigator.storage;
+    Object.defineProperty(navigator, 'storage', {
+      value: { estimate: async () => ({ quota: 10, usage: 0 }) },
+      configurable: true,
+    });
+    try {
+      await expect(storage.importDatabase(backup)).rejects.toThrow(/larger than the storage.*Nothing was changed/);
+    } finally {
+      Object.defineProperty(navigator, 'storage', { value: original, configurable: true });
+    }
+    // Existing data untouched by the refused import.
+    expect(storage.getTags('week-1', 'Monday')).toEqual(['KeepMe']);
+  });
+});

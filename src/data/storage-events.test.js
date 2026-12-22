@@ -20,7 +20,7 @@ vi.mock('idb-keyval', async (importOriginal) => {
 import {
   initStorage, getEvents, createEvent, renameEvent, deleteEvent,
   getEventGrid, saveEventGrid, scheduleEventGridSave, setEventCellImage, getEventCellImage, defaultEventGrid,
-  onEventSaveStatus, getFailedEventSaves,
+  onEventSaveStatus, getFailedEventSaves, deleteEventColumn, deleteEventRow,
 } from './storage';
 
 describe('events', () => {
@@ -193,5 +193,74 @@ describe('events', () => {
     // An empty cols list would brick the grid: default shape instead.
     await set(`sb_ev_${ev.id}`, { v: 1, cols: [], rows: [] });
     expect(await getEventGrid(ev.id)).toEqual(defaultEventGrid());
+  });
+
+  it('column delete saves the grid before deleting pictures: a failed save keeps both (round 7)', async () => {
+    const ev = await createEvent('E', 'Nifty 50');
+    const g0 = await getEventGrid(ev.id);
+    const [c1, c2] = g0.cols;
+    const r1 = g0.rows[0];
+    await setEventCellImage(ev.id, r1.id, c1.id, new File([new Uint8Array([1])], 'a.png', { type: 'image/png' }));
+    const grid = { ...g0, rows: g0.rows.map((r, i) => (i === 0 ? { ...r, cells: { [c1.id]: { t: 'image' } } } : r)) };
+    await saveEventGrid(ev.id, grid);
+    // Grid save fails: the picture Blob must NOT be deleted first.
+    globalThis.__failEv = true;
+    const refused = await deleteEventColumn(ev.id, () => grid, c1.id);
+    expect(refused.cols.map((c) => c.id)).toContain(c1.id); // still there, retryable
+    globalThis.__failEv = false;
+    expect(await get(`sb_ev_${ev.id}__img_${r1.id}_${c1.id}`)).toBeTruthy();
+    expect((await getEventGrid(ev.id)).cols.map((c) => c.id)).toContain(c1.id);
+    // Save works again: column and picture both go, other columns stay.
+    const next = await deleteEventColumn(ev.id, () => grid, c1.id);
+    expect(next.cols.map((c) => c.id)).not.toContain(c1.id);
+    expect(next.cols.map((c) => c.id)).toContain(c2.id);
+    expect(await get(`sb_ev_${ev.id}__img_${r1.id}_${c1.id}`)).toBeUndefined();
+    expect((await getEventGrid(ev.id)).cols.map((c) => c.id)).not.toContain(c1.id);
+  });
+
+  it('two rapid column deletes cannot take the last column or its picture (round 7)', async () => {
+    const ev = await createEvent('E', 'Nifty 50');
+    const grid = {
+      v: 1, locked: false,
+      cols: [{ id: 'c1', w: 180 }, { id: 'c2', w: 180 }],
+      rows: [{ id: 'r1', h: 120, cells: { c1: { t: 'image' }, c2: { t: 'image' } } }],
+    };
+    await saveEventGrid(ev.id, grid);
+    await setEventCellImage(ev.id, 'r1', 'c1', new File([new Uint8Array([1])], 'a.png', { type: 'image/png' }));
+    await setEventCellImage(ev.id, 'r1', 'c2', new File([new Uint8Array([2])], 'b.png', { type: 'image/png' }));
+    // Both deletes start from the same grid object, as two fast
+    // right-click deletes do before the UI ref updates.
+    const [a, b] = await Promise.all([
+      deleteEventColumn(ev.id, () => grid, 'c1'),
+      deleteEventColumn(ev.id, () => grid, 'c2'),
+    ]);
+    expect(a.cols.map((c) => c.id)).toEqual(['c2']);
+    expect(b.cols.map((c) => c.id)).toEqual(['c2']); // last column refused
+    expect(await get(`sb_ev_${ev.id}__img_r1_c1`)).toBeUndefined();
+    expect(await get(`sb_ev_${ev.id}__img_r1_c2`)).toBeTruthy(); // its picture survives
+    expect((await getEventGrid(ev.id)).cols.map((c) => c.id)).toEqual(['c2']);
+  });
+
+  it('row delete is grid-first too, and never takes the last row (round 7)', async () => {
+    const ev = await createEvent('E', 'Nifty 50');
+    const grid = {
+      v: 1, locked: false,
+      cols: [{ id: 'c1', w: 180 }],
+      rows: [
+        { id: 'r1', h: 120, cells: { c1: { t: 'image' } } },
+        { id: 'r2', h: 120, cells: { c1: { t: 'image' } } },
+      ],
+    };
+    await saveEventGrid(ev.id, grid);
+    await setEventCellImage(ev.id, 'r1', 'c1', new File([new Uint8Array([1])], 'a.png', { type: 'image/png' }));
+    await setEventCellImage(ev.id, 'r2', 'c1', new File([new Uint8Array([2])], 'b.png', { type: 'image/png' }));
+    const [a, b] = await Promise.all([
+      deleteEventRow(ev.id, () => grid, 'r1'),
+      deleteEventRow(ev.id, () => grid, 'r2'),
+    ]);
+    expect(a.rows.map((r) => r.id)).toEqual(['r2']);
+    expect(b.rows.map((r) => r.id)).toEqual(['r2']);
+    expect(await get(`sb_ev_${ev.id}__img_r1_c1`)).toBeUndefined();
+    expect(await get(`sb_ev_${ev.id}__img_r2_c1`)).toBeTruthy();
   });
 });

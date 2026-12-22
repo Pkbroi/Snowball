@@ -662,35 +662,78 @@ export const deleteEventCellImage = (eventId, rowId, colId) => chainEventImg(`${
  *  (like addColumn does) so a just-typed, not-yet-flushed edit is not
  *  lost to a stale re-read; saves the usual way, which also cancels
  *  any pending debounced save. Never deletes the last column. */
-export const deleteEventColumn = async (eventId, getGrid, colId) => {
-  const grid = getGrid();
-  if (!grid || grid.cols.length <= 1) return grid;
+// Structural deletes (column/row) are serialised per event: two rapid
+// deletes used to both read the same grid, delete their picture Blobs,
+// and only then discover the last-column/row guard — leaving a live
+// column whose pictures were already gone.
+const eventStructChains = new Map(); // eventId -> chain
+const eventStructLast = new Map(); // eventId -> { input, output } of the last structural delete
+// The caller's grid ref only updates when a delete returns, so a
+// second delete started in between hands back the SAME pre-delete
+// grid object. Recognise it and continue from the first delete's
+// result instead of deleting against a stale grid (which could take
+// the last remaining column/row and its pictures).
+const structBaseGrid = (eventId, raw) => {
+  const last = eventStructLast.get(eventId);
+  return last && raw === last.input ? last.output : raw;
+};
+const chainEventStruct = (eventId, fn) => {
+  const prev = eventStructChains.get(eventId) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  eventStructChains.set(eventId, run.catch(() => {}));
+  return run;
+};
+
+/** Delete a whole column from an event grid: the column and every cell
+ *  in it go, including their picture Blobs. Takes the current grid
+ *  (like addColumn does) so a just-typed, not-yet-flushed edit is not
+ *  lost to a stale re-read. The grid WITHOUT the column is saved
+ *  FIRST and the picture Blobs deleted only after that save lands:
+ *  if the save fails, the column and its pictures both survive (the
+ *  old order deleted the Blobs first, so a failed grid save left a
+ *  column referencing pictures that no longer existed). A Blob
+ *  delete that fails after the grid saved leaves only an orphan
+ *  Blob, never a dangling reference. Never deletes the last column. */
+export const deleteEventColumn = (eventId, getGrid, colId) => chainEventStruct(eventId, async () => {
+  const rawGrid = getGrid();
+  const grid = structBaseGrid(eventId, rawGrid);
+  if (!grid || grid.cols.length <= 1 || !grid.cols.some((c) => c.id === colId)) return grid;
   const removed = [];
   for (const row of grid.rows) {
     if (row.cells[colId]?.t === 'image') removed.push([row.id, colId]);
   }
-  await Promise.all(removed.map(([r, c]) => deleteEventCellImage(eventId, r, c)));
-  // Apply the deletion to the LATEST grid: the grid stays interactive
-  // while the picture Blobs delete, and edits made in that window
-  // (typing, adding a row) must not be clobbered by a stale snapshot.
-  const fresh = getGrid() ?? grid;
-  if (fresh.cols.length <= 1 || !fresh.cols.some((c) => c.id === colId)) return fresh;
-  const rows = fresh.rows.map((row) => {
-    if (!(colId in row.cells)) return row;
-    const cells = { ...row.cells };
-    delete cells[colId];
-    return { ...row, cells };
+  const strip = (g) => ({
+    ...g,
+    cols: g.cols.filter((c) => c.id !== colId),
+    rows: g.rows.map((row) => {
+      if (!(colId in row.cells)) return row;
+      const cells = { ...row.cells };
+      delete cells[colId];
+      return { ...row, cells };
+    }),
   });
-  const next = { ...fresh, cols: fresh.cols.filter((c) => c.id !== colId), rows };
+  const next = strip(grid);
   await saveEventGrid(eventId, next);
-  return next;
-};
+  if (getFailedEventSaves().includes(eventId)) { eventStructLast.set(eventId, { input: rawGrid, output: grid }); return grid; } // grid not persisted: column/row and pictures stay, delete can be retried
+  await Promise.allSettled(removed.map(([r, c]) => deleteEventCellImage(eventId, r, c)));
+  // Edits made while the Blobs deleted live in the latest grid; apply
+  // the removal to that and save it, so a debounced save of the
+  // pre-delete grid cannot resurrect the column afterwards.
+  const freshRaw = getGrid();
+  const fresh = freshRaw === rawGrid ? grid : freshRaw;
+  const final = fresh && fresh !== grid ? strip(fresh) : next;
+  if (final !== next) await saveEventGrid(eventId, final);
+  eventStructLast.set(eventId, { input: rawGrid, output: final });
+  return final;
+});
 
 /** Delete a whole row from an event grid: the row and its picture
- *  Blobs go. Same shape as deleteEventColumn; never deletes the last row. */
-export const deleteEventRow = async (eventId, getGrid, rowId) => {
-  const grid = getGrid();
-  if (!grid || grid.rows.length <= 1) return grid;
+ *  Blobs go. Same grid-first shape as deleteEventColumn; never
+ *  deletes the last row. */
+export const deleteEventRow = (eventId, getGrid, rowId) => chainEventStruct(eventId, async () => {
+  const rawGrid = getGrid();
+  const grid = structBaseGrid(eventId, rawGrid);
+  if (!grid || grid.rows.length <= 1 || !grid.rows.some((r) => r.id === rowId)) return grid;
   const row = grid.rows.find((r) => r.id === rowId);
   const removed = [];
   if (row) {
@@ -698,15 +741,18 @@ export const deleteEventRow = async (eventId, getGrid, rowId) => {
       if (cell?.t === 'image') removed.push([rowId, colId]);
     }
   }
-  await Promise.all(removed.map(([r, c]) => deleteEventCellImage(eventId, r, c)));
-  // Latest grid, as in deleteEventColumn: edits during the blob
-  // deletes must survive.
-  const fresh = getGrid() ?? grid;
-  if (fresh.rows.length <= 1 || !fresh.rows.some((r) => r.id === rowId)) return fresh;
-  const next = { ...fresh, rows: fresh.rows.filter((r) => r.id !== rowId) };
+  const strip = (g) => ({ ...g, rows: g.rows.filter((r) => r.id !== rowId) });
+  const next = strip(grid);
   await saveEventGrid(eventId, next);
-  return next;
-};
+  if (getFailedEventSaves().includes(eventId)) { eventStructLast.set(eventId, { input: rawGrid, output: grid }); return grid; } // grid not persisted: column/row and pictures stay, delete can be retried
+  await Promise.allSettled(removed.map(([r, c]) => deleteEventCellImage(eventId, r, c)));
+  const freshRaw = getGrid();
+  const fresh = freshRaw === rawGrid ? grid : freshRaw;
+  const final = fresh && fresh !== grid ? strip(fresh) : next;
+  if (final !== next) await saveEventGrid(eventId, final);
+  eventStructLast.set(eventId, { input: rawGrid, output: final });
+  return final;
+});
 
 /* ─── Cell chart images (Two-Tier Engine: Full-Res + Ultra-Fast Thumbnail) ─── */
 const imgKey = (weekId, dayName) => `${dsPrefix()}img_${weekId}_${dayName}`;
@@ -1466,6 +1512,7 @@ export const initStorage = async (onProgress) => {
   //    a detail page / lightbox actually needs one).
   const generation = ++thumbGeneration;
   bumpSearchDataVersion(); // metadata reloaded: import / switch / format
+  bumpTagDataVersion(); // tags reloaded with it
   loadThumbnails(onProgress, generation).catch(() => {});
 };
 
@@ -1935,6 +1982,7 @@ const imgEpochStale = (weekId, dayName, epoch) => (imgEpochs.get(imgKey(weekId, 
 const imgEpochStaleByKey = (key, epoch) => (imgEpochs.get(key) ?? 0) !== epoch;
 
 export const setStoredImg = async (weekId, dayName, val) => {
+  const datasetAtStart = currentDatasetId;
   const kImg = imgKey(weekId, dayName);
   const kThumb = thumbKey(weekId, dayName);
   const kMed = medKey(weekId, dayName);
@@ -2011,7 +2059,7 @@ export const setStoredImg = async (weekId, dayName, val) => {
   }
   // The cell may have been deleted or replaced while the put was in
   // flight: the original is saved, but no derivatives may follow.
-  if (imgEpochStale(weekId, dayName, epoch)) return null;
+  if (imgEpochStaleByKey(kImg, epoch)) return null;
 
   // One decode, three outputs: thumbnail + medium + dimensions from a
   // single worker pass (perf step 5). Previously this was three separate
@@ -2023,7 +2071,7 @@ export const setStoredImg = async (weekId, dayName, val) => {
   } catch {
     all = null;
   }
-  if (imgEpochStale(weekId, dayName, epoch)) return null;
+  if (imgEpochStaleByKey(kImg, epoch)) return null;
   if (all) {
     // Original metadata (dimensions / size / type) so the UI can reserve
     // layout and show "Original · 2560×1440 · 4.2 MB" without decoding
@@ -2037,7 +2085,10 @@ export const setStoredImg = async (weekId, dayName, val) => {
       name: val instanceof File ? val.name : null,
     };
     memCache.set(kMeta, meta);
-    scheduleWeekSave(weekId); // image meta lives in the week document now
+    // A dataset switch during the decode: the meta key above is the
+    // OLD dataset's (captured), but scheduleWeekSave would write the
+    // NEW dataset's week document. Skip it — meta regenerates.
+    if (currentDatasetId === datasetAtStart) scheduleWeekSave(weekId); // image meta lives in the week document now
 
     // Thumbnail for the grid ONLY (awaited, as before). The blob is
     // cached; its object URL is created lazily by getStoredThumb for
@@ -2055,9 +2106,12 @@ export const setStoredImg = async (weekId, dayName, val) => {
     // before; the detail page falls back to the full image until it
     // lands, and generates it on demand if it is still missing. A delete
     // may have landed during the thumbnail put above — check again.
-    if (all.medium !== blob && !imgEpochStale(weekId, dayName, epoch)) {
+    if (all.medium !== blob && !imgEpochStaleByKey(kImg, epoch)) {
       const url = URL.createObjectURL(all.medium);
-      cacheMediumUrl(weekId, dayName, url);
+      // cacheMediumUrl keys by the CURRENT dataset — after a switch
+      // this medium would be cached as the new dataset's chart.
+      if (currentDatasetId === datasetAtStart) cacheMediumUrl(weekId, dayName, url);
+      else revokeBlobUrl(url);
       set(kMed, all.medium).catch(() => {});
     }
   } else {
@@ -2068,7 +2122,7 @@ export const setStoredImg = async (weekId, dayName, val) => {
     // the original only — it never changes the pixels.
     try {
       const dims = await getImageDimensions(blob);
-      if (imgEpochStale(weekId, dayName, epoch)) return null;
+      if (imgEpochStaleByKey(kImg, epoch)) return null;
       const meta = {
         width: dims?.width ?? null,
         height: dims?.height ?? null,
@@ -2077,7 +2131,7 @@ export const setStoredImg = async (weekId, dayName, val) => {
         name: val instanceof File ? val.name : null,
       };
       memCache.set(kMeta, meta);
-      scheduleWeekSave(weekId); // image meta lives in the week document now
+      if (currentDatasetId === datasetAtStart) scheduleWeekSave(weekId); // image meta lives in the week document now
     } catch {
       // metadata is best-effort; the image itself is already saved
     }
@@ -2087,7 +2141,7 @@ export const setStoredImg = async (weekId, dayName, val) => {
     // visible rows (perf step 7).
     try {
       const thumb = await createThumbnail(blob);
-      if (thumb && thumb instanceof Blob && !imgEpochStale(weekId, dayName, epoch)) {
+      if (thumb && thumb instanceof Blob && !imgEpochStaleByKey(kImg, epoch)) {
         memCache.set(kThumb, thumb);
         await set(kThumb, thumb);
         thumbKnown.add(kThumb); // round-2 improvement 4
@@ -2102,9 +2156,10 @@ export const setStoredImg = async (weekId, dayName, val) => {
     // falls back to the full image until it lands, and generates it on
     // demand if it is still missing.
     createMedium(blob).then((mBlob) => {
-      if (mBlob && mBlob instanceof Blob && mBlob !== blob && !imgEpochStale(weekId, dayName, epoch)) {
+      if (mBlob && mBlob instanceof Blob && mBlob !== blob && !imgEpochStaleByKey(kImg, epoch)) {
         const url = URL.createObjectURL(mBlob);
-        cacheMediumUrl(weekId, dayName, url);
+        if (currentDatasetId === datasetAtStart) cacheMediumUrl(weekId, dayName, url);
+        else revokeBlobUrl(url);
         set(kMed, mBlob).catch(() => {});
       }
     }).catch(() => {});
@@ -2258,6 +2313,7 @@ export const deleteWeekData = async (weekId) => {
   // the next launch — drop it with the week.
   clearStashEntry(PENDING_WEEK_SAVES_KEY, wkKey(weekId));
   bumpSearchDataVersion(); // the week's searchable text is gone (round-2 improvement 2)
+  bumpTagDataVersion(); // its tags are gone from the autocomplete list too
   // Every delete is collected and awaited: the old fire-and-forget dels
   // could still be in flight when the user reloaded, resurrecting the
   // deleted week. The memCache deletes above stay synchronous, so the UI
@@ -2407,6 +2463,7 @@ export const getTags = (weekId, dayName) => {
   return Array.isArray(stored) ? stored.filter((x) => typeof x === 'string') : [];
 };
 export const setTags = (weekId, dayName, tags) => {
+  bumpTagDataVersion(); // the autocomplete tag list may have changed
   if (tags && tags.length > 0) {
     memCache.set(tagsKey(weekId, dayName), tags);
   } else {
@@ -2470,6 +2527,13 @@ export const setTradeDate = (weekId, dayName, dateStr) => {
 // deleteWeekData covers week removal.
 let searchDataVersion = 0;
 const bumpSearchDataVersion = () => { searchDataVersion++; };
+// The autocomplete tag list has its OWN version, bumped only when tags
+// can actually change (setTags, week delete, reload). It used to ride
+// searchDataVersion, which bumps on every week-doc save — so editing
+// notes, then focusing search, rescanned every week doc in every year
+// just to rebuild an unchanged tag list.
+let tagDataVersion = 0;
+const bumpTagDataVersion = () => { tagDataVersion++; };
 
 let searchIndexCache = null; // { version, trades, index }
 
@@ -2479,7 +2543,7 @@ let searchIndexCache = null; // { version, trades, index }
 let tagListCache = null; // { version, index, promise }
 export const collectIndexTags = () => {
   const index = getCurrentDataset().index;
-  if (tagListCache && tagListCache.version === searchDataVersion && tagListCache.index === index) {
+  if (tagListCache && tagListCache.version === tagDataVersion && tagListCache.index === index) {
     return tagListCache.promise;
   }
   const promise = (async () => {
@@ -2505,7 +2569,7 @@ export const collectIndexTags = () => {
       .map(([name, count]) => ({ name, count }))
       .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
   })();
-  tagListCache = { version: searchDataVersion, index, promise };
+  tagListCache = { version: tagDataVersion, index, promise };
   promise.catch(() => { if (tagListCache?.promise === promise) tagListCache = null; });
   return promise;
 };
@@ -3070,6 +3134,27 @@ export const importDatabase = async (input, onProgress) => {
     throw new Error('Invalid backup input: expected a backup file or JSON text');
   }
   const { otherEntries, imageBlobs, importTargetId, wipeAll, wipePrefix, skippedEmptyImages = [] } = parsed;
+  // Quota preflight, BEFORE anything is wiped: the write phase below
+  // is not atomic, so a backup that cannot fit even in an empty
+  // origin would fail mid-write and leave a partial database. Refuse
+  // it up front with the existing data untouched. (Only the
+  // cannot-fit-at-all case is refused — available-space estimates
+  // would false-refuse restores that fit once the wipe frees the
+  // current database.)
+  try {
+    const est = await navigator?.storage?.estimate?.();
+    if (est && typeof est.quota === 'number' && est.quota > 0) {
+      let decodedBytes = 0;
+      for (const blob of imageBlobs.values()) decodedBytes += blob?.size ?? 0;
+      for (const [k, v] of otherEntries) decodedBytes += k.length + JSON.stringify(v ?? null).length;
+      if (decodedBytes > est.quota) {
+        throw new Error(`This backup is larger than the storage this browser allows the app (${Math.round(decodedBytes / 1048576)} MB needed, ${Math.round(est.quota / 1048576)} MB allowed), so it cannot be restored here. Nothing was changed.`);
+      }
+    }
+  } catch (e) {
+    if (e && /larger than the storage/.test(e.message)) throw e;
+    // estimate unavailable/failed: proceed as before
+  }
   // The write phase below iterates imageEntries and looks each Blob up
   // in imageBlobs by key, as before (imageEntries used to carry the
   // data-URL strings; it now carries the decoded Blobs' keys).
