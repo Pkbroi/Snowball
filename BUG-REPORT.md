@@ -1413,3 +1413,10 @@ scroll saved per group. kbNav direct row/col lookup scoped, bounds
 attrs, scroll-follow retry. scanDays natural tie-break (undated
 weeks were lexical IDB order). Spec groups-virtualised-kb 1/1,
 keyboard/groups targeted 8/8, vitest 133/133.
+
+## Search shows only matching cells (2026-12-22)
+Weekday columns kept, gaps for unmatched (journal, All-years,
+Groups spacers), zero-match weeks hidden, rem= row kept remarks
+highlighted, arrows skip gaps (vertical nearest present), group
+count = matched days. Spec search-matching-cells 3/3, targeted
+26/27 + flake rerun 2/2, vitest 133/133.

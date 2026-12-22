@@ -203,7 +203,7 @@ const OutcomeBadge = memo(function OutcomeBadge({ outcome }) {
 // the epoch has to live at module level (the journal is a singleton).
 let detailNavEpoch = 0;
 
-const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks, search, matchesSearch = false, thumbsVersion, evaluation = false, rowIndex = 0, colIndex = 0 }) {
+const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks, search, matchesSearch = false, searchActive = false, thumbsVersion, evaluation = false, rowIndex = 0, colIndex = 0 }) {
   const navigate = useNavigate();
   // Synchronous, zero-latency retrieval from pre-cached memory!
   // NOTE: this is intentionally the 480px THUMBNAIL, not the full image.
@@ -361,6 +361,20 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
   // latest scores.
   const ruleScores = evaluation ? getRuleScores(weekId, day.day) : {};
 
+  // Matching-cells search (2026-12-22): while a search is active a
+  // non-matching day is an empty gap under its weekday — same size,
+  // no chart, no drop/paste, not keyboard-focusable (arrows skip it).
+  if (searchActive && !matchesSearch) {
+    return (
+      <div
+        data-testid={`day-gap-${weekId}-${day.day}`}
+        data-kb-gap data-kb-row={rowIndex} data-kb-col={colIndex}
+        aria-hidden="true"
+        className="relative border-r border-[#424242] overflow-hidden aspect-[1916/1000]"
+      />
+    );
+  }
+
   if (cellImg) {
     return (
       <div
@@ -469,7 +483,7 @@ function createEmptyWeek() {
   };
 }
 
-const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWeekContextMenu, search, gridCols, searchHits, remarksVersion, thumbsVersion, evaluation = false, rowIndex = 0 }) {
+const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWeekContextMenu, search, searchActive = false, gridCols, searchHits, remarksVersion, thumbsVersion, evaluation = false, rowIndex = 0 }) {
   const startRef  = useRef(null);
   const endRef    = useRef(null);
 
@@ -593,6 +607,7 @@ const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWe
           remarks={trade.remarks}
           search={search}
           matchesSearch={searchHits ? searchHits.has(`day:${trade.id}|${day.day}`) : false}
+          searchActive={searchActive}
           thumbsVersion={thumbsVersion}
           evaluation={evaluation}
         />
@@ -1217,6 +1232,7 @@ function CrossYearView({ testid, title, subtitle, totalText, emptyText, weeks, o
       data-testid={testid}
       data-kb-scope
       data-kb-rows={weeks?.length ?? 0}
+      data-kb-cols={5}
       className="bg-[#212121] border border-[#424242] rounded-xl shadow-sm flex flex-col h-full min-h-0"
       // Zoom (2026-12-12): --tz was never set on this panel, so the
       // zoom buttons changed nothing in Groups. Same true-zoom width
@@ -1256,9 +1272,20 @@ function CrossYearView({ testid, title, subtitle, totalText, emptyText, weeks, o
                 {datasetLabel(week.dataset)}{week.label ? ` — ${week.label}` : ''}
               </div>
               <div className="grid grid-cols-5 gap-[calc(8px*var(--tz))]">
-                {week.days.map((day, colIndex) => (
-                  <GroupDayCell key={day.day} week={week} day={day} onOpen={onOpen} evaluation={evaluation} rowIndex={rowIndex} colIndex={colIndex} />
-                ))}
+                {/* Matching-cells search (2026-12-22): five weekday
+                    slots — a matching cell sits under its weekday,
+                    unmatched days are empty spacers (rem-only weeks
+                    gap every day; the heading explains the row). */}
+                {['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'].map((dayName, colIndex) => {
+                  const day = week.days.find((d) => d.day === dayName);
+                  return day && day.matched !== false ? (
+                    <GroupDayCell key={dayName} week={week} day={day} onOpen={onOpen} evaluation={evaluation} rowIndex={rowIndex} colIndex={colIndex} />
+                  ) : (
+                    <div key={dayName} data-testid={`group-gap-${week.datasetId}-${week.weekId}-${dayName}`}
+                      data-kb-gap data-kb-row={rowIndex} data-kb-col={colIndex}
+                      aria-hidden="true" className="aspect-[1916/1000]" />
+                  );
+                })}
               </div>
             </div>
           )}
@@ -1278,17 +1305,28 @@ function CrossYearView({ testid, title, subtitle, totalText, emptyText, weeks, o
    year), remarks click opens that year's remarks. Editing happens in
    the year's own view / detail page, as before. Virtualised like the
    normal grid, so every year stays reachable by scrolling. */
-function AllYearDayCell({ week, day, onOpen, matchesSearch = false, evaluation = false, rowIndex = 0, colIndex = 0 }) {
+function AllYearDayCell({ week, day, onOpen, matchesSearch = false, searchActive = false, evaluation = false, rowIndex = 0, colIndex = 0 }) {
   const [thumbState, setThumbState] = useState({ key: '', url: null });
   const cellKey = `${week.datasetId}|${week.weekId}|${day.day}`;
   const thumb = thumbState.key === cellKey ? thumbState.url : null;
   useEffect(() => {
     let cancelled = false;
-    if (day.hasChart) {
+    if (day.hasChart && !(searchActive && !matchesSearch)) {
       getStoredThumbFor(week.datasetId, week.weekId, day.day).then((u) => { if (!cancelled) setThumbState({ key: cellKey, url: u }); });
     }
     return () => { cancelled = true; };
-  }, [cellKey, week.datasetId, week.weekId, day.day, day.hasChart]);
+  }, [cellKey, week.datasetId, week.weekId, day.day, day.hasChart, searchActive, matchesSearch]);
+  // Matching-cells search (2026-12-22): empty gap, as in DayCell.
+  if (searchActive && !matchesSearch) {
+    return (
+      <div
+        data-testid={`all-day-gap-${week.datasetId}-${week.weekId}-${day.day}`}
+        data-kb-gap data-kb-row={rowIndex} data-kb-col={colIndex}
+        aria-hidden="true"
+        className="relative border-r border-[#424242] overflow-hidden aspect-[1916/1000]"
+      />
+    );
+  }
   return (
     <div
       data-testid={`all-day-cell-${week.datasetId}-${week.weekId}-${day.day}`}
@@ -1344,6 +1382,7 @@ const AllYearRow = memo(function AllYearRow({ week, gridCols, parsedQuery, onOpe
           day={day}
           onOpen={onOpen}
           matchesSearch={parsedQuery ? dayOutlineMatchesQuery(parsedQuery, { tags: day.tags.map((t) => String(t).toLowerCase()), notes: day.notes }) : false}
+          searchActive={!!parsedQuery}
           evaluation={evaluation}
         />
       ))}
@@ -2987,7 +3026,7 @@ export default function WeeklyJournal() {
                   testid="group-view"
                   title={activeGroup.name}
                   subtitle={activeGroup.query}
-                  totalText={`${(groupMatches ?? []).reduce((n, w) => n + w.days.length, 0)} matched`}
+                  totalText={`${(groupMatches ?? []).reduce((n, w) => n + w.days.filter((d) => d.matched !== false).length, 0)} matched`}
                   emptyText={`No days match “${activeGroup.query}” yet`}
                   weeks={groupMatches}
                   onOpen={openGroupCell}
@@ -3094,6 +3133,7 @@ export default function WeeklyJournal() {
                               onDeleteWeek={deleteRow} 
                               onWeekContextMenu={handleWeekContextMenu}
                               search={search}
+                              searchActive={!!(search.trim() && parsedQuery)}
                               gridCols={gridTemplateColumns}
                               searchHits={searchHits}
                               remarksVersion={remarksVersions[trade.id] ?? 0}

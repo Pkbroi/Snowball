@@ -1,7 +1,7 @@
 import { get, set, del, keys, entries, clear } from 'idb-keyval';
 import { dataURLtoBlob, parseBackup } from './backupParse.js';
 import { DEFAULT_PARAMS } from './rules.js';
-import { dayMatchesQuery, parseSearchQuery } from './searchQuery.js';
+import { dayMatchesQuery, dayOutlineMatchesQuery, parseSearchQuery } from './searchQuery.js';
 
 /**
  * Snowball persistence helpers using idb-keyval (IndexedDB)
@@ -2698,6 +2698,10 @@ export const scanDays = async ({ index = null, parsed = null } = {}) => {
           || chartKeys.has(`sb_ds_${datasetId}__thumb_${weekId}_${dayName}`),
         notes: dayEntry.notes,
         remarks: dayEntry.remarks,
+        // Matching-cells search (2026-12-22): day-level match (rem
+        // terms dropped) so Groups can slot the cell under its
+        // weekday and gap the rest; rem-only weeks match no day.
+        matched: parsed ? dayOutlineMatchesQuery(parsed, dayEntry) : true,
         rules: (d.rules && typeof d.rules === 'object') ? d.rules : {},
       });
     }
@@ -2707,7 +2711,7 @@ export const scanDays = async ({ index = null, parsed = null } = {}) => {
     if (parsed && entry.days.length === 0 && remarks
       && dayMatchesQuery(parsed, { tags: [], notes: '', remarks })) {
       for (const dayName of DAYS) {
-        entry.days.push({ day: dayName, tags: [], date: '', hasChart: false, notes: '', remarks, rules: {} });
+        entry.days.push({ day: dayName, tags: [], date: '', hasChart: false, notes: '', remarks, rules: {}, matched: false });
       }
     }
     if (entry.days.length > 0) byWeek.set(`${datasetId}|${weekId}`, entry);
