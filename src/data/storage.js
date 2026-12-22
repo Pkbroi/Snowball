@@ -2751,7 +2751,13 @@ export const scanDays = async ({ index = null, parsed = null } = {}) => {
     const dates = w.days.map((d) => d.date).filter(Boolean).sort();
     return dates.length ? dates[dates.length - 1] : '';
   };
-  return weeks.sort((a, b) => weekDate(b).localeCompare(weekDate(a)));
+  // Date order first (newest week first); undated weeks used to fall
+  // back to IndexedDB key order — lexical, so Week 1, 2, 11, 101.
+  // Natural (numeric-aware) label/id order breaks those ties.
+  const natural = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  return weeks.sort((a, b) => weekDate(b).localeCompare(weekDate(a))
+    || natural.compare(a.label || a.weekId, b.label || b.weekId)
+    || natural.compare(a.weekId, b.weekId));
 };
 
 /**

@@ -1406,3 +1406,10 @@ version (tags only). Upload after dataset switch cannot cross-write
 (epoch vs captured key). vitest 133/133. Still open: ledger in
 workspace proactivity round-7 (export snapshot, registry cache,
 import id validation, lightbox drags, Groups virtualisation).
+
+## Groups virtualisation + keyboard lookup + ordering (2026-12-22)
+CrossYearView rows in react-virtuoso, own scroller, header fixed,
+scroll saved per group. kbNav direct row/col lookup scoped, bounds
+attrs, scroll-follow retry. scanDays natural tie-break (undated
+weeks were lexical IDB order). Spec groups-virtualised-kb 1/1,
+keyboard/groups targeted 8/8, vitest 133/133.

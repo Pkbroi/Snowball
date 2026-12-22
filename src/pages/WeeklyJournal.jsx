@@ -1192,16 +1192,38 @@ function GroupDayCell({ week, day, onOpen, evaluation = false, rowIndex = 0, col
    All-years view passes every day of the index — or the search matches
    when a search is active. */
 function CrossYearView({ testid, title, subtitle, totalText, emptyText, weeks, onOpen, actionLabel, onAction, evaluation = false, zoom = 1 }) {
+  // Virtualised (2026-12-22): a 200-week group used to render all
+  // 1,000 cells / ~10,660 DOM nodes at once. Rows now mount only
+  // near the viewport, in the panel's own scroller (header fixed
+  // above it), keyed by zoom so measured heights never go stale.
+  // Scroll position is kept per group in sessionStorage so returning
+  // from a cell lands back at the same place.
+  const virtuosoRef = useRef(null);
+  const scrollKey = `sb_cross_scroll_${testid}_${title}`;
+  const restoredRef = useRef(false);
+  useEffect(() => {
+    if (restoredRef.current || !weeks || weeks.length === 0) return;
+    restoredRef.current = true;
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(scrollKey) || 'null');
+      if (saved && saved.top > 0) {
+        const top = saved.zoom ? saved.top * (zoom / saved.zoom) : saved.top;
+        requestAnimationFrame(() => virtuosoRef.current?.scrollTo({ top }));
+      }
+    } catch { /* corrupted saved position: start at top */ }
+  }, [weeks, scrollKey, zoom]);
   return (
     <div
       data-testid={testid}
-      className="bg-[#212121] border border-[#424242] rounded-xl shadow-sm flex flex-col"
+      data-kb-scope
+      data-kb-rows={weeks?.length ?? 0}
+      className="bg-[#212121] border border-[#424242] rounded-xl shadow-sm flex flex-col h-full min-h-0"
       // Zoom (2026-12-12): --tz was never set on this panel, so the
       // zoom buttons changed nothing in Groups. Same true-zoom width
       // as the normal table; inner sizes scale via calc(* var(--tz)).
-      style={{ '--tz': zoom, width: 'calc(100% * var(--tz))', minWidth: 'calc(1481px * var(--tz))' }}
+      style={{ '--tz': zoom, width: 'calc(100% * var(--tz))', minWidth: 'calc(1481px * var(--tz))', height: 'calc(100vh - 48px)' }}
     >
-      <div className="flex items-center gap-[calc(12px*var(--tz))] px-[calc(16px*var(--tz))] py-[calc(12px*var(--tz))] border-b border-[#424242] flex-wrap">
+      <div className="flex items-center gap-[calc(12px*var(--tz))] px-[calc(16px*var(--tz))] py-[calc(12px*var(--tz))] border-b border-[#424242] flex-wrap shrink-0">
         <span className="font-bold text-white text-[calc(15px*var(--tz))]">{title}</span>
         {subtitle && <span className="text-white/50 text-[calc(12px*var(--tz))] font-bold">{subtitle}</span>}
         <span className="text-white/50 text-[calc(12px*var(--tz))]">{totalText}</span>
@@ -1217,18 +1239,30 @@ function CrossYearView({ testid, title, subtitle, totalText, emptyText, weeks, o
       ) : weeks.length === 0 ? (
         <div className="py-16 text-center text-on-surface-variant font-label-md text-label-md">{emptyText}</div>
       ) : (
-        weeks.map((week, rowIndex) => (
-          <div key={`${week.datasetId}|${week.weekId}`} className="border-b border-[#424242] last:border-b-0 px-[calc(16px*var(--tz))] py-[calc(12px*var(--tz))]">
-            <div className="font-bold text-white text-[calc(13px*var(--tz))] mb-[calc(8px*var(--tz))]">
-              {datasetLabel(week.dataset)}{week.label ? ` — ${week.label}` : ''}
+        <Virtuoso
+          ref={virtuosoRef}
+          key={`${testid}-${title}-${zoom}`}
+          data={weeks}
+          style={{ flex: '1 1 auto', minHeight: 0 }}
+          className="custom-scrollbar"
+          overscan={{ main: 200, reverse: 200 }}
+          increaseViewportBy={{ top: 200, bottom: 200 }}
+          onScroll={(e) => {
+            try { sessionStorage.setItem(scrollKey, JSON.stringify({ top: e.currentTarget.scrollTop, zoom })); } catch { /* ignore */ }
+          }}
+          itemContent={(rowIndex, week) => (
+            <div key={`${week.datasetId}|${week.weekId}`} className="border-b border-[#424242] px-[calc(16px*var(--tz))] py-[calc(12px*var(--tz))]">
+              <div className="font-bold text-white text-[calc(13px*var(--tz))] mb-[calc(8px*var(--tz))]">
+                {datasetLabel(week.dataset)}{week.label ? ` — ${week.label}` : ''}
+              </div>
+              <div className="grid grid-cols-5 gap-[calc(8px*var(--tz))]">
+                {week.days.map((day, colIndex) => (
+                  <GroupDayCell key={day.day} week={week} day={day} onOpen={onOpen} evaluation={evaluation} rowIndex={rowIndex} colIndex={colIndex} />
+                ))}
+              </div>
             </div>
-            <div className="grid grid-cols-5 gap-[calc(8px*var(--tz))]">
-              {week.days.map((day, colIndex) => (
-                <GroupDayCell key={day.day} week={week} day={day} onOpen={onOpen} evaluation={evaluation} rowIndex={rowIndex} colIndex={colIndex} />
-              ))}
-            </div>
-          </div>
-        ))
+          )}
+        />
       )}
     </div>
   );
@@ -2978,6 +3012,9 @@ export default function WeeklyJournal() {
                 return (
                   <div
                     data-testid={allYears ? 'all-years-view' : undefined}
+                    data-kb-scope
+                    data-kb-rows={allYears ? (filteredStack?.length ?? 0) : filtered.length}
+                    data-kb-cols={5}
                     className="bg-[#212121] border border-[#424242] rounded-xl shadow-sm flex flex-col custom-scrollbar"
                     style={{
                       '--tz': tableZoom,

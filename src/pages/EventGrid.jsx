@@ -338,6 +338,9 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     <div
       data-testid="event-grid"
       className="bg-[#212121] border border-[#424242] rounded-xl shadow-sm flex flex-col"
+      data-kb-scope
+      data-kb-rows={grid?.rows.length ?? 0}
+      data-kb-cols={grid?.cols.length ?? 0}
       // Zoom (2026-12-12): --tz was never set here, so the panel kept
       // its 100% width at every zoom and the zoomed grid scrolled
       // inside a nested box. Panel now scales like the normal table;

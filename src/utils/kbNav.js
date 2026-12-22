@@ -1,7 +1,11 @@
-// Keyboard navigation (2026-12-20): arrow keys move focus between
-// cells marked data-kb-cell with data-kb-row / data-kb-col. The
-// journal grid is virtualised, so a target row may not be rendered
-// yet: scroll by the row height and retry until it appears.
+// Keyboard navigation (2026-12-20; direct lookup 2026-12-22): arrow
+// keys move focus between cells marked data-kb-cell with
+// data-kb-row / data-kb-col. Grids are virtualised, so a target row
+// may not be rendered yet: scroll by the row height and retry until
+// it appears. Targets are found by direct row/col attribute lookup
+// inside the grid's [data-kb-scope] ancestor, whose data-kb-rows /
+// data-kb-cols carry the true bounds — no per-press scan of all
+// cells (that grew with group size in the unvirtualised Groups view).
 export function handleKbNav(e, { enterAction = 'dblclick' } = {}) {
   const keys = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', 'Enter'];
   if (!keys.includes(e.key) || e.ctrlKey || e.metaKey || e.altKey) return false;
@@ -16,58 +20,73 @@ export function handleKbNav(e, { enterAction = 'dblclick' } = {}) {
     current.dispatchEvent(new MouseEvent(enterAction, { bubbles: true }));
     return true;
   }
-  const cells = [...document.querySelectorAll('[data-kb-cell]')];
+  const scope = current.closest('[data-kb-scope]') || document;
+  const totalRows = Number(scope.dataset?.kbRows) || null;
+  const totalCols = Number(scope.dataset?.kbCols) || null;
   const row = Number(current.dataset.kbRow);
   const col = Number(current.dataset.kbCol);
-  let maxRow = 0; for (const c of cells) maxRow = Math.max(maxRow, Number(c.dataset.kbRow));
-  const find = (r, c) => cells.find((x) => Number(x.dataset.kbRow) === r && Number(x.dataset.kbCol) === c);
+  const find = (r, c) => scope.querySelector(`[data-kb-cell][data-kb-row="${r}"][data-kb-col="${c}"]`);
+  const rowCells = (r) => scope.querySelectorAll(`[data-kb-cell][data-kb-row="${r}"]`);
+  const ctx = { scope, totalRows, totalCols, find, rowCells, current };
   const focusCell = (cell) => { cell.focus(); cell.scrollIntoView({ block: 'nearest' }); };
 
   if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-    const i = cells.indexOf(current);
-    const next = cells[i + (e.key === 'ArrowRight' ? 1 : -1)];
+    const dir = e.key === 'ArrowRight' ? 1 : -1;
+    const next = find(row, col + dir);
     if (next) { focusCell(next); return true; }
-    // Edge of rendered window: fall through to row move below.
-    const r = row + (e.key === 'ArrowRight' ? 1 : -1);
-    const c = e.key === 'ArrowRight' ? 0 : 4;
-    return moveToRow(r, c, current, find);
+    // Wrap to the next/previous row (Fri -> next Mon). With known
+    // columns the wrap column is exact; group rows vary in length,
+    // so c = -1 means "last cell of that row" there.
+    const r = row + dir;
+    if (totalRows && r > totalRows - 1) return true;
+    const c = dir > 0 ? 0 : (totalCols ? totalCols - 1 : -1);
+    return moveToRow(r, c, ctx);
   }
   if (e.key === 'Home' || e.key === 'End') {
-    const container = document.querySelector('[data-testid="main-scroll-container"]');
-    if (container) container.scrollTop = e.key === 'Home' ? 0 : container.scrollHeight;
-    retryFocus(e.key === 'Home' ? 0 : null, col);
+    const scroller = scrollAncestor(current);
+    if (scroller) scroller.scrollTop = e.key === 'Home' ? 0 : scroller.scrollHeight;
+    retryFocus(e.key === 'Home' ? 0 : (totalRows ? totalRows - 1 : null), col, ctx);
     return true;
   }
   const delta = { ArrowUp: -1, ArrowDown: 1, PageUp: -10, PageDown: 10 }[e.key];
-  // At the rendered bottom edge the true last row may be below
-  // (virtualised): allow scrolling only when current is near it.
-  if (delta > 0 && row >= maxRow && !find(row + delta, col)) {
-    const container = document.querySelector('[data-testid="main-scroll-container"]');
-    const atBottom = !container || container.scrollTop + container.clientHeight >= container.scrollHeight - 4;
-    if (atBottom) return true;
-  }
-  return moveToRow(row + delta, col, current, find, maxRow);
+  return moveToRow(row + delta, col, ctx);
 }
 
-function moveToRow(r, c, current, find, maxRow) {
+function scrollAncestor(el) {
+  for (let n = el.parentElement; n; n = n.parentElement) {
+    const oy = getComputedStyle(n).overflowY;
+    if ((oy === 'auto' || oy === 'scroll') && n.scrollHeight > n.clientHeight) return n;
+  }
+  return document.querySelector('[data-testid="main-scroll-container"]');
+}
+
+function pickInRow(r, c, { find, rowCells }) {
+  if (c >= 0) {
+    const exact = find(r, c);
+    if (exact) return exact;
+  }
+  const cells = rowCells(r);
+  if (!cells.length) return null;
+  return c < 0 ? cells[cells.length - 1] : cells[Math.min(c, cells.length - 1)];
+}
+
+function moveToRow(r, c, ctx) {
+  const { totalRows, current } = ctx;
   if (r < 0) return true;
-  const target = find(r, c) || find(r, 0);
+  if (totalRows && r > totalRows - 1) r = totalRows - 1;
+  const target = pickInRow(r, c, ctx);
   if (target) { target.focus(); target.scrollIntoView({ block: 'nearest' }); return true; }
-  if (maxRow !== undefined && r > maxRow + 10) return true;
-  const container = document.querySelector('[data-testid="main-scroll-container"]');
-  if (container) container.scrollTop += (r - Number(current.dataset.kbRow)) * (current.offsetHeight || 120);
-  retryFocus(r, c);
+  if (!totalRows && r > Number(current.dataset.kbRow) + 10) return true;
+  const scroller = scrollAncestor(current);
+  if (scroller) scroller.scrollTop += (r - Number(current.dataset.kbRow)) * (current.offsetHeight || 120);
+  retryFocus(r, c, ctx);
   return true;
 }
 
-function retryFocus(r, c) {
+function retryFocus(r, c, ctx) {
   let tries = 0;
   const attempt = () => {
-    const cells = [...document.querySelectorAll('[data-kb-cell]')];
-    const target = r === null
-      ? cells[cells.length - 1]
-      : cells.find((x) => Number(x.dataset.kbRow) === r && Number(x.dataset.kbCol) === c)
-        || cells.find((x) => Number(x.dataset.kbRow) === r);
+    const target = r === null ? null : pickInRow(r, c, ctx);
     if (target) { target.focus(); target.scrollIntoView({ block: 'nearest' }); return; }
     if (++tries < 30) requestAnimationFrame(attempt);
     else document.querySelector('[data-kb-cell]:focus')?.scrollIntoView({ block: 'nearest' });
