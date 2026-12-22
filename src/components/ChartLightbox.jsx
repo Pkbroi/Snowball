@@ -1,7 +1,7 @@
-import { useRef, useState, useCallback, useEffect } from 'react';
+import { useRef, useState, useCallback, useEffect, useMemo } from 'react';
 import { AnnArrow, AnnPencil, AnnTrendline, PencilStroke } from './annIcons.jsx';
 import { pencilTopPoint, RESIZE_DIRS, RESIZE_HANDLE_POS, ANN_ARROW_STYLE } from './annMarks.js';
-import { exportChartPng } from '../data/exportChart.js';
+import { exportChartPng, sanitizeAnnotations } from '../data/exportChart.js';
 
 /* ── Fullscreen chart lightbox with the annotation toolkit ──
    Extracted from TradeDetail.jsx 2026-12-11 so the event grid's
@@ -11,7 +11,12 @@ import { exportChartPng } from '../data/exportChart.js';
    mark type (line, trendline, pencil, arrows, comment). The parent
    owns the marks array and its persistence; mounting = opening (tool,
    selection and zoom start fresh each open). */
-export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations, onPersistAnnotations, onAnnotationsPreview, onClose, getOriginalUrl, downloadSuggestedName, showDownload = true, lenisRef }) {
+export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations: rawAnnotations, onPersistAnnotations, onAnnotationsPreview, onClose, getOriginalUrl, downloadSuggestedName, showDownload = true, lenisRef }) {
+  // MED 18 / LOW 37: never render/persist a malformed stored mark
+  // (null, duplicate id, huge comment box, bad coords) — filter/clamp
+  // once here so every handler below works on safe shapes, and the
+  // first edit persists the cleaned array back.
+  const annotations = useMemo(() => sanitizeAnnotations(rawAnnotations), [rawAnnotations]);
   const hLineRef = useRef(null);
   const vLineRef = useRef(null);
   const onCloseRef = useRef(onClose);
@@ -220,26 +225,71 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations,
   // available, it falls back to a plain download into the Downloads
   // folder, the way the backup export already does. Cancelling the
   // dialog (AbortError) just leaves the lightbox as it was.
+  // MED 23: one download at a time. A double-click used to run two
+  // exports and open two Save As dialogs racing for the same file.
+  const downloadingRef = useRef(false);
+  const [downloading, setDownloading] = useState(false);
   const downloadChart = useCallback(async () => {
-    if (!showDownload || !picRect) return;
-    try {
+    if (!showDownload || !picRect || downloadingRef.current) return;
+    downloadingRef.current = true;
+    setDownloading(true);
+    const suggestedName = downloadSuggestedName;
+    // MED 23: open the Save As picker FIRST, synchronously inside the
+    // click gesture. The old order exported first (decode + native-size
+    // PNG encode can take seconds), by which time the user-activation
+    // window had expired and the picker could be refused. The export
+    // runs while the dialog is open; cancelling discards it. No
+    // writable is created until the blob exists, so a failed export
+    // never truncates the file the user picked.
+    let pickerPromise = null;
+    if (window.showSaveFilePicker) {
+      try {
+        pickerPromise = window.showSaveFilePicker({
+          suggestedName,
+          types: [{ description: 'PNG image', accept: { 'image/png': ['.png'] } }],
+        });
+      } catch (e) {
+        pickerPromise = Promise.reject(e);
+      }
+      // Handled below via allSettled; this only silences the
+      // unhandled-rejection warning if the export throws first.
+      pickerPromise.catch(() => {});
+    }
+    const exportPromise = (async () => {
       const url = await getOriginalUrl();
-      if (!url) return;
+      if (!url) throw new Error('Original chart unavailable');
       const img = new Image();
       img.src = url;
       await img.decode();
       // Fit width, not the zoomed width: mark sizes in the export must
       // not depend on the zoom level at download time.
-      const blob = await exportChartPng(img, annotations, picRect.width / lbZoomRef.current);
-      const suggestedName = downloadSuggestedName;
-      if (window.showSaveFilePicker) {
-        const handle = await window.showSaveFilePicker({
-          suggestedName,
-          types: [{ description: 'PNG image', accept: { 'image/png': ['.png'] } }],
-        });
+      return exportChartPng(img, annotations, picRect.width / lbZoomRef.current);
+    })();
+    exportPromise.catch(() => {});
+    try {
+      const [pickerResult, exportResult] = await Promise.allSettled([
+        pickerPromise ?? Promise.resolve(null),
+        exportPromise,
+      ]);
+      // Cancelling the Save As dialog (AbortError) just leaves the
+      // lightbox as it was — even if the export also failed.
+      if (pickerResult.status === 'rejected' && pickerResult.reason?.name === 'AbortError') return;
+      if (pickerResult.status === 'rejected') throw pickerResult.reason;
+      if (exportResult.status === 'rejected') throw exportResult.reason;
+      const blob = exportResult.value;
+      const handle = pickerResult.value;
+      if (handle) {
         const writable = await handle.createWritable();
-        await writable.write(blob);
-        await writable.close();
+        try {
+          await writable.write(blob);
+          await writable.close();
+        } catch (e) {
+          // MED 23: abort the writable on any write/close failure so
+          // the existing file is left untouched instead of truncated
+          // to the partial write.
+          try { await writable.abort(); } catch { /* already closed/aborted */ }
+          throw e;
+        }
       } else {
         const blobUrl = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -251,13 +301,14 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations,
         setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
       }
     } catch (e) {
-      // Cancelling the Save As dialog (AbortError) just leaves the
-      // lightbox as it was. Any other failure (the original could not
-      // be decoded, the export failed, the write failed) used to be
-      // swallowed by a bare catch {} — say so instead.
+      // Any failure (picker refused, original could not be decoded,
+      // export failed, write failed) is said out loud, not swallowed.
       if (e?.name === 'AbortError') return;
       console.warn('Chart download failed:', e);
       alert('Could not download the chart. Please try again.');
+    } finally {
+      downloadingRef.current = false;
+      setDownloading(false);
     }
   }, [showDownload, picRect, annotations, getOriginalUrl, downloadSuggestedName]);
 
@@ -732,10 +783,11 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations,
             <button
               onClick={(e) => { e.stopPropagation(); downloadChart(); }}
               onPointerDown={(e) => e.stopPropagation()}
+              disabled={downloading}
               data-testid="chart-download-btn"
               title="Download chart with markers (full quality PNG)"
               aria-label="Download chart with markers"
-              className="absolute top-4 right-16 flex items-center justify-center w-10 h-10 rounded-full bg-surface-container border border-outline-variant text-on-surface hover:bg-surface-bright transition-colors z-[60] cursor-default"
+              className="absolute top-4 right-16 flex items-center justify-center w-10 h-10 rounded-full bg-surface-container border border-outline-variant text-on-surface hover:bg-surface-bright transition-colors z-[60] cursor-default disabled:opacity-40"
             >
               <span className="material-symbols-outlined">download</span>
             </button>
@@ -1004,12 +1056,15 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations,
                       }}
                       onContextMenu={(e) => onAnnContextMenu(e, a)}
                     >
+                      {/* LOW 43: grow signature is the full text + box
+                          size — text LENGTH alone went stale when a
+                          same-length edit changed the line count. */}
                       <textarea
                         data-testid="ann-comment-text"
                         value={a.text ?? ''}
                         rows={2}
                         placeholder="Type a comment…"
-                        ref={(el) => { if (!el) return; const sig = `${a.h ?? ''}|${typeof a.text === 'string' ? a.text.length : 0}`; if (el.dataset.growSig !== sig) { el.dataset.growSig = sig; if (a.h) el.style.height = ''; else autoGrowComment(el); } if (a.id === focusAnnId) { el.focus(); setFocusAnnId(null); } }}
+                        ref={(el) => { if (!el) return; const sig = `${a.h ?? ''}|${a.w ?? ''}|${typeof a.text === 'string' ? a.text : ''}`; if (el.__growSig !== sig) { el.__growSig = sig; if (a.h) el.style.height = ''; else autoGrowComment(el); } if (a.id === focusAnnId) { el.focus(); setFocusAnnId(null); } }}
                         onChange={(e) => { updateAnnText(a.id, e.target.value, e.target); }}
                         onClick={(e) => e.stopPropagation()}
                         onKeyDown={(e) => { if (e.key === 'Escape') e.currentTarget.blur(); e.stopPropagation(); }}

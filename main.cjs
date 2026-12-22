@@ -43,11 +43,25 @@ function createWindow() {
   // hold links — clicking one must never navigate the app window away
   // (no back button, journal gone until restart). External links open
   // in the system browser; in-app navigation stays on the app itself.
+  // Round 8 (MED 24): exact path match. The old suffix check accepted
+  // ANY */dist/index.html on disk — a notes link to some other local
+  // file ending in dist/index.html would navigate the app window to
+  // it. Only this install's own dist/index.html is the app.
+  const appIndexPath = path.join(__dirname, 'dist', 'index.html');
   const isAppUrl = (url) => {
     try {
       const u = new URL(url);
       if (isDev) return u.origin === 'http://localhost:5173';
-      return u.protocol === 'file:' && decodeURIComponent(u.pathname).endsWith('/dist/index.html');
+      if (u.protocol !== 'file:') return false;
+      let p = decodeURIComponent(u.pathname);
+      // Windows file URLs carry a leading slash before the drive
+      // letter (/C:/...) and forward slashes throughout.
+      if (/^\/[a-zA-Z]:\//.test(p)) p = p.slice(1);
+      const norm = (s) => {
+        const t = s.replace(/\\/g, '/').replace(/\/+$/, '');
+        return process.platform === 'win32' || process.platform === 'darwin' ? t.toLowerCase() : t;
+      };
+      return norm(p) === norm(appIndexPath);
     } catch { return false; }
   };
   mainWindow.webContents.on('will-navigate', (event, url) => {
@@ -60,10 +74,45 @@ function createWindow() {
     return { action: 'deny' };
   });
 
-  // Prevent display sleep while journal is open
-  const blocker = powerSaveBlocker.start('prevent-display-sleep');
-  mainWindow.on('closed', () => {
-    if (powerSaveBlocker.isStarted(blocker)) powerSaveBlocker.stop(blocker);
+  // Prevent display sleep while journal is open — but not while it
+  // is minimised/hidden (LOW 45): a minimised journal must not keep
+  // the display awake all night.
+  let blocker = null;
+  const startBlocker = () => {
+    if (blocker == null || !powerSaveBlocker.isStarted(blocker)) {
+      blocker = powerSaveBlocker.start('prevent-display-sleep');
+    }
+  };
+  const stopBlocker = () => {
+    if (blocker != null && powerSaveBlocker.isStarted(blocker)) powerSaveBlocker.stop(blocker);
+    blocker = null;
+  };
+  startBlocker();
+  mainWindow.on('minimize', stopBlocker);
+  mainWindow.on('hide', stopBlocker);
+  mainWindow.on('restore', startBlocker);
+  mainWindow.on('show', startBlocker);
+  mainWindow.on('closed', stopBlocker);
+
+  // LOW 41: a crashed renderer used to leave a dead black window with
+  // no way back but killing the app. Offer a reload (the journal data
+  // is in IndexedDB, so a reload loses nothing already saved).
+  mainWindow.webContents.on('render-process-gone', (_e, details) => {
+    if (details?.reason === 'clean-exit') return;
+    console.error(`Renderer process gone (${details?.reason ?? 'unknown'})`);
+    if (mainWindow.isDestroyed()) return;
+    dialog.showMessageBox(mainWindow, {
+      type: 'error',
+      title: 'Snowball crashed',
+      message: 'The Snowball window crashed. Your saved journal data is safe.',
+      buttons: ['Reload', 'Close'],
+      defaultId: 0,
+      cancelId: 1,
+    }).then(({ response }) => {
+      if (mainWindow.isDestroyed()) return;
+      if (response === 0) mainWindow.webContents.reload();
+      else mainWindow.close();
+    }).catch(() => {});
   });
 
   if (isDev) {
@@ -85,7 +134,12 @@ function createWindow() {
     }
     mainWindow.loadFile(indexPath);
     // Same safety net for any later load failure (corrupt install, etc.)
-    mainWindow.webContents.on('did-fail-load', (_e, code, desc) => {
+    // LOW 41: only a MAIN-frame failure is fatal. A subframe failure or
+    // an aborted load (ERR_ABORTED, -3 — e.g. a navigation the guard
+    // above stopped) used to pop the "failed to start" dialog over a
+    // perfectly working journal.
+    mainWindow.webContents.on('did-fail-load', (_e, code, desc, _url, isMainFrame) => {
+      if (!isMainFrame || code === -3) return;
       console.error(`Failed to load app (${code}): ${desc}`);
       dialog.showErrorBox('Snowball failed to start', `The app could not load its files (${desc}). Please reinstall the app.`);
     });

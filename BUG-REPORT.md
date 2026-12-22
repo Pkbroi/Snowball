@@ -1420,3 +1420,16 @@ Groups spacers), zero-match weeks hidden, rem= row kept remarks
 highlighted, arrows skip gaps (vertical nearest present), group
 count = matched days. Spec search-matching-cells 3/3, targeted
 26/27 + flake rerun 2/2, vitest 133/133.
+
+## Stability round 8 (2026-12-23, scan 45 findings, 41 fixed)
+HIGH: corrupt image decode-validate before mutation; replace
+deletes old thumb/medium; group scroll id-keyed restore; kbNav
+retry scrolls by row pitch. MEDIUM: export failed-write live,
+legacy cross-dataset scans, collateral failed-save refusal,
+manifest garbage rejection, underscore week-id round-trip, group
+flush, rem= counts/remarks, delete rollback, event delete
+grid-first, sanitiser allowlist, malformed event sanitise, event
+lazy/memo, download picker-first, nav guard exact, stale thumb,
+PageDown back-scan, retry epoch, panel scroll. Deferred: 13,14,
+15,35 perf, event thumb tier, detail split. vitest 148/148,
+round-8 specs 6/6+9/9, targeted rerun green.

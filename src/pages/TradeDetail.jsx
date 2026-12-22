@@ -5,6 +5,7 @@ import { getTradeById, DAYS } from '../data/trades.js';
 import { resolveImg, getStoredImgAsync, reloadStoredImg, resolveMediumAsync, getImageMeta, formatBytes, preloadNeighbourImages, setStoredImg, fileToDataUrl, getNotes, setNotes, normalizeRichTextHtml, getTags, setTags, getTradeDate, setTradeDate, getAnnotations, setAnnotations, getRuleScores, setRuleScores, getParameters, setParameters, flushAllWeekDocs, flushWeekDoc, evictDetailImageUrls, getExtraWeeks, onWeekSaveStatus } from '../data/storage.js';
 import { scoreParamMap, scoreVerdict } from '../data/rules.js';
 import ErrorBoundary from '../components/ErrorBoundary.jsx';
+import { validateDecodableImage, sanitizeAnnotations } from '../data/exportChart.js';
 import ChartLightbox from '../components/ChartLightbox.jsx';
 import ReadOnlyMarks from '../components/ReadOnlyMarks.jsx';
 
@@ -19,17 +20,63 @@ const NotesEditor = lazy(() => import('./NotesEditor.jsx'));
    focusing it mounts the real editor — see onMount in TradeDetail. */
 // Stability round 4: stored notes HTML renders here before Quill
 // mounts — strip anything executable (imported backups are untrusted).
-const sanitizeNotesHtml = (html) => {
+// Round 8 (MED 17): allowlist, not denylist. The old denylist let a
+// remote <img src>, srcset, autoplay <audio>/<video> and file: links
+// through — an imported backup could phone home / autoplay / point at
+// local files the moment the day opened. Only the tags/attributes
+// Quill itself produces survive; everything else is unwrapped (its
+// text kept) or, for active/media containers, removed outright.
+// Images survive only as embedded data:/blob: URLs (how notes images
+// are stored) — never a remote or file: source.
+const NOTES_ALLOWED_TAGS = new Set([
+  'p', 'br', 'strong', 'b', 'em', 'i', 'u', 's', 'strike', 'sub', 'sup',
+  'blockquote', 'pre', 'code', 'ol', 'ul', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+  'span', 'a', 'img',
+]);
+const NOTES_REMOVE_TAGS = new Set([
+  'script', 'style', 'iframe', 'object', 'embed', 'form', 'link', 'meta', 'base',
+  'audio', 'video', 'source', 'track', 'picture', 'canvas', 'svg', 'math',
+  'template', 'noscript', 'input', 'button', 'textarea', 'select', 'title',
+]);
+export const sanitizeNotesHtml = (html) => {
   try {
     const doc = new DOMParser().parseFromString(String(html ?? ''), 'text/html');
-    doc.querySelectorAll('script, iframe, object, embed, form, link, meta, base, style').forEach((el) => el.remove());
-    doc.querySelectorAll('*').forEach((el) => {
+    // Snapshot first: unwrapping/removing mutates the live tree.
+    [...doc.body.querySelectorAll('*')].forEach((el) => {
+      const tag = el.tagName.toLowerCase();
+      if (NOTES_REMOVE_TAGS.has(tag)) { el.remove(); return; }
+      if (!NOTES_ALLOWED_TAGS.has(tag)) {
+        el.replaceWith(...el.childNodes); // unwrap: keep the text
+        return;
+      }
       [...el.attributes].forEach((attr) => {
         const name = attr.name.toLowerCase();
-        if (name.startsWith('on') || name === 'style' || ((name === 'href' || name === 'src' || name.endsWith(':href')) && /^\s*javascript:/i.test(attr.value))) {
-          el.removeAttribute(attr.name);
+        const value = attr.value;
+        let keep = false;
+        if (name === 'class') {
+          // Only Quill's own classes (alignment / indent / size).
+          const tokens = value.split(/\s+/).filter((t) => /^ql-[a-z0-9-]+$/i.test(t));
+          if (tokens.length) { el.setAttribute('class', tokens.join(' ')); keep = true; }
+        } else if (tag === 'a' && name === 'href') {
+          keep = /^\s*(https?:|mailto:|#)/i.test(value);
+        } else if (tag === 'a' && name === 'title') {
+          keep = true;
+        } else if (tag === 'img' && name === 'src') {
+          keep = /^\s*(data:image\/|blob:)/i.test(value);
+        } else if (tag === 'img' && (name === 'alt' || name === 'width' || name === 'height')) {
+          keep = name === 'alt' || /^\d{1,5}$/.test(value.trim());
+        } else if (tag === 'li' && name === 'data-list') {
+          keep = /^(bullet|ordered|checked|unchecked)$/.test(value);
+        } else if (tag === 'ol' && name === 'start') {
+          keep = /^\d{1,6}$/.test(value.trim());
         }
+        // srcset, style, on*, autoplay, file:/javascript: URLs and
+        // every other attribute never survive.
+        if (!keep) el.removeAttribute(attr.name);
       });
+      // An <img> whose source was stripped is a broken-image box (or
+      // worse, a remote fetch in another renderer) — drop it.
+      if (tag === 'img' && !el.getAttribute('src')) el.remove();
     });
     return doc.body.innerHTML;
   } catch {
@@ -149,6 +196,13 @@ export default function TradeDetail() {
   const dayKeyRef = useRef('');
   dayKeyRef.current = `${weekId}|${dayName}`;
 
+  // LOW 40: history back/forward can change the day while the
+  // fullscreen chart is open (the margin arrows/keyboard are blocked
+  // by the lightbox, history is not) — the lightbox stayed open with
+  // the new day's chart swapped in under the user, marks and all.
+  // A day change closes it.
+  useEffect(() => { setExpanded(false); }, [weekId, dayName]);
+
   // Previous / next day — step through the journal in grid order (week
   // rows top to bottom, Monday to Friday inside each week), empty days
   // included: every cell is a day you can open. Monday's previous day
@@ -160,7 +214,23 @@ export default function TradeDetail() {
   // ([trade, weekId, dayName]) re-loads chart, notes, tags, annotations
   // and date on a day change, and the image effect re-loads the full
   // image with eviction — the same machinery a deep link uses.
-  const dayList = getExtraWeeks().flatMap((w) => DAYS.map((d) => ({ weekId: w.id, day: d })));
+  // LOW 39 + 45: memoised (this rebuilt the whole week×day list on
+  // every keystroke render), and a doc-only / meta-less legacy week —
+  // one that exists in storage but has no extra_weeks entry — used to
+  // be absent from the list, so prev/next were dead even within the
+  // week. Such a week steps within itself only: its place in the
+  // journal order is unknown, so no cross-week jump is guessed.
+  const dayList = useMemo(() => {
+    const seen = new Set();
+    const weeks = getExtraWeeks().filter((w) => {
+      if (!w || w.id == null || seen.has(w.id)) return false;
+      seen.add(w.id);
+      return true;
+    });
+    const list = weeks.flatMap((w) => DAYS.map((d) => ({ weekId: w.id, day: d })));
+    if (weekId && !seen.has(weekId)) return DAYS.map((d) => ({ weekId, day: d }));
+    return list;
+  }, [weekId]);
   const dayIndex = dayList.findIndex((p) => p.weekId === weekId && p.day === dayName);
   const prevDay = dayIndex > 0 ? dayList[dayIndex - 1] : null;
   const nextDay = dayIndex >= 0 && dayIndex < dayList.length - 1 ? dayList[dayIndex + 1] : null;
@@ -215,6 +285,11 @@ export default function TradeDetail() {
   // effect's `cancelled` flag alone could not cover a delete: the
   // effect never re-runs for one, so its continuations stayed live.
   const imgGenRef = useRef(0);
+  // Upload sequence (round 8): decode-validation is async, so a slow
+  // first upload must not land after a faster second one (or after a
+  // delete) and overwrite it. Each persistChart/deleteChart takes the
+  // next sequence number; only the latest may mutate anything.
+  const uploadSeqRef = useRef(0);
   // Whether any image tier is in hand. The chart container, the
   // Original badge and the double-click-to-expand gate must use this,
   // not chartImg alone: on a reload or deep link (bug 5) there is no
@@ -249,13 +324,17 @@ export default function TradeDetail() {
      the event grid). The same marks show read-only on the inline
      chart below. */
 
-  const [annotations, setAnnotationsState] = useState(() => getAnnotations(weekId, dayName));
+  // MED 18 / LOW 37: stored marks are filtered/clamped on the way in
+  // (nulls, duplicate ids, huge comment boxes from a damaged import
+  // crashed the inline overlay / lightbox / export).
+  const [annotations, setAnnotationsState] = useState(() => sanitizeAnnotations(getAnnotations(weekId, dayName)));
   const persistAnnotations = useCallback(async (next) => {
-    setAnnotationsState(next);
+    const clean = sanitizeAnnotations(next);
+    setAnnotationsState(clean);
     // Awaited: a mark placed then a reload in the same instant used to
     // lose the mark. This fires once per gesture (place / drag end /
     // resize end / delete), never per pointermove, so awaiting is cheap.
-    await setAnnotations(weekId, dayName, next);
+    await setAnnotations(weekId, dayName, clean);
   }, [weekId, dayName]);
 
   // Inline chart (notes page): the same marks, read-only, over the chart
@@ -295,7 +374,7 @@ export default function TradeDetail() {
     if (trade) {
       setChartImg(resolveImg(weekId, dayName, trade.day?.img));
       setTagsState(getTags(weekId, dayName));
-      setAnnotationsState(getAnnotations(weekId, dayName));
+      setAnnotationsState(sanitizeAnnotations(getAnnotations(weekId, dayName)));
 
       const savedTradeDate = getTradeDate(weekId, dayName);
       setTradeDateState(savedTradeDate);
@@ -376,16 +455,33 @@ export default function TradeDetail() {
 
   /* ── Save chart image to localStorage + state ── */
   const persistChart = useCallback(async (fileOrDataUrl) => {
-    // Scan fix #4: bump the image generation FIRST, like deleteChart
-    // does — a replacement used to leave the epoch unchanged, so the
-    // OLD chart's tier preload (already fetching) could resolve after
-    // the new upload and set state to the now-revoked URL, showing a
-    // broken image until the day was re-entered.
-    imgGenRef.current++;
+    // HIGH 1: decode-validate BEFORE mutating anything. A corrupt PNG
+    // or an unsupported TIFF/HEIC carries an image/* MIME type, and
+    // storing it used to overwrite the existing chart, clear its
+    // marks and flash "Saved ✓" — the old chart was gone. A rejected
+    // file now leaves chart + marks exactly as they were.
+    const seq = ++uploadSeqRef.current;
+    const startDayKey = dayKeyRef.current;
+    const valid = await validateDecodableImage(fileOrDataUrl).catch(() => false);
+    if (seq !== uploadSeqRef.current) return; // superseded by a newer upload/delete
+    if (!valid) {
+      alert('That file is not a valid image. Please choose another file.');
+      return;
+    }
+    // Scan fix #4: bump the image generation before storing, like
+    // deleteChart does — a replacement used to leave the epoch
+    // unchanged, so the OLD chart's tier preload (already fetching)
+    // could resolve after the new upload and set state to the
+    // now-revoked URL, showing a broken image until the day was
+    // re-entered. Only bump while still on the same day: validation
+    // is async, and bumping after a day change would cancel the NEW
+    // day's tier loads (the stored chart still lands on its own day).
+    const sameDay = dayKeyRef.current === startDayKey;
+    if (sameDay) imgGenRef.current++;
     // Generation captured up front: if the user deletes the chart or
     // moves to another day while the upload is still in flight, the
     // epoch has moved on and this upload must not touch state (bug 7).
-    const gen = imgGenRef.current;
+    const gen = sameDay ? imgGenRef.current : -1;
     // Files/Blobs go straight to setStoredImg(), which stores the original
     // Blob losslessly. Do NOT run them through fileToDataUrl() first:
     // that used to compress them (max 1920px / 1MB) before storage.
@@ -436,6 +532,7 @@ export default function TradeDetail() {
     // flight belongs to the old chart and must not set state once it
     // resolves (bug 7 — a deleted chart reappearing ~100–500ms later).
     imgGenRef.current++;
+    uploadSeqRef.current++; // a still-validating upload must not resurrect it
     // UI updates first so the chart disappears instantly; the storage
     // delete is awaited afterwards, and the pending week-document save
     // (which drops the image meta) is flushed too — a reload in the same
@@ -464,12 +561,20 @@ export default function TradeDetail() {
       console.warn('Chart delete failed:', e);
       alert('Could not delete the chart. It may reappear when you reload the page.');
       const url = await reloadStoredImg(weekId, dayName).catch(() => null);
-      if (deleteGen !== imgGenRef.current) return; // day changed: don't restore into it
+      // MED 21: restore the marks to THIS day's storage unconditionally.
+      // The old code returned early when the generation had moved on
+      // (user changed day while the delete was failing), so the chart
+      // came back on reload but its marks — cleared at delete start —
+      // were lost for good. Storage restore is day-scoped and safe
+      // from any day; only the UI restore is generation-gated. (If the
+      // chart really is gone, the restored marks are orphaned until
+      // the next upload clears them — harmless.)
+      await setAnnotations(weekId, dayName, sanitizeAnnotations(prevAnnotations)).catch(() => {});
+      if (deleteGen !== imgGenRef.current) return; // day changed: don't restore UI into it
       if (url) {
         setChartImg(url); setFullImg(url); setFullLoaded(true);
         setImgMeta(getImageMeta(weekId, dayName));
-        setAnnotationsState(prevAnnotations);
-        persistAnnotations(prevAnnotations);
+        setAnnotationsState(sanitizeAnnotations(prevAnnotations));
       }
     }
   }, [weekId, dayName, persistAnnotations, annotations]);
@@ -896,7 +1001,11 @@ export default function TradeDetail() {
                 className="flex items-center gap-2 text-on-surface-variant relative cursor-pointer" 
                 onClick={() => {
                   if (!tradeDate) {
-                    const lastDate = localStorage.getItem('sb_last_trade_date') || new Date().toISOString().split('T')[0];
+                    // LOW 42: local date, not UTC — toISOString() gave
+                    // yesterday between 00:00 and 05:29 IST.
+                    const now = new Date();
+                    const localToday = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+                    const lastDate = localStorage.getItem('sb_last_trade_date') || localToday;
                     setPickerValue(lastDate);
                   }
                   setTimeout(() => dateInputRef.current?.showPicker?.(), 0);
@@ -1124,6 +1233,12 @@ export default function TradeDetail() {
               e.preventDefault();
               e.stopPropagation();
               const dropDayKey = dayKeyRef.current;
+              // HIGH 1 (notes): a corrupt/unsupported image must not be
+              // embedded as a broken picture in the notes.
+              if (!(await validateDecodableImage(file).catch(() => false))) {
+                alert('That file is not a valid image. Please choose another file.');
+                return;
+              }
               const dataUrl = await fileToDataUrl(file).catch(() => null);
               if (!dataUrl) return;
               // The editor instance is shared across day changes: if

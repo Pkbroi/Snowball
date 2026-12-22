@@ -172,16 +172,40 @@ export const parseBackup = async (
     importTargetId = target.id;
   }
 
-  // Split the backup into image entries (data-URL strings) and everything
-  // else, BEFORE wiping — the split is needed for the validation below.
-  // Thumbnails are skipped: initStorage regenerates them from the full
-  // images after import.
-  const isImageValue = (k, v) => typeof v === 'string'
-    && (v.startsWith('data:image') || (String(k).includes('__img_') && v.startsWith('data:')))
-    && !String(k).includes('__thumb_');
-  const imageEntries = normalised.filter(([k, v]) => isImageValue(k, v));
-  const otherEntries = normalised.filter(([k, v]) => !isImageValue(k, v)
-    && !(typeof v === 'string' && v.startsWith('data:image')));
+  // Split the backup into image entries and everything else, BEFORE
+  // wiping — the split is needed for the validation below. Thumbnails
+  // and mediums are skipped: initStorage regenerates them from the
+  // full images after import. (Week ids may contain '_', so the
+  // derived pattern must allow underscores before the day name —
+  // round 8 MED9: 'thumb_my_week_Monday' used to be exported and
+  // manifested, then dropped here, making the backup unrestorable.)
+  //
+  // Round 8 MED8: classify by KEY SHAPE, not by value alone. The old
+  // value-first test let garbage under an __img_ key (a plain string,
+  // an object) slip past the manifest checks into otherEntries and be
+  // stored as-is, and turned a data-URL stored under an ann_ key into
+  // a Blob where an annotation array belongs. Now: a true image key
+  // must hold a data-URL string, and image data under a non-image,
+  // non-derived key is corruption — both throw before anything is
+  // wiped, manifest or no manifest.
+  // The dataset/event id segment cannot contain '__' (single
+  // underscores only), so an ann_/notes_ key whose week id happens to
+  // contain '__img_'/'__thumb_' is never mistaken for an image tier.
+  const isDerivedKey = (k) => /^sb_ds_[^_]+(?:_[^_]+)*?__(thumb|med)_.+$/.test(k);
+  const isImageKey = (k) => /^sb_ds_[^_]+(?:_[^_]+)*?__img_.+$/.test(k)
+    || /^sb_ev_[^_]+(?:_[^_]+)*?__img_.+$/.test(k);
+  for (const [k, v] of normalised) {
+    if (isDerivedKey(k)) continue; // dropped below, whatever it holds
+    if (isImageKey(k)) {
+      if (typeof v !== 'string' || !v.startsWith('data:')) {
+        throw new Error(`Invalid backup: the image stored under "${k}" is corrupted (not image data). Nothing was changed.`);
+      }
+    } else if (typeof v === 'string' && v.startsWith('data:image')) {
+      throw new Error(`Invalid backup: image data is stored under "${k}", which is not an image entry — the file is corrupted. Nothing was changed.`);
+    }
+  }
+  const imageEntries = normalised.filter(([k]) => isImageKey(k));
+  const otherEntries = normalised.filter(([k]) => !isImageKey(k) && !isDerivedKey(k));
 
   // Decode every image BEFORE wiping: a corrupt/truncated base64 image
   // (atob throws InvalidCharacterError) must fail here, while the old
@@ -192,7 +216,10 @@ export const parseBackup = async (
   // from the file means the backup was truncated — fail before wiping.
   if (manifest) {
     const present = new Set(imageEntries.map(([k]) => k));
-    const absent = Object.keys(manifest).filter((k) => !present.has(k));
+    // Manifest entries for derived tiers are ignored: older exports
+    // manifested an underscore-week thumb that import drops and
+    // regenerates (MED9) — that backup must still restore.
+    const absent = Object.keys(manifest).filter((k) => !present.has(k) && !isDerivedKey(k));
     const uncovered = [...present].filter((k) => !manifest[k]);
     if (uncovered.length > 0) {
       throw new Error(`Invalid backup: ${uncovered.length} image(s) have no checksum in the manifest — the file is corrupted or tampered. Nothing was changed.`);

@@ -32,6 +32,123 @@ const ARROW_POINTS = {
   down: [[12, 31], [3, 19], [8.5, 19], [8.5, 1], [15.5, 1], [15.5, 19], [21, 19]],
 };
 
+/* ── Round 8 (HIGH 1 / MED 18 / LOW 37): shared image + mark guards ──
+   These live here because this module already owns the annotation
+   shapes and the chart-image rendering; TradeDetail, EventGrid and
+   ChartLightbox all import them so the rules cannot drift apart. */
+
+const clampPct = (v) => (Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : null);
+const clampBox = (v, lo, hi) => (Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : null);
+
+const ANN_TYPES = new Set([
+  'line', 'trendline', 'pencil', 'comment',
+  'arrow-green-up', 'arrow-green-down', 'arrow-red-up', 'arrow-red-down', 'arrow-yellow',
+]);
+
+/** Filter/clamp a stored annotation array to marks the UI and the
+ *  export can safely render. Imported/damaged data can carry nulls,
+ *  duplicate ids, non-string comment text, huge comment boxes and
+ *  out-of-range coordinates — each used to crash a render or the
+ *  download, or make delete-by-id remove two marks at once. Valid
+ *  marks pass through with their values intact (coordinates already
+ *  in 0–100 are untouched); a duplicate id is renamed, not dropped,
+ *  so no mark is lost. */
+export function sanitizeAnnotations(input) {
+  if (!Array.isArray(input)) return [];
+  const seen = new Set();
+  const out = [];
+  input.forEach((raw, index) => {
+    if (!raw || typeof raw !== 'object' || !ANN_TYPES.has(raw.type)) return;
+    let id = (typeof raw.id === 'string' && raw.id) || Number.isFinite(raw.id)
+      ? String(raw.id)
+      : `ann-sanitized-${index}`;
+    if (seen.has(id)) {
+      let n = 2;
+      while (seen.has(`${id}-${n}`)) n++;
+      id = `${id}-${n}`;
+    }
+    seen.add(id);
+    if (raw.type === 'line') {
+      const y = clampPct(raw.y);
+      if (y == null) return;
+      out.push({ id, type: 'line', x: clampPct(raw.x) ?? 50, y });
+    } else if (raw.type === 'trendline') {
+      const [x1, y1, x2, y2] = [clampPct(raw.x1), clampPct(raw.y1), clampPct(raw.x2), clampPct(raw.y2)];
+      if ([x1, y1, x2, y2].some((v) => v == null)) return;
+      out.push({ id, type: 'trendline', x1, y1, x2, y2 });
+    } else if (raw.type === 'pencil') {
+      const points = (Array.isArray(raw.points) ? raw.points : [])
+        .filter((pt) => Array.isArray(pt) && Number.isFinite(pt[0]) && Number.isFinite(pt[1]))
+        .slice(0, 20000)
+        .map(([px, py]) => [clampPct(px), clampPct(py)]);
+      if (!points.length) return;
+      out.push({ id, type: 'pencil', points });
+    } else if (raw.type === 'comment') {
+      const x = clampPct(raw.x);
+      const y = clampPct(raw.y);
+      if (x == null || y == null) return;
+      const ann = { id, type: 'comment', x, y, text: typeof raw.text === 'string' ? raw.text : '' };
+      const w = clampBox(raw.w, 40, 4000);
+      const h = clampBox(raw.h, 24, 4000);
+      if (w != null) ann.w = w;
+      if (h != null) ann.h = h;
+      out.push(ann);
+    } else {
+      const x = clampPct(raw.x);
+      const y = clampPct(raw.y);
+      if (x == null || y == null) return;
+      out.push({ id, type: raw.type, x, y });
+    }
+  });
+  return out;
+}
+
+/** Decode-validate an image BEFORE anything is mutated (HIGH 1).
+ *  A MIME type alone proves nothing: a corrupt PNG, a TIFF or a HEIC
+ *  file all carry an image/* type, and storing one used to overwrite
+ *  the existing chart/picture (and clear its marks) with a file the
+ *  app cannot display. Resolves true only when the browser can load
+ *  AND decode the pixels — the same capability the chart display
+ *  itself needs. Accepts a File/Blob or a data:image URL string. */
+export async function validateDecodableImage(input) {
+  let url = null;
+  let revoke = false;
+  if (typeof Blob !== 'undefined' && input instanceof Blob) {
+    if (input.size === 0) return false;
+    if (input.type && !input.type.startsWith('image/')) return false;
+    url = URL.createObjectURL(input);
+    revoke = true;
+  } else if (typeof input === 'string' && input.startsWith('data:image/')) {
+    url = input;
+  } else {
+    return false;
+  }
+  try {
+    return await new Promise((resolve) => {
+      const img = new Image();
+      let settled = false;
+      const done = (ok) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(ok);
+      };
+      // A pathological file must not hang the upload forever.
+      const timer = setTimeout(() => done(false), 60000);
+      img.onload = () => {
+        // onload can fire for a truncated file that only partially
+        // decoded; decode() is the stricter check.
+        if (typeof img.decode === 'function') img.decode().then(() => done(true)).catch(() => done(false));
+        else done(img.naturalWidth > 0 || img.naturalHeight > 0);
+      };
+      img.onerror = () => done(false);
+      img.src = url;
+    });
+  } finally {
+    if (revoke) URL.revokeObjectURL(url);
+  }
+}
+
 function drawLine(ctx, ann, W, H, scale) {
   const y = (ann.y / 100) * H;
   const thickness = 2 * scale;
@@ -80,14 +197,35 @@ function drawArrow(ctx, ann, W, H, scale) {
 
 function wrapText(ctx, text, maxWidth) {
   const lines = [];
-  for (const paragraph of text.split('\n')) {
+  const width = Math.max(1, maxWidth);
+  // LOW 37: a single word wider than the box (a long tag/URL/number)
+  // used to overflow and clip at the box edge. Break it by character
+  // so every line fits, the way the textarea wraps on screen.
+  const breakWord = (word) => {
+    const parts = [];
+    let part = '';
+    for (const ch of word) {
+      if (part && ctx.measureText(part + ch).width > width) {
+        parts.push(part);
+        part = ch;
+      } else {
+        part += ch;
+      }
+    }
+    if (part) parts.push(part);
+    return parts.length ? parts : [''];
+  };
+  for (const paragraph of String(text ?? '').split('\n')) {
     const words = paragraph.split(/\s+/).filter(Boolean);
     if (words.length === 0) { lines.push(''); continue; }
-    let line = words[0];
-    for (const word of words.slice(1)) {
-      const next = `${line} ${word}`;
-      if (ctx.measureText(next).width <= maxWidth) line = next;
-      else { lines.push(line); line = word; }
+    let line = '';
+    for (const word of words) {
+      const chunks = ctx.measureText(word).width > width ? breakWord(word) : [word];
+      for (const chunk of chunks) {
+        const next = line ? `${line} ${chunk}` : chunk;
+        if (ctx.measureText(next).width <= width) line = next;
+        else { lines.push(line); line = chunk; }
+      }
     }
     lines.push(line);
   }
@@ -95,7 +233,9 @@ function wrapText(ctx, text, maxWidth) {
 }
 
 function drawComment(ctx, ann, W, H, scale) {
-  const text = (ann.text ?? '').trim();
+  // LOW 37: a malformed (non-string) comment text used to crash the
+  // whole export on .trim().
+  const text = (typeof ann.text === 'string' ? ann.text : '').trim();
   // An empty comment carries no content — the box alone would be a black
   // rectangle with nothing in it, so it is left out of the export.
   if (!text) return;
@@ -107,7 +247,7 @@ function drawComment(ctx, ann, W, H, scale) {
   // this theme is 12px), so the download matches the chart.
   const radius = 12 * scale;
   const lineHeight = 13 * 1.5 * scale; // textarea inherits line-height 1.5
-  const boxW = (ann.w ?? 180) * scale;
+  const boxW = (clampBox(ann.w, 40, 4000) ?? 180) * scale;
   ctx.save();
   ctx.font = `700 ${fontSize}px Inter, sans-serif`;
   const textWidth = boxW - padding * 2;
@@ -115,8 +255,9 @@ function drawComment(ctx, ann, W, H, scale) {
   const contentH = lines.length * lineHeight;
   // On screen the box auto-grows up to 200px, then scrolls; a resized
   // box keeps its stored height instead.
-  const boxH = ann.h
-    ? ann.h * scale
+  const storedH = clampBox(ann.h, 24, 4000);
+  const boxH = storedH
+    ? storedH * scale
     : Math.min(Math.max(contentH + padding * 2, 48 * scale), 200 * scale);
   ctx.beginPath();
   ctx.roundRect(x, y, boxW, boxH, radius);
@@ -158,7 +299,9 @@ function drawTrendline(ctx, ann, W, H, scale) {
 }
 
 function drawPencil(ctx, ann, W, H, scale) {
-  const pts = (ann.points ?? []).map(([px, py]) => [(px / 100) * W, (py / 100) * H]);
+  const pts = (Array.isArray(ann.points) ? ann.points : [])
+    .filter((pt) => Array.isArray(pt) && Number.isFinite(pt[0]) && Number.isFinite(pt[1]))
+    .map(([px, py]) => [(clampPct(px) / 100) * W, (clampPct(py) / 100) * H]);
   if (pts.length === 0) return;
   ctx.save();
   ctx.lineCap = 'round';
@@ -191,7 +334,11 @@ function drawPencil(ctx, ann, W, H, scale) {
 }
 
 // Draws one stored mark onto ctx. W/H are the canvas (native) size.
-export function drawAnnotation(ctx, ann, W, H, scale) {
+// The mark is sanitised first: a malformed entry (null, bad coords,
+// non-string text) is skipped, never a crashed export (LOW 37).
+export function drawAnnotation(ctx, rawAnn, W, H, scale) {
+  const [ann] = sanitizeAnnotations([rawAnn]);
+  if (!ann || !Number.isFinite(scale) || scale <= 0) return;
   if (ann.type === 'line') drawLine(ctx, ann, W, H, scale);
   else if (ann.type === 'trendline') drawTrendline(ctx, ann, W, H, scale);
   else if (ann.type === 'comment') drawComment(ctx, ann, W, H, scale);
@@ -204,13 +351,18 @@ export function drawAnnotation(ctx, ann, W, H, scale) {
 // displayedWidth is the on-screen picture width in px (picRect.width) —
 // the scale that maps overlay px to native px.
 export function exportChartPng(img, annotations, displayedWidth) {
+  if (!img?.naturalWidth || !img?.naturalHeight) {
+    return Promise.reject(new Error('PNG export failed: image not decoded'));
+  }
   const canvas = document.createElement('canvas');
   canvas.width = img.naturalWidth;
   canvas.height = img.naturalHeight;
   const ctx = canvas.getContext('2d');
   ctx.drawImage(img, 0, 0);
-  const scale = img.naturalWidth / displayedWidth;
-  for (const ann of annotations ?? []) drawAnnotation(ctx, ann, canvas.width, canvas.height, scale);
+  const scale = Number.isFinite(displayedWidth) && displayedWidth > 0
+    ? img.naturalWidth / displayedWidth
+    : 1;
+  for (const ann of sanitizeAnnotations(annotations)) drawAnnotation(ctx, ann, canvas.width, canvas.height, scale);
   return new Promise((resolve, reject) => {
     canvas.toBlob(
       (blob) => (blob ? resolve(blob) : reject(new Error('PNG export failed'))),

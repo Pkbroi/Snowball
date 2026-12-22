@@ -6,6 +6,18 @@
 // inside the grid's [data-kb-scope] ancestor, whose data-kb-rows /
 // data-kb-cols carry the true bounds — no per-press scan of all
 // cells (that grew with group size in the unvirtualised Groups view).
+//
+// Round 8 (HIGH4/MED26/MED27): the retry now scrolls FURTHER on
+// every attempt, by the true row pitch (heading + padding included,
+// not just the cell height — Groups PageDown undershot by ~600px),
+// so long gap-only stretches are crossed instead of inching forever
+// with focus stranded. PageDown into a trailing gap stretch
+// back-scans to the last present cell (PageUp mirrors). A retry
+// epoch cancels a pending retry when a newer key press — or the
+// user clicking/typing elsewhere — supersedes it, so focus is
+// never yanked back after the user has moved on.
+let kbEpoch = 0;
+
 export function handleKbNav(e, { enterAction = 'dblclick' } = {}) {
   const keys = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', 'Enter'];
   if (!keys.includes(e.key) || e.ctrlKey || e.metaKey || e.altKey) return false;
@@ -15,6 +27,8 @@ export function handleKbNav(e, { enterAction = 'dblclick' } = {}) {
   const current = document.activeElement?.closest?.('[data-kb-cell]');
   if (!current) return false;
   e.preventDefault();
+  // Every handled press supersedes any retry still in flight.
+  const epoch = ++kbEpoch;
   if (e.key === 'Enter') {
     if (enterAction === 'dblclick') sessionStorage.setItem('sb_kb_focus', current.dataset.testid || '');
     current.dispatchEvent(new MouseEvent(enterAction, { bubbles: true }));
@@ -30,7 +44,7 @@ export function handleKbNav(e, { enterAction = 'dblclick' } = {}) {
   // (matching-cells search, 2026-12-22: gaps are data-kb-gap, not
   // focusable, and arrows skip them — including whole rem-only rows).
   const rowMounted = (r) => !!scope.querySelector(`[data-kb-row="${r}"]`);
-  const ctx = { scope, totalRows, totalCols, find, rowMounted, current };
+  const ctx = { scope, totalRows, totalCols, find, rowMounted, current, epoch, fromRow: row, fromCol: col };
 
   if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
     const dir = e.key === 'ArrowRight' ? 1 : -1;
@@ -91,35 +105,212 @@ function pickInRow(r, cols, { find, rowMounted }) {
   return rowMounted(r) ? 'empty' : null;
 }
 
+// Min/max mounted row in the scope (virtualised lists mount a
+// contiguous window). Only mounted nodes are queried, so this stays
+// cheap however large the group is.
+function mountedRange(scope) {
+  let min = Infinity;
+  let max = -Infinity;
+  for (const el of scope.querySelectorAll('[data-kb-row]')) {
+    const r = Number(el.dataset.kbRow);
+    if (Number.isFinite(r)) { if (r < min) min = r; if (r > max) max = r; }
+  }
+  return max >= min ? { min, max } : null;
+}
+
+// True row pitch: distance between two mounted rows' tops divided
+// by their row distance. The cell height alone undershoots in
+// Groups, where each row also carries a heading and padding.
+// Falls back to total-height/rows, then the cell height.
+function rowPitch(ctx, scroller) {
+  const { scope, current, totalRows } = ctx;
+  const firstByRow = new Map();
+  for (const el of scope.querySelectorAll('[data-kb-row]')) {
+    const r = Number(el.dataset.kbRow);
+    if (Number.isFinite(r) && !firstByRow.has(r)) firstByRow.set(r, el);
+  }
+  const rows = [...firstByRow.keys()].sort((a, b) => a - b);
+  if (rows.length >= 2) {
+    const lo = rows[0];
+    const hi = rows[rows.length - 1];
+    if (hi > lo) {
+      const pitch = Math.abs(
+        firstByRow.get(hi).getBoundingClientRect().top
+        - firstByRow.get(lo).getBoundingClientRect().top,
+      ) / (hi - lo);
+      if (pitch > 0) return pitch;
+    }
+  }
+  if (scroller && totalRows) {
+    const pitch = scroller.scrollHeight / totalRows;
+    if (pitch > 0) return pitch;
+  }
+  return current.offsetHeight || 120;
+}
+
 // Move to row r (then further in dir while rows are gap-only),
 // focusing the first present cell by column preference. Unmounted
-// target rows (virtualised) scroll into view and retry.
+// target rows (virtualised) scroll into view and retry, scrolling
+// further on every retry. If the scan reaches the boundary through
+// gap-only rows (PageDown into a trailing gap stretch), it
+// back-scans for the last present cell that still makes progress
+// past the starting row; with none, focus stays.
 function moveToRow(r, cols, dir, ctx, fromEdge = false) {
-  const { totalRows, current } = ctx;
+  const { totalRows, current, epoch, fromRow, scope } = ctx;
+  const inBounds = (rr) => rr >= 0 && (!totalRows || rr < totalRows);
+
+  // Scan from r in dir. Returns a cell, 'none' (boundary reached
+  // through mounted gap rows), or null (an unmounted row blocks the
+  // scan — caller scrolls further and retries). When scrolling has
+  // carried the mounted window past r, the scan jumps to the
+  // window edge — but only with continuity: the window must overlap
+  // the rows already scanned (scannedEdge), proving nothing between
+  // was skipped. Without that, End pressed before the bottom rows
+  // render would "find" a cell near the old window instead.
+  let scannedEdge = r;
   const search = () => {
-    for (let rr = r; rr >= 0 && (!totalRows || rr < totalRows); rr += dir) {
+    let range = null;
+    for (let rr = r; inBounds(rr); rr += dir) {
       const picked = pickInRow(rr, cols, ctx);
       if (picked && picked !== 'empty') return picked;
-      if (picked === null) return null; // unmounted: caller scrolls/retries
+      if (picked === null) {
+        range ??= mountedRange(scope);
+        if (range) {
+          const span = range.max - range.min + 1;
+          if (dir > 0 && rr < range.min && range.min <= scannedEdge + span + 2) { rr = range.min - dir; continue; }
+          if (dir < 0 && rr > range.max && range.max >= scannedEdge - span - 2) { rr = range.max - dir; continue; }
+        }
+        return null;
+      }
       // gap-only row: keep going in dir
+      scannedEdge = dir > 0 ? Math.max(scannedEdge, rr) : Math.min(scannedEdge, rr);
     }
     return 'none';
   };
+
+  // Back-scan from the boundary against dir, for the nearest
+  // present cell strictly past the starting row. Returns a cell,
+  // 'none' (nothing between the start and the boundary), or null
+  // (unmounted rows still hide part of that stretch).
+  let backScannedEdge = null;
+  const backSearch = () => {
+    if (!totalRows) return 'none';
+    const boundary = dir > 0 ? totalRows - 1 : 0;
+    backScannedEdge ??= boundary;
+    let range = null;
+    for (let rr = boundary; inBounds(rr) && (rr - fromRow) * dir > 0; rr -= dir) {
+      const picked = pickInRow(rr, cols, ctx);
+      if (picked && picked !== 'empty') return picked;
+      if (picked === null) {
+        range ??= mountedRange(scope);
+        if (range) {
+          const span = range.max - range.min + 1;
+          if (dir > 0 && rr > range.max && range.max >= backScannedEdge - span - 2) { rr = range.max + dir; continue; }
+          if (dir < 0 && rr < range.min && range.min <= backScannedEdge + span + 2) { rr = range.min + dir; continue; }
+        }
+        return null;
+      }
+      backScannedEdge = dir > 0 ? Math.min(backScannedEdge, rr) : Math.max(backScannedEdge, rr);
+    }
+    return 'none';
+  };
+
   const found = search();
   if (found && found !== 'none') { focusCell(found); return true; }
-  if (found === 'none') return true; // no present cell that way: stay
-  if (!totalRows && Math.abs(r - Number(current.dataset.kbRow)) > 10 && !fromEdge) return true;
-  const scroller = scrollAncestor(current);
-  if (scroller) {
-    if (fromEdge) scroller.scrollTop = dir > 0 ? 0 : scroller.scrollHeight;
-    else scroller.scrollTop += (r - Number(current.dataset.kbRow)) * (current.offsetHeight || 120);
+  if (found === 'none' && fromEdge) return true; // Home/End already scan inward
+  if (found === 'none') {
+    const back = backSearch();
+    if (back && back !== 'none') { focusCell(back); return true; }
+    if (back === 'none') return true; // trailing gaps, nothing past the start: stay
   }
+  if (!totalRows && Math.abs(r - fromRow) > 10 && !fromEdge) return true;
+
+  const scroller = scrollAncestor(current);
+  const startScrollTop = scroller ? scroller.scrollTop : null;
+  // A dead-end search (trailing gaps, retries exhausted) may have
+  // scrolled the starting cell out of the mounted window, dropping
+  // focus to <body>. Put the user back where they started instead
+  // of stranding them with no focus at all.
+  const restoreStart = () => {
+    if (current.isConnected) { focusCell(current); return; }
+    if (scroller && startScrollTop !== null) scroller.scrollTop = startScrollTop;
+    let t = 0;
+    const again = () => {
+      if (epoch !== kbEpoch) return;
+      const active = document.activeElement;
+      if (active && active !== document.body && active !== current) return;
+      const cell = pickInRow(ctx.fromRow, nearestCols(ctx.fromCol, ctx.totalCols), ctx);
+      if (cell && cell !== 'empty') { focusCell(cell); return; }
+      if (++t < 60) requestAnimationFrame(again);
+    };
+    requestAnimationFrame(again);
+  };
+  const pitch = rowPitch(ctx, scroller);
+  // Each retry scrolls at most ~one viewport: the mounted window
+  // (viewport + overscan) is taller than that, so rows are never
+  // jumped over unscanned, yet a long gap stretch is crossed in a
+  // handful of frames instead of one row per frame.
+  const viewport = scroller?.clientHeight || pitch * 4;
+  const step = Math.max(pitch, Math.min(viewport * 0.9, Math.abs(r - fromRow) * pitch || pitch));
+
+  let phase = found === 'none' ? 'back' : 'forward';
+  if (scroller && phase === 'forward') {
+    if (fromEdge) scroller.scrollTop = dir > 0 ? 0 : scroller.scrollHeight;
+    else {
+      // First jump aims at the target row by true pitch, capped so
+      // a pitch estimate that runs long (variable-height event
+      // rows) cannot leapfrog present rows unscanned; retries
+      // cover the rest.
+      const jump = Math.min(Math.abs(r - fromRow) * pitch, viewport * 2);
+      scroller.scrollTop += dir * jump;
+    }
+  }
+
   let tries = 0;
+  let edgeReached = false;
   const attempt = () => {
-    const picked = search();
+    // MED27: a newer press, or focus landing anywhere else (click,
+    // typing), cancels this retry. Focus on <body> does not: the
+    // starting cell unmounts as the list scrolls away from it.
+    if (epoch !== kbEpoch) return;
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== current) return;
+
+    const picked = phase === 'forward' ? search() : backSearch();
     if (picked && picked !== 'none') { focusCell(picked); return; }
-    if (picked === 'none') return;
-    if (++tries < 30) requestAnimationFrame(attempt);
+    if (picked === 'none') {
+      if (phase === 'forward' && !fromEdge) { phase = 'back'; }
+      else { restoreStart(); return; } // no present cell that way: stay
+    }
+    if (++tries >= 90) { restoreStart(); return; }
+    if (scroller) {
+      // Home/End: stay pinned to the edge until its rows actually
+      // mount (stepping away early would strand the scan mid-list);
+      // once the edge window is in, step inward like any search.
+      if (fromEdge && phase === 'forward' && !edgeReached) {
+        const range = mountedRange(scope);
+        edgeReached = !!range && totalRows
+          && (dir > 0 ? range.min === 0 : range.max === totalRows - 1);
+        if (!edgeReached) {
+          scroller.scrollTop = dir > 0 ? 0 : scroller.scrollHeight;
+          requestAnimationFrame(attempt);
+          return;
+        }
+      }
+      // Scroll further every retry — forward while seeking, back
+      // toward the start while back-scanning the trailing gaps.
+      const scrollDir = phase === 'forward' ? dir : -dir;
+      const before = scroller.scrollTop;
+      scroller.scrollTop += scrollDir * step;
+      if (scroller.scrollTop === before && phase === 'forward' && !fromEdge) {
+        // Pinned at the scroll boundary: everything past here is
+        // mounted (or absent), so one last scan, then back-scan.
+        const last = search();
+        if (last && last !== 'none') { focusCell(last); return; }
+        phase = 'back';
+      }
+    }
+    requestAnimationFrame(attempt);
   };
   requestAnimationFrame(attempt);
   return true;
