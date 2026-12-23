@@ -951,7 +951,7 @@ export default function TradeDetail() {
         onClick={handleBack} 
         data-testid="back-button" 
         aria-label="Back to Journal" 
-        className="fixed top-4 left-4 md:top-6 md:left-6 z-40 flex items-center gap-1.5 text-on-surface-variant/80 hover:text-primary transition-all bg-[#212121]/50 backdrop-blur-md border border-[#424242]/50 px-3 py-1.5 rounded-full shadow-sm hover:bg-[#212121]/80 hover:shadow-md duration-200"
+        className="fixed top-4 left-4 md:top-6 md:left-6 z-40 flex items-center gap-1.5 text-on-surface-variant/80 hover:text-primary transition-all bg-[#212121]/50 backdrop-blur-md border border-[#262626]/50 px-3 py-1.5 rounded-full shadow-sm hover:bg-[#212121]/80 hover:shadow-md duration-200"
       >
         <span className="material-symbols-outlined text-[16px]">arrow_back</span>
         <span className="text-[11px] font-medium tracking-wide uppercase">Back</span>
@@ -971,7 +971,7 @@ export default function TradeDetail() {
         aria-label="Previous day"
         title="Previous day"
         style={{ fontVariationSettings: "'FILL' 0, 'wght' 700" }}
-        className="fixed left-4 md:left-6 top-1/2 -translate-y-1/2 z-40 w-12 h-12 rounded-full bg-[#212121]/50 backdrop-blur-md border border-[#424242]/50 text-white flex items-center justify-center shadow-sm hover:bg-[#212121]/80 hover:shadow-md disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-[#212121]/50 transition-all"
+        className="fixed left-4 md:left-6 top-1/2 -translate-y-1/2 z-40 w-12 h-12 rounded-full bg-[#212121]/50 backdrop-blur-md border border-[#262626]/50 text-white flex items-center justify-center shadow-sm hover:bg-[#212121]/80 hover:shadow-md disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-[#212121]/50 transition-all"
       >
         <span className="material-symbols-outlined text-[26px]">chevron_left</span>
       </button>
@@ -982,7 +982,7 @@ export default function TradeDetail() {
         aria-label="Next day"
         title="Next day"
         style={{ fontVariationSettings: "'FILL' 0, 'wght' 700" }}
-        className="fixed right-4 md:right-6 top-1/2 -translate-y-1/2 z-40 w-12 h-12 rounded-full bg-[#212121]/50 backdrop-blur-md border border-[#424242]/50 text-white flex items-center justify-center shadow-sm hover:bg-[#212121]/80 hover:shadow-md disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-[#212121]/50 transition-all"
+        className="fixed right-4 md:right-6 top-1/2 -translate-y-1/2 z-40 w-12 h-12 rounded-full bg-[#212121]/50 backdrop-blur-md border border-[#262626]/50 text-white flex items-center justify-center shadow-sm hover:bg-[#212121]/80 hover:shadow-md disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-[#212121]/50 transition-all"
       >
         <span className="material-symbols-outlined text-[26px]">chevron_right</span>
       </button>
@@ -1011,7 +1011,7 @@ export default function TradeDetail() {
                   setTimeout(() => dateInputRef.current?.showPicker?.(), 0);
                 }}
               >
-                <span className="font-label-md text-label-md bg-[#000000] text-white font-bold px-2.5 py-1 rounded-md border border-[#424242] hover:bg-[#1a1a1a] transition-colors flex items-center gap-2">
+                <span className="font-label-md text-label-md bg-[#000000] text-white font-bold px-2.5 py-1 rounded-md border border-[#262626] hover:bg-[#1a1a1a] transition-colors flex items-center gap-2">
                   {displayDate}
                   <span className="material-symbols-outlined text-[18px]">calendar_month</span>
                 </span>
@@ -1187,7 +1187,7 @@ export default function TradeDetail() {
               />
             </span>
           ) : (
-            <span key={tag} data-testid="tag-chip" onContextMenu={(e) => openTagMenu(e, tag)} className="flex items-center gap-1 bg-[#000000] text-white font-bold border border-[#424242] px-2 py-0.5 rounded-md text-[12px]">
+            <span key={tag} data-testid="tag-chip" onContextMenu={(e) => openTagMenu(e, tag)} className="flex items-center gap-1 bg-[#000000] text-white font-bold border border-[#262626] px-2 py-0.5 rounded-md text-[12px]">
               {tag}
               <button onClick={() => removeTag(tag)} className="text-white/60 hover:text-white mt-0.5">
                 <span className="material-symbols-outlined text-[12px]">close</span>
@@ -1203,11 +1203,11 @@ export default function TradeDetail() {
             className="bg-transparent border-none p-0 text-[12px] text-white font-bold focus:outline-none focus:ring-0 placeholder-on-surface-variant w-24"
           />
           {tagMenu && tagMenu.weekId === weekId && tagMenu.dayName === dayName && (
-            <div ref={tagMenuRef} data-testid="tag-ctx-menu" className="absolute z-50 bg-black border border-[#424242] rounded-lg p-1.5 flex flex-col gap-1 shadow-lg" style={{ left: tagMenu.x, top: tagMenu.y }}>
+            <div ref={tagMenuRef} data-testid="tag-ctx-menu" className="absolute z-50 bg-black border border-[#262626] rounded-lg p-1.5 flex flex-col gap-1 shadow-lg" style={{ left: tagMenu.x, top: tagMenu.y }}>
               <button
                 onClick={() => startEditTag(tagMenu.tag)}
                 data-testid="tag-ctx-edit"
-                className="text-[12px] font-bold text-white rounded-full px-3 py-1.5 border border-[#424242] hover:bg-[#2f2f2f] text-left"
+                className="text-[12px] font-bold text-white rounded-full px-3 py-1.5 border border-[#262626] hover:bg-[#2f2f2f] text-left"
               >
                 Edit
               </button>
@@ -1281,12 +1281,12 @@ export default function TradeDetail() {
                   onClick={() => setAddOpen((v) => !v)}
                   data-testid="param-add-toggle-btn"
                   title="Add a parameter"
-                  className="w-9 h-9 rounded-full bg-black border border-[#424242] text-white text-[20px] font-bold leading-none flex items-center justify-center hover:bg-[#1a1a1a]"
+                  className="w-9 h-9 rounded-full bg-black border border-[#262626] text-white text-[20px] font-bold leading-none flex items-center justify-center hover:bg-[#1a1a1a]"
                 >
                   +
                 </button>
               </div>
-              <div data-testid="eval-panel" className="w-full rounded-xl border border-[#424242] bg-[#212121] px-4 py-3">
+              <div data-testid="eval-panel" className="w-full rounded-xl border border-[#262626] bg-[#212121] px-4 py-3">
                 <div className="flex items-center justify-between mb-2">
                   <span className="font-bold text-white text-[14px]">Evaluation</span>
                   <span className="flex items-center gap-2">
@@ -1314,7 +1314,7 @@ export default function TradeDetail() {
                             onKeyDown={(e) => { if (e.key === 'Enter') saveEditParameter(); else if (e.key === 'Escape') cancelEditParameter(); }}
                             ref={focusEditName}
                             data-testid="param-edit-name"
-                            className="flex-1 bg-black border border-[#424242] rounded-full px-3 py-1.5 text-[12px] font-bold text-white placeholder:text-white/40 focus:outline-none"
+                            className="flex-1 bg-black border border-[#262626] rounded-full px-3 py-1.5 text-[12px] font-bold text-white placeholder:text-white/40 focus:outline-none"
                           />
                           <input
                             type="number"
@@ -1325,14 +1325,14 @@ export default function TradeDetail() {
                             onKeyDown={(e) => { if (e.key === 'Enter') saveEditParameter(); else if (e.key === 'Escape') cancelEditParameter(); }}
                             data-testid="param-edit-points"
                             title="Points"
-                            className="w-16 bg-black border border-[#424242] rounded-full px-2 py-1.5 text-[12px] font-bold text-white text-center focus:outline-none"
+                            className="w-16 bg-black border border-[#262626] rounded-full px-2 py-1.5 text-[12px] font-bold text-white text-center focus:outline-none"
                           />
                           {/* Scan fix #19: Save with an empty name used
                               to silently do nothing (saveEditParameter
                               early-returns). Disable it while the name
                               is empty instead. */}
                           <button onClick={saveEditParameter} disabled={!editName.trim()} data-testid="param-edit-save" className="bg-white text-black text-[12px] font-bold rounded-full px-3 py-1.5 disabled:opacity-40 disabled:cursor-not-allowed">Save</button>
-                          <button onClick={cancelEditParameter} data-testid="param-edit-cancel" className="bg-black text-white/60 border border-[#424242] text-[12px] font-bold rounded-full px-3 py-1.5">Cancel</button>
+                          <button onClick={cancelEditParameter} data-testid="param-edit-cancel" className="bg-black text-white/60 border border-[#262626] text-[12px] font-bold rounded-full px-3 py-1.5">Cancel</button>
                         </div>
                       );
                     }
@@ -1351,25 +1351,25 @@ export default function TradeDetail() {
                               onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }}
                               data-testid={`param-points-${param.id}`}
                               title="Points for this parameter"
-                              className="w-12 bg-black border border-[#424242] rounded-full px-2 py-1 text-[11px] font-bold text-white text-center focus:outline-none"
+                              className="w-12 bg-black border border-[#262626] rounded-full px-2 py-1 text-[11px] font-bold text-white text-center focus:outline-none"
                             />
                             <span className="text-[11px] text-white/50">pts</span>
                           </span>
                           <button
                             onClick={() => setRuleScore(param.id, 1)}
-                            className={`text-[11px] font-bold rounded-full px-2 py-1 border ${v === 1 ? 'bg-white text-black border-white' : 'bg-black text-white/60 border-[#424242]'}`}
+                            className={`text-[11px] font-bold rounded-full px-2 py-1 border ${v === 1 ? 'bg-white text-black border-white' : 'bg-black text-white/60 border-[#262626]'}`}
                           >
                             Followed +{param.points}
                           </button>
                           <button
                             onClick={() => setRuleScore(param.id, -1)}
-                            className={`text-[11px] font-bold rounded-full px-2 py-1 border ${v === -1 ? 'bg-white text-black border-white' : 'bg-black text-white/60 border-[#424242]'}`}
+                            className={`text-[11px] font-bold rounded-full px-2 py-1 border ${v === -1 ? 'bg-white text-black border-white' : 'bg-black text-white/60 border-[#262626]'}`}
                           >
                             Broke −{param.points}
                           </button>
                           <button
                             onClick={() => setRuleScore(param.id, 0)}
-                            className={`text-[11px] font-bold rounded-full px-2 py-1 border ${v === 0 ? 'bg-white text-black border-white' : 'bg-black text-white/60 border-[#424242]'}`}
+                            className={`text-[11px] font-bold rounded-full px-2 py-1 border ${v === 0 ? 'bg-white text-black border-white' : 'bg-black text-white/60 border-[#262626]'}`}
                           >
                             N/A
                           </button>
@@ -1388,7 +1388,7 @@ export default function TradeDetail() {
                     onChange={(e) => setNewParamName(e.target.value)}
                     onKeyDown={(e) => { if (e.key === 'Enter') addCurrentParameter(); }}
                     data-testid="param-add-name"
-                    className="flex-1 bg-black border border-[#424242] rounded-full px-3 py-1.5 text-[12px] font-bold text-white placeholder:text-white/40 focus:outline-none"
+                    className="flex-1 bg-black border border-[#262626] rounded-full px-3 py-1.5 text-[12px] font-bold text-white placeholder:text-white/40 focus:outline-none"
                   />
                   <input
                     type="number"
@@ -1398,7 +1398,7 @@ export default function TradeDetail() {
                     onChange={(e) => setNewParamPoints(e.target.value)}
                     data-testid="param-add-points"
                     title="Points"
-                    className="w-16 bg-black border border-[#424242] rounded-full px-2 py-1.5 text-[12px] font-bold text-white text-center focus:outline-none"
+                    className="w-16 bg-black border border-[#262626] rounded-full px-2 py-1.5 text-[12px] font-bold text-white text-center focus:outline-none"
                   />
                   {/* Scan fix #19: same as Save — Add with an empty name
                       used to silently do nothing. Disable it instead. */}
@@ -1409,18 +1409,18 @@ export default function TradeDetail() {
               </div>
               {/* Right-click menu — Edit / Delete for one parameter */}
               {ctxMenu && (
-                <div ref={ctxMenuRef} data-testid="param-ctx-menu" className="absolute z-50 bg-black border border-[#424242] rounded-lg p-1.5 flex flex-col gap-1 shadow-lg" style={{ left: ctxMenu.x, top: ctxMenu.y }}>
+                <div ref={ctxMenuRef} data-testid="param-ctx-menu" className="absolute z-50 bg-black border border-[#262626] rounded-lg p-1.5 flex flex-col gap-1 shadow-lg" style={{ left: ctxMenu.x, top: ctxMenu.y }}>
                   <button
                     onClick={() => { const p = evalParams.find((q) => q.id === ctxMenu.paramId); if (p) startEditParameter(p); }}
                     data-testid="param-ctx-edit"
-                    className="text-[12px] font-bold text-white rounded-full px-3 py-1.5 border border-[#424242] hover:bg-[#2f2f2f] text-left"
+                    className="text-[12px] font-bold text-white rounded-full px-3 py-1.5 border border-[#262626] hover:bg-[#2f2f2f] text-left"
                   >
                     Edit
                   </button>
                   <button
                     onClick={() => { deleteParameter(ctxMenu.paramId); setCtxMenu(null); }}
                     data-testid="param-ctx-delete"
-                    className="text-[12px] font-bold text-white rounded-full px-3 py-1.5 border border-[#424242] hover:bg-[#2f2f2f] text-left"
+                    className="text-[12px] font-bold text-white rounded-full px-3 py-1.5 border border-[#262626] hover:bg-[#2f2f2f] text-left"
                   >
                     Delete
                   </button>

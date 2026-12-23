@@ -1433,3 +1433,9 @@ lazy/memo, download picker-first, nav guard exact, stale thumb,
 PageDown back-scan, retry epoch, panel scroll. Deferred: 13,14,
 15,35 perf, event thumb tier, detail split. vitest 148/148,
 round-8 specs 6/6+9/9, targeted rerun green.
+
+## Aesthetic: hairlines + remarks partitions + footer (2026-12-23)
+#424242 -> #262626 everywhere (87 places, core theme unchanged),
+remarks cells (journal + All-years) bottom hairline partitioning
+per week, quiet journal footer (index · year/All years · weeks),
+hidden in Groups/Events. Screenshot-approved first. vitest 148/148.

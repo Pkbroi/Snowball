@@ -151,7 +151,7 @@ const EventCell = memo(function EventCell({
       data-cell-key={key}
       data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex}
       tabIndex={0}
-      className={`relative shrink-0 border border-[#424242] bg-black overflow-hidden outline-none ${matches ? 'ring-2 ring-[#2962ff] z-10' : ''} ${isDragOver ? 'ring-2 ring-[#2962ff] z-10' : ''} ${isSelected ? 'ring-2 ring-[#2962ff] z-10' : ''}`}
+      className={`relative shrink-0 border border-[#262626] bg-black overflow-hidden outline-none ${matches ? 'ring-2 ring-[#2962ff] z-10' : ''} ${isDragOver ? 'ring-2 ring-[#2962ff] z-10' : ''} ${isSelected ? 'ring-2 ring-[#2962ff] z-10' : ''}`}
       style={{ width: colW }}
       onClick={(e) => handlers.cellClick(e, rowId, colId, cell)}
       onDoubleClick={() => handlers.cellDoubleClick(rowId, colId, cell)}
@@ -828,7 +828,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   return (
     <div
       data-testid="event-grid"
-      className="bg-[#212121] border border-[#424242] rounded-xl shadow-sm flex flex-col"
+      className="bg-[#212121] border border-[#262626] rounded-xl shadow-sm flex flex-col"
       data-kb-scope
       data-kb-rows={grid?.rows.length ?? 0}
       data-kb-cols={grid?.cols.length ?? 0}
@@ -838,7 +838,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       // the grid itself keeps CSS zoom (resize math divides by it).
       style={{ '--tz': zoom || 1, width: 'calc(100% * var(--tz))', minWidth: 'calc(1481px * var(--tz))' }}
     >
-      <div className="flex items-center gap-[calc(12px*var(--tz))] px-[calc(16px*var(--tz))] py-[calc(12px*var(--tz))] border-b border-[#424242] flex-wrap">
+      <div className="flex items-center gap-[calc(12px*var(--tz))] px-[calc(16px*var(--tz))] py-[calc(12px*var(--tz))] border-b border-[#262626] flex-wrap">
         <span className="font-bold text-white text-[calc(15px*var(--tz))]">{event.name}</span>
         <span className="text-white/50 text-[calc(12px*var(--tz))] font-bold">{event.index}</span>
         <span className="text-white/50 text-[calc(12px*var(--tz))]">
@@ -857,7 +857,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
           aria-label={locked ? 'Unlock row/column adjustments' : 'Lock row/column adjustments'}
           aria-pressed={locked}
           onClick={toggleLock}
-          className={`flex items-center justify-center w-9 h-9 rounded-full border transition-colors ${locked ? 'bg-white text-black border-white' : 'bg-black text-white border-[#424242] hover:bg-[#2f2f2f]'}`}
+          className={`flex items-center justify-center w-9 h-9 rounded-full border transition-colors ${locked ? 'bg-white text-black border-white' : 'bg-black text-white border-[#262626] hover:bg-[#2f2f2f]'}`}
         >
           <span className="material-symbols-outlined text-[20px]">{locked ? 'lock' : 'lock_open'}</span>
         </button>
@@ -911,7 +911,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
           <div className="fixed inset-0 z-40" onClick={() => setMenu(null)} onContextMenu={(e) => { e.preventDefault(); setMenu(null); }} onWheel={() => setMenu(null)} />
           <div
             data-testid="ev-ctx-menu"
-            className="fixed z-50 rounded-lg border border-[#424242] bg-black px-1.5 py-1 shadow-2xl"
+            className="fixed z-50 rounded-lg border border-[#262626] bg-black px-1.5 py-1 shadow-2xl"
             style={{ left: menu.x, top: menu.y }}
           >
             <button
@@ -919,40 +919,40 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
               disabled={locked}
               title={locked ? 'Locked — unlock to adjust rows/columns' : undefined}
               onClick={() => addColumn('left')}
-              className="flex w-full items-center rounded-full border border-[#424242] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+              className="flex w-full items-center rounded-full border border-[#262626] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
               style={{ fontSize: '14px' }}
             >
               Add column left
             </button>
-            <div className="mx-2 h-px bg-[#424242]" />
+            <div className="mx-2 h-px bg-[#262626]" />
             <button
               data-testid="ev-ctx-add-right"
               disabled={locked}
               title={locked ? 'Locked — unlock to adjust rows/columns' : undefined}
               onClick={() => addColumn('right')}
-              className="flex w-full items-center rounded-full border border-[#424242] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+              className="flex w-full items-center rounded-full border border-[#262626] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
               style={{ fontSize: '14px' }}
             >
               Add column right
             </button>
-            <div className="mx-2 h-px bg-[#424242]" />
+            <div className="mx-2 h-px bg-[#262626]" />
             <button
               data-testid="ev-ctx-del-col"
               disabled={locked || (grid?.cols.length ?? 0) <= 1}
               title={locked ? 'Locked — unlock to adjust rows/columns' : (grid?.cols.length ?? 0) <= 1 ? 'Cannot delete the last column' : undefined}
               onClick={() => deleteColumn()}
-              className="flex w-full items-center rounded-full border border-[#424242] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+              className="flex w-full items-center rounded-full border border-[#262626] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
               style={{ fontSize: '14px' }}
             >
               Delete column
             </button>
-            <div className="mx-2 h-px bg-[#424242]" />
+            <div className="mx-2 h-px bg-[#262626]" />
             <button
               data-testid="ev-ctx-del-row"
               disabled={locked || (grid?.rows.length ?? 0) <= 1}
               title={locked ? 'Locked — unlock to adjust rows/columns' : (grid?.rows.length ?? 0) <= 1 ? 'Cannot delete the last row' : undefined}
               onClick={() => deleteRow()}
-              className="flex w-full items-center rounded-full border border-[#424242] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+              className="flex w-full items-center rounded-full border border-[#262626] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
               style={{ fontSize: '14px' }}
             >
               Delete row

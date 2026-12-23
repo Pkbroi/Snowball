@@ -192,12 +192,12 @@ function RemarksModal({ trade, onClose }) {
           </div>
           <button
             onClick={onClose}
-            className="flex items-center justify-center w-8 h-8 rounded-full bg-[#212121] border border-[#424242] text-on-surface hover:bg-surface-bright transition-colors shrink-0"
+            className="flex items-center justify-center w-8 h-8 rounded-full bg-[#212121] border border-[#262626] text-on-surface hover:bg-surface-bright transition-colors shrink-0"
           >
             <span className="material-symbols-outlined text-[18px]">close</span>
           </button>
         </div>
-        <div className="border-t border-[#424242] mx-xl shrink-0" />
+        <div className="border-t border-[#262626] mx-xl shrink-0" />
 
         {/* Rich editor */}
         <div className="flex-1 overflow-y-auto p-4 custom-scrollbar">
@@ -216,7 +216,7 @@ function RemarksModal({ trade, onClose }) {
 const OutcomeBadge = memo(function OutcomeBadge({ outcome }) {
   if (!outcome) return null;
   return (
-    <div className={`absolute top-[calc(4px*var(--tz))] right-[calc(4px*var(--tz))] backdrop-blur-sm px-[calc(4px*var(--tz))] rounded text-[calc(9px*var(--tz))] font-label-md border border-[#424242]/50 z-10 ${
+    <div className={`absolute top-[calc(4px*var(--tz))] right-[calc(4px*var(--tz))] backdrop-blur-sm px-[calc(4px*var(--tz))] rounded text-[calc(9px*var(--tz))] font-label-md border border-[#262626]/50 z-10 ${
       outcome === 'W' ? 'bg-[#2f2f2f]/90 text-white' : 'bg-[#2f2f2f]/90 text-white'
     }`}>
       {outcome}
@@ -403,7 +403,7 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
         data-testid={`day-gap-${weekId}-${day.day}`}
         data-kb-gap data-kb-row={rowIndex} data-kb-col={colIndex}
         aria-hidden="true"
-        className="relative border-r border-[#424242] overflow-hidden aspect-[1916/1000]"
+        className="relative border-r border-[#262626] overflow-hidden aspect-[1916/1000]"
       />
     );
   }
@@ -413,7 +413,7 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
       <div
         ref={cellRef}
         tabIndex={0}
-        className={`relative border-r border-[#424242] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer focus:ring-1 focus:ring-inset focus:ring-outline transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
+        className={`relative border-r border-[#262626] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer focus:ring-1 focus:ring-inset focus:ring-outline transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
         data-testid={`day-cell-${weekId}-${day.day}`} data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex}
         onDoubleClick={goToDetail}
         onMouseEnter={handleMouseEnter}
@@ -460,7 +460,7 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
     <div
       ref={cellRef}
       tabIndex={0}
-      className={`relative border-r border-[#424242] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer focus:ring-1 focus:ring-inset focus:ring-outline transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
+      className={`relative border-r border-[#262626] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer focus:ring-1 focus:ring-inset focus:ring-outline transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
       data-testid={`day-cell-${weekId}-${day.day}`} data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex}
       onDoubleClick={goToDetail}
       onMouseEnter={handleMouseEnter}
@@ -648,7 +648,7 @@ const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWe
 
       {/* ── Remarks — click to expand ── */}
       <div 
-        className={`p-[calc(12px*var(--tz))] flex items-start relative group/rem cursor-pointer hover:bg-surface-bright transition-colors ${remarksMatch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
+        className={`p-[calc(12px*var(--tz))] flex items-start relative group/rem cursor-pointer hover:bg-surface-bright transition-colors border-b border-[#262626] ${remarksMatch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
         data-testid={`remarks-cell-${trade.id}`}
         onClick={() => onOpenRemarks(trade)}
         title="Click to add or edit remarks"
@@ -824,7 +824,7 @@ function SettingsModal({ onClose }) {
       {/* Panel: top-right corner, just under the 48px header, above the Remarks column. */}
       <div
         data-testid="settings-panel"
-        className="absolute top-[60px] right-4 w-[380px] max-h-[calc(100vh-76px)] overflow-y-auto bg-black border border-[#424242] rounded-xl shadow-2xl flex flex-col p-4 gap-3"
+        className="absolute top-[60px] right-4 w-[380px] max-h-[calc(100vh-76px)] overflow-y-auto bg-black border border-[#262626] rounded-xl shadow-2xl flex flex-col p-4 gap-3"
       >
         {/* Header */}
         <div className="flex items-center justify-between">
@@ -832,12 +832,12 @@ function SettingsModal({ onClose }) {
           <button
             onClick={() => { if (!isBusy) onClose(); }}
             disabled={isBusy}
-            className="w-7 h-7 flex items-center justify-center rounded-full bg-black border border-[#424242] text-white hover:bg-[#1a1a1a] disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+            className="w-7 h-7 flex items-center justify-center rounded-full bg-black border border-[#262626] text-white hover:bg-[#1a1a1a] disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
           >
             <span className="material-symbols-outlined text-[16px]">close</span>
           </button>
         </div>
-        <div className="border-t border-[#424242]" />
+        <div className="border-t border-[#262626]" />
 
         {/* ── Progress panel (shown while exporting, importing, wiping or deleting) ── */}
         {isBusy && (
@@ -889,7 +889,7 @@ function SettingsModal({ onClose }) {
               <button
                 data-testid="format-confirm-cancel"
                 onClick={() => setConfirm(null)}
-                className="flex-1 py-2 bg-black hover:bg-[#1a1a1a] border border-[#424242] rounded-lg text-white font-bold flex items-center justify-center transition-colors"
+                className="flex-1 py-2 bg-black hover:bg-[#1a1a1a] border border-[#262626] rounded-lg text-white font-bold flex items-center justify-center transition-colors"
               >
                 Cancel
               </button>
@@ -915,14 +915,14 @@ function SettingsModal({ onClose }) {
               </p>
               <button
                 onClick={handleExport}
-                className="w-full py-2 bg-black hover:bg-[#1a1a1a] border border-[#424242] rounded-lg text-white font-bold flex items-center justify-center gap-2 transition-colors"
+                className="w-full py-2 bg-black hover:bg-[#1a1a1a] border border-[#262626] rounded-lg text-white font-bold flex items-center justify-center gap-2 transition-colors"
               >
                 <span className="material-symbols-outlined text-[18px]">download</span>
                 Export as JSON
               </button>
             </div>
 
-            <div className="border-t border-[#424242]" />
+            <div className="border-t border-[#262626]" />
 
             {/* Import */}
             <div>
@@ -936,14 +936,14 @@ function SettingsModal({ onClose }) {
               <input type="file" ref={fileInputRef} accept=".json" className="hidden" onChange={handleImport} />
               <button
                 onClick={() => fileInputRef.current?.click()}
-                className="w-full py-2 bg-black hover:bg-[#1a1a1a] border border-[#424242] rounded-lg text-white font-bold flex items-center justify-center gap-2 transition-colors"
+                className="w-full py-2 bg-black hover:bg-[#1a1a1a] border border-[#262626] rounded-lg text-white font-bold flex items-center justify-center gap-2 transition-colors"
               >
                 <span className="material-symbols-outlined text-[18px]">upload</span>
                 Import JSON Backup
               </button>
             </div>
 
-            <div className="border-t border-[#424242]" />
+            <div className="border-t border-[#262626]" />
 
             {/* Format */}
             <div>
@@ -952,7 +952,7 @@ function SettingsModal({ onClose }) {
                 <button
                   data-testid="format-wipe-btn"
                   onClick={() => setConfirm('wipe')}
-                  className="w-full py-1.5 px-3 bg-black hover:bg-[#1a1a1a] border border-[#424242] rounded-lg text-white font-bold flex items-center gap-2 transition-colors text-left"
+                  className="w-full py-1.5 px-3 bg-black hover:bg-[#1a1a1a] border border-[#262626] rounded-lg text-white font-bold flex items-center gap-2 transition-colors text-left"
                 >
                   <span className="material-symbols-outlined text-[18px] text-[#dc2626]">warning</span>
                   <span className="flex flex-col items-start leading-tight">
@@ -963,7 +963,7 @@ function SettingsModal({ onClose }) {
                 <button
                   data-testid="format-delete-dataset-btn"
                   onClick={() => setConfirm('deleteDataset')}
-                  className="w-full py-1.5 px-3 bg-black hover:bg-[#1a1a1a] border border-[#424242] rounded-lg text-white font-bold flex items-center gap-2 transition-colors text-left"
+                  className="w-full py-1.5 px-3 bg-black hover:bg-[#1a1a1a] border border-[#262626] rounded-lg text-white font-bold flex items-center gap-2 transition-colors text-left"
                 >
                   <span className="material-symbols-outlined text-[18px] text-[#dc2626]">warning</span>
                   <span className="flex flex-col items-start leading-tight">
@@ -974,7 +974,7 @@ function SettingsModal({ onClose }) {
                 <button
                   data-testid="format-delete-btn"
                   onClick={() => setConfirm('delete')}
-                  className="w-full py-1.5 px-3 bg-black hover:bg-[#1a1a1a] border border-[#424242] rounded-lg text-white font-bold flex items-center gap-2 transition-colors text-left"
+                  className="w-full py-1.5 px-3 bg-black hover:bg-[#1a1a1a] border border-[#262626] rounded-lg text-white font-bold flex items-center gap-2 transition-colors text-left"
                 >
                   <span className="material-symbols-outlined text-[18px] text-[#dc2626]">warning</span>
                   <span className="flex flex-col items-start leading-tight">
@@ -1127,7 +1127,7 @@ function AddDatasetModal({ onClose, onCreated }) {
 
   return (
     <div className="fixed inset-0 z-[60] bg-black/50 flex items-center justify-center p-4" onClick={(e) => { if (e.target === e.currentTarget && !saving) onClose(); }}>
-      <form onSubmit={handleSubmit} className="bg-surface-container-high border border-[#424242] rounded-xl p-6 w-[340px] shadow-2xl flex flex-col gap-4 animate-expand">
+      <form onSubmit={handleSubmit} className="bg-surface-container-high border border-[#262626] rounded-xl p-6 w-[340px] shadow-2xl flex flex-col gap-4 animate-expand">
         <div className="flex justify-between items-center">
           <h2 className="font-headline-sm text-on-surface font-bold">Add index / year</h2>
           <button type="button" onClick={onClose} disabled={saving} className="bg-black text-white hover:bg-[#1a1a1a] transition-colors p-1.5 rounded-full disabled:opacity-30">
@@ -1146,7 +1146,7 @@ function AddDatasetModal({ onClose, onCreated }) {
             onChange={(e) => setIndexName(e.target.value)}
             placeholder="e.g. Bank Nifty"
             autoFocus
-            className="w-full bg-[#2f2f2f] rounded-full border border-[#424242] px-4 py-2 text-on-surface placeholder:text-on-surface-variant focus:outline-none focus:ring-2 focus:ring-primary text-[13px]"
+            className="w-full bg-[#2f2f2f] rounded-full border border-[#262626] px-4 py-2 text-on-surface placeholder:text-on-surface-variant focus:outline-none focus:ring-2 focus:ring-primary text-[13px]"
           />
           <datalist id="dataset-index-list">
             {existingIndexes.map((idx) => <option key={idx} value={idx} />)}
@@ -1161,7 +1161,7 @@ function AddDatasetModal({ onClose, onCreated }) {
             max={2100}
             value={year}
             onChange={(e) => setYear(e.target.value)}
-            className="w-full bg-[#2f2f2f] rounded-full border border-[#424242] px-4 py-2 text-on-surface focus:outline-none focus:ring-2 focus:ring-primary text-[13px]"
+            className="w-full bg-[#2f2f2f] rounded-full border border-[#262626] px-4 py-2 text-on-surface focus:outline-none focus:ring-2 focus:ring-primary text-[13px]"
           />
         </label>
         {error && <p className="text-error text-[13px]" data-testid="add-dataset-error">{error}</p>}
@@ -1211,7 +1211,7 @@ function GroupDayCell({ week, day, onOpen, evaluation = false, rowIndex = 0, col
       data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex} tabIndex={0}
       onClick={(e) => e.currentTarget.focus()}
       onDoubleClick={() => onOpen(week, day)}
-      className="relative border border-[#424242] rounded overflow-hidden aspect-[1916/1000] cursor-pointer bg-black hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] transition-shadow"
+      className="relative border border-[#262626] rounded overflow-hidden aspect-[1916/1000] cursor-pointer bg-black hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] transition-shadow"
       title="Double-click to open"
       style={{ perspective: '900px' }}
     >
@@ -1386,7 +1386,7 @@ function CrossYearView({ testid, scrollId, title, subtitle, totalText, emptyText
       onKeyDown={(e) => {
         if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(e.key)) cancelRestore();
       }}
-      className="bg-[#212121] border border-[#424242] rounded-xl shadow-sm flex flex-col h-full min-h-0"
+      className="bg-[#212121] border border-[#262626] rounded-xl shadow-sm flex flex-col h-full min-h-0"
       // Zoom (2026-12-12): --tz was never set on this panel, so the
       // zoom buttons changed nothing in Groups. Same true-zoom width
       // as the normal table; inner sizes scale via calc(* var(--tz)).
@@ -1398,7 +1398,7 @@ function CrossYearView({ testid, scrollId, title, subtitle, totalText, emptyText
       // not the stale copied 1481px.
       style={{ '--tz': zoom, width: 'calc(100% * var(--tz))', minWidth: 'calc(1189px * var(--tz))', height: '100%' }}
     >
-      <div className="flex items-center gap-[calc(12px*var(--tz))] px-[calc(16px*var(--tz))] py-[calc(12px*var(--tz))] border-b border-[#424242] flex-wrap shrink-0">
+      <div className="flex items-center gap-[calc(12px*var(--tz))] px-[calc(16px*var(--tz))] py-[calc(12px*var(--tz))] border-b border-[#262626] flex-wrap shrink-0">
         <span className="font-bold text-white text-[calc(15px*var(--tz))]">{title}</span>
         {subtitle && <span className="text-white/50 text-[calc(12px*var(--tz))] font-bold">{subtitle}</span>}
         <span className="text-white/50 text-[calc(12px*var(--tz))]">{totalText}</span>
@@ -1446,7 +1446,7 @@ function CrossYearView({ testid, scrollId, title, subtitle, totalText, emptyText
             const remarksText = week.days?.find((d) => d.remarks)?.remarks;
             const remOnly = !!remarksText && !week.days.some((d) => d.matched !== false);
             return (
-              <div key={`${week.datasetId}|${week.weekId}`} className="border-b border-[#424242] px-[calc(16px*var(--tz))] py-[calc(12px*var(--tz))]">
+              <div key={`${week.datasetId}|${week.weekId}`} className="border-b border-[#262626] px-[calc(16px*var(--tz))] py-[calc(12px*var(--tz))]">
                 <div className="font-bold text-white text-[calc(13px*var(--tz))] mb-[calc(8px*var(--tz))]">
                   {datasetLabel(week.dataset)}{week.label ? ` — ${week.label}` : ''}
                 </div>
@@ -1512,7 +1512,7 @@ function AllYearDayCell({ week, day, onOpen, matchesSearch = false, searchActive
         data-testid={`all-day-gap-${week.datasetId}-${week.weekId}-${day.day}`}
         data-kb-gap data-kb-row={rowIndex} data-kb-col={colIndex}
         aria-hidden="true"
-        className="relative border-r border-[#424242] overflow-hidden aspect-[1916/1000]"
+        className="relative border-r border-[#262626] overflow-hidden aspect-[1916/1000]"
       />
     );
   }
@@ -1523,7 +1523,7 @@ function AllYearDayCell({ week, day, onOpen, matchesSearch = false, searchActive
       onClick={(e) => e.currentTarget.focus()}
       onDoubleClick={() => onOpen(week, day)}
       title="Double-click to open"
-      className={`relative border-r border-[#424242] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
+      className={`relative border-r border-[#262626] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
       style={{ perspective: '900px' }}
     >
       <div className="absolute inset-[calc(4px*var(--tz))]" style={{ transformStyle: 'preserve-3d', transform: evaluation ? 'rotateY(180deg)' : 'rotateY(0deg)', transition: 'transform 0.6s ease' }}>
@@ -1576,7 +1576,7 @@ const AllYearRow = memo(function AllYearRow({ week, gridCols, parsedQuery, onOpe
         />
       ))}
       <div
-        className={`p-[calc(12px*var(--tz))] flex items-start relative group/rem cursor-pointer hover:bg-surface-bright transition-colors ${remarksMatch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
+        className={`p-[calc(12px*var(--tz))] flex items-start relative group/rem cursor-pointer hover:bg-surface-bright transition-colors border-b border-[#262626] ${remarksMatch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
         data-testid={`all-remarks-cell-${week.datasetId}-${week.weekId}`}
         onClick={() => onOpenRemarks(week)}
         title="Click to add or edit remarks"
@@ -1620,7 +1620,7 @@ function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDa
           <div data-testid="dataset-menu-backdrop" className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
           <div
             data-testid="dataset-menu"
-            className="absolute left-0 top-[calc(100%+8px)] z-50 w-[300px] max-h-[70vh] overflow-y-auto custom-scrollbar rounded-lg border border-[#424242] bg-[#212121] shadow-2xl py-2 px-1"
+            className="absolute left-0 top-[calc(100%+8px)] z-50 w-[300px] max-h-[70vh] overflow-y-auto custom-scrollbar rounded-lg border border-[#262626] bg-[#212121] shadow-2xl py-2 px-1"
           >
             <div className="text-[11px] font-bold tracking-wider text-white/50 px-2 pt-1 pb-2">INDICES</div>
             {indices.map((idx) => {
@@ -1698,7 +1698,7 @@ function NewEventModal({ onClose, onCreated }) {
 
   return (
     <div className="fixed inset-0 z-[60] bg-black/50 flex items-center justify-center p-4" onClick={(e) => { if (e.target === e.currentTarget && !saving) onClose(); }}>
-      <form onSubmit={handleSubmit} className="bg-surface-container-high border border-[#424242] rounded-xl p-6 w-[340px] shadow-2xl flex flex-col gap-4 animate-expand">
+      <form onSubmit={handleSubmit} className="bg-surface-container-high border border-[#262626] rounded-xl p-6 w-[340px] shadow-2xl flex flex-col gap-4 animate-expand">
         <div className="flex justify-between items-center">
           <h2 className="font-headline-sm text-on-surface font-bold">New event</h2>
           <button type="button" onClick={onClose} disabled={saving} className="bg-black text-white hover:bg-[#1a1a1a] transition-colors p-1.5 rounded-full disabled:opacity-30">
@@ -1716,7 +1716,7 @@ function NewEventModal({ onClose, onCreated }) {
             onChange={(e) => setEventName(e.target.value)}
             placeholder="e.g. Budget Day 2026"
             autoFocus
-            className="w-full bg-[#2f2f2f] rounded-full border border-[#424242] px-4 py-2 text-on-surface placeholder:text-on-surface-variant focus:outline-none focus:ring-2 focus:ring-primary text-[13px]"
+            className="w-full bg-[#2f2f2f] rounded-full border border-[#262626] px-4 py-2 text-on-surface placeholder:text-on-surface-variant focus:outline-none focus:ring-2 focus:ring-primary text-[13px]"
           />
         </label>
         <label className="flex flex-col gap-1.5">
@@ -1727,7 +1727,7 @@ function NewEventModal({ onClose, onCreated }) {
             value={indexName}
             onChange={(e) => setIndexName(e.target.value)}
             placeholder="e.g. Nifty 50"
-            className="w-full bg-[#2f2f2f] rounded-full border border-[#424242] px-4 py-2 text-on-surface placeholder:text-on-surface-variant focus:outline-none focus:ring-2 focus:ring-primary text-[13px]"
+            className="w-full bg-[#2f2f2f] rounded-full border border-[#262626] px-4 py-2 text-on-surface placeholder:text-on-surface-variant focus:outline-none focus:ring-2 focus:ring-primary text-[13px]"
           />
           <datalist id="new-event-index-list">
             {existingIndexes.map((idx) => <option key={idx} value={idx} />)}
@@ -1757,7 +1757,7 @@ function EventSettingsPanel({ event, onClose, onRenamed, onDeleted }) {
   const [confirming, setConfirming] = useState(false);
   const [saving, setSaving] = useState(false);
   return (
-    <div data-testid="event-settings" className="fixed right-4 top-[60px] z-50 w-[320px] rounded-lg border border-[#424242] bg-black shadow-2xl p-4 flex flex-col gap-3">
+    <div data-testid="event-settings" className="fixed right-4 top-[60px] z-50 w-[320px] rounded-lg border border-[#262626] bg-black shadow-2xl p-4 flex flex-col gap-3">
       <div className="flex justify-between items-center">
         <span className="font-bold text-white text-[14px]">Event settings</span>
         <button onClick={onClose} aria-label="Close settings" className="w-7 h-7 flex items-center justify-center rounded-full text-white/60 hover:text-white hover:bg-[#2f2f2f] transition-colors">
@@ -1770,7 +1770,7 @@ function EventSettingsPanel({ event, onClose, onRenamed, onDeleted }) {
           data-testid="event-rename-input"
           value={name}
           onChange={(e) => setName(e.target.value)}
-          className="w-full bg-[#212121] border border-[#424242] rounded px-2 py-1.5 text-[13px] font-bold text-white focus:outline-none focus:border-white"
+          className="w-full bg-[#212121] border border-[#262626] rounded px-2 py-1.5 text-[13px] font-bold text-white focus:outline-none focus:border-white"
         />
       </label>
       <button
@@ -1809,7 +1809,7 @@ function EventSettingsPanel({ event, onClose, onRenamed, onDeleted }) {
             </button>
             <button
               onClick={() => setConfirming(false)}
-              className="flex-1 bg-black border border-[#424242] text-white font-bold rounded-full py-2 hover:bg-[#1a1a1a] transition-colors"
+              className="flex-1 bg-black border border-[#262626] text-white font-bold rounded-full py-2 hover:bg-[#1a1a1a] transition-colors"
             >
               Cancel
             </button>
@@ -2906,22 +2906,22 @@ export default function WeeklyJournal() {
         <div
           ref={weekCtxMenuRef}
           data-testid="week-ctx-menu"
-          className="fixed z-50 rounded-lg border border-[#424242] bg-black px-1.5 py-1 shadow-2xl"
+          className="fixed z-50 rounded-lg border border-[#262626] bg-black px-1.5 py-1 shadow-2xl"
           style={{ left: weekCtxMenu.x, top: weekCtxMenu.y }}
         >
           <button
             data-testid="ctx-add-above"
             onClick={() => { insertRow(weekCtxMenu.weekId, 'above'); setWeekCtxMenu(null); }}
-            className="flex w-full items-center rounded-full border border-[#424242] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors"
+            className="flex w-full items-center rounded-full border border-[#262626] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors"
             style={{ fontSize: '14px' }}
           >
             Add above
           </button>
-          <div className="mx-2 h-px bg-[#424242]" />
+          <div className="mx-2 h-px bg-[#262626]" />
           <button
             data-testid="ctx-add-below"
             onClick={() => { insertRow(weekCtxMenu.weekId, 'below'); setWeekCtxMenu(null); }}
-            className="flex w-full items-center rounded-full border border-[#424242] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors"
+            className="flex w-full items-center rounded-full border border-[#262626] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors"
             style={{ fontSize: '14px' }}
           >
             Add below
@@ -2933,7 +2933,7 @@ export default function WeeklyJournal() {
         <main className="flex-1 flex flex-col h-full bg-black relative overflow-hidden">
 
           {/* Top App Bar */}
-          <header className="bg-[#212121] border-b border-[#424242] flex items-center w-full px-md md:px-lg h-12 shrink-0 z-30 gap-4">
+          <header className="bg-[#212121] border-b border-[#262626] flex items-center w-full px-md md:px-lg h-12 shrink-0 z-30 gap-4">
             {/* Left: title + search */}
             <div className="flex items-center gap-4 flex-1 min-w-0">
               <span className="font-headline-lg text-headline-lg font-bold text-primary shrink-0">Snowball</span>
@@ -2962,7 +2962,7 @@ export default function WeeklyJournal() {
                   </button>
                 )}
                 {acOpen && acToken && (
-                  <div data-testid="search-autocomplete" className="absolute left-0 top-[calc(100%+6px)] z-50 w-full rounded-lg border border-[#424242] bg-black shadow-2xl py-1 overflow-hidden">
+                  <div data-testid="search-autocomplete" className="absolute left-0 top-[calc(100%+6px)] z-50 w-full rounded-lg border border-[#262626] bg-black shadow-2xl py-1 overflow-hidden">
                     {acToken.items.map((item, i) => (
                       <button
                         key={item.name}
@@ -3077,7 +3077,7 @@ export default function WeeklyJournal() {
                   <div className="fixed inset-0 z-40" onClick={() => setGroupsOpen(false)} />
                   <div
                     data-testid="groups-menu"
-                    className="absolute right-0 top-[calc(100%+8px)] z-50 w-[320px] rounded-lg border border-[#424242] bg-black shadow-2xl py-1"
+                    className="absolute right-0 top-[calc(100%+8px)] z-50 w-[320px] rounded-lg border border-[#262626] bg-black shadow-2xl py-1"
                   >
                     <button
                       data-testid="groups-none"
@@ -3096,7 +3096,7 @@ export default function WeeklyJournal() {
                             onChange={(e) => setRenameDraft(e.target.value)}
                             onKeyDown={(e) => { if (e.key === 'Enter') saveRename(); if (e.key === 'Escape') { renameCancelledRef.current = true; setRenamingGroupId(null); } }}
                             onBlur={saveRename}
-                            className="flex-1 min-w-0 my-1 mx-2 bg-[#212121] border border-[#424242] rounded px-2 py-1 text-[13px] font-bold text-white focus:outline-none focus:border-white"
+                            className="flex-1 min-w-0 my-1 mx-2 bg-[#212121] border border-[#262626] rounded px-2 py-1 text-[13px] font-bold text-white focus:outline-none focus:border-white"
                           />
                         ) : (
                           <>
@@ -3130,7 +3130,7 @@ export default function WeeklyJournal() {
                         )}
                       </div>
                     ))}
-                    <div className="mx-2 my-1 h-px bg-[#424242]" />
+                    <div className="mx-2 my-1 h-px bg-[#262626]" />
                     {searchDraft.trim() && (
                       <button
                         data-testid="groups-save-search"
@@ -3148,20 +3148,20 @@ export default function WeeklyJournal() {
                       + New group
                     </button>
                     {showNewGroup && (
-                      <div className="px-3 py-2 border-t border-[#424242] space-y-2">
+                      <div className="px-3 py-2 border-t border-[#262626] space-y-2">
                         <input
                           data-testid="group-name-input"
                           value={newGroupName}
                           onChange={(e) => setNewGroupName(e.target.value)}
                           placeholder="Group name"
-                          className="w-full bg-[#212121] border border-[#424242] rounded px-2 py-1.5 text-[13px] font-bold text-white placeholder:text-white/40 focus:outline-none focus:border-white"
+                          className="w-full bg-[#212121] border border-[#262626] rounded px-2 py-1.5 text-[13px] font-bold text-white placeholder:text-white/40 focus:outline-none focus:border-white"
                         />
                         <input
                           data-testid="group-query-input"
                           value={newGroupQuery}
                           onChange={(e) => setNewGroupQuery(e.target.value)}
                           placeholder="tag=(gapup+loss) + loss"
-                          className="w-full bg-[#212121] border border-[#424242] rounded px-2 py-1.5 text-[13px] text-white placeholder:text-white/40 focus:outline-none focus:border-white"
+                          className="w-full bg-[#212121] border border-[#262626] rounded px-2 py-1.5 text-[13px] text-white placeholder:text-white/40 focus:outline-none focus:border-white"
                         />
                         <div className="flex gap-2">
                           <button
@@ -3303,7 +3303,7 @@ export default function WeeklyJournal() {
                     data-kb-scope
                     data-kb-rows={allYears ? (filteredStack?.length ?? 0) : filtered.length}
                     data-kb-cols={5}
-                    className="bg-[#212121] border border-[#424242] rounded-xl shadow-sm flex flex-col custom-scrollbar"
+                    className="bg-[#212121] border border-[#262626] rounded-xl shadow-sm flex flex-col custom-scrollbar"
                     style={{
                       '--tz': tableZoom,
                       // True zoom (2026-12-12): the table width scales
@@ -3318,16 +3318,16 @@ export default function WeeklyJournal() {
                   >
                     {/* Header row — matte black with bold white text, like the header buttons */}
                     <div
-                      className="grid border-b border-[#424242] bg-black font-label-md font-bold text-white uppercase tracking-wider w-full"
+                      className="grid border-b border-[#262626] bg-black font-label-md font-bold text-white uppercase tracking-wider w-full"
                       style={{
                         gridTemplateColumns,
                         fontSize: 'calc(14px * var(--tz))',
                         lineHeight: 'calc(20px * var(--tz))',
                       }}
                     >
-                      <div className="p-[calc(8px*var(--tz))] border-r border-[#424242] flex items-center">Week</div>
+                      <div className="p-[calc(8px*var(--tz))] border-r border-[#262626] flex items-center">Week</div>
                       {['Monday','Tuesday','Wednesday','Thursday','Friday'].map((day) => (
-                        <div key={day} className="p-[calc(8px*var(--tz))] border-r border-[#424242] flex items-center justify-between">
+                        <div key={day} className="p-[calc(8px*var(--tz))] border-r border-[#262626] flex items-center justify-between">
                           {day}
                           <span className="material-symbols-outlined text-[calc(14px*var(--tz))] opacity-50">calendar_today</span>
                         </div>
@@ -3336,7 +3336,7 @@ export default function WeeklyJournal() {
                     </div>
 
                     {/* Data rows */}
-                    <div className="flex flex-col divide-y divide-[#424242] w-full">
+                    <div className="flex flex-col divide-y divide-[#262626] w-full">
                       {allYears && filteredStack === null ? (
                         <div className="py-16 text-center text-on-surface-variant font-label-md text-label-md">Loading all years…</div>
                       ) : (allYears ? filteredStack.length : filtered.length) > 0 ? (
@@ -3405,6 +3405,11 @@ export default function WeeklyJournal() {
                 );
               })()}
               </div>{/* end grid wrapper */}
+              {!eventMode && !activeGroup && (
+                <div data-testid="journal-footer" className="py-6 text-center text-[12px] font-semibold tracking-[0.08em] text-[#5a5a5a]">
+                  {currentDataset.index} · {allYears ? 'All years' : currentDataset.year} · {allTrades.length} {allTrades.length === 1 ? 'week' : 'weeks'}
+                </div>
+              )}
 
             </div>
           </div>
