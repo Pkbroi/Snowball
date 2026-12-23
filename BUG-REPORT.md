@@ -1455,3 +1455,4 @@ vitest 148/148, capsule+keyboard specs 3/3.
 ## Detail page liquid glass (2026-12-23)
 Chart frame glass edge, frosted buttons, date+day glass capsule,
 tag glass capsules with plain delete. vitest 148/148, tag specs 4/4.
+Capsules deep black, bold white text for contrast.
