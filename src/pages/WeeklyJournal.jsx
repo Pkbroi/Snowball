@@ -253,13 +253,13 @@ function DateCapsule({ iso }) {
       aria-hidden="true"
       className="absolute z-[5] pointer-events-none rounded-full text-white font-bold"
       style={{
-        top: 'calc(8px * var(--tz, 1))', right: 'calc(8px * var(--tz, 1))',
-        padding: 'calc(3px * var(--tz, 1)) calc(10px * var(--tz, 1))',
-        fontSize: 'calc(12px * var(--tz, 1))', lineHeight: 1.25, letterSpacing: '0.02em',
-        background: 'rgba(0,0,0,0.55)',
-        backdropFilter: 'blur(8px) saturate(1.4)', WebkitBackdropFilter: 'blur(8px) saturate(1.4)',
-        border: '1px solid rgba(255,255,255,0.28)',
-        boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.35), 0 2px 8px rgba(0,0,0,0.45)',
+        top: 'calc(4px * var(--tz, 1))', right: 'calc(4px * var(--tz, 1))',
+        padding: 'calc(1.5px * var(--tz, 1)) calc(5px * var(--tz, 1))',
+        fontSize: 'calc(6px * var(--tz, 1))', lineHeight: 1.25, letterSpacing: '0.02em',
+        background: '#000000',
+        
+        border: '1px solid rgba(255,255,255,0.18)',
+        
       }}
     >{label}</div>
   );
@@ -445,7 +445,7 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
       <div
         ref={cellRef}
         tabIndex={0}
-        className={`relative border-r border-[#262626] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer focus:ring-1 focus:ring-inset focus:ring-outline transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
+        className={`glass-cell relative border-r border-[#262626] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer focus:ring-1 focus:ring-inset focus:ring-outline transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
         data-testid={`day-cell-${weekId}-${day.day}`} data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex}
         onDoubleClick={goToDetail}
         onMouseEnter={handleMouseEnter}
@@ -493,7 +493,7 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
     <div
       ref={cellRef}
       tabIndex={0}
-      className={`relative border-r border-[#262626] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer focus:ring-1 focus:ring-inset focus:ring-outline transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
+      className={`glass-cell relative border-r border-[#262626] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer focus:ring-1 focus:ring-inset focus:ring-outline transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
       data-testid={`day-cell-${weekId}-${day.day}`} data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex}
       onDoubleClick={goToDetail}
       onMouseEnter={handleMouseEnter}
@@ -1245,7 +1245,7 @@ function GroupDayCell({ week, day, onOpen, evaluation = false, rowIndex = 0, col
       data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex} tabIndex={0}
       onClick={(e) => e.currentTarget.focus()}
       onDoubleClick={() => onOpen(week, day)}
-      className="relative border border-[#262626] rounded overflow-hidden aspect-[1916/1000] cursor-pointer bg-black hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] transition-shadow"
+      className="glass-cell relative border border-[#262626] rounded overflow-hidden aspect-[1916/1000] cursor-pointer bg-black hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] transition-shadow"
       title="Double-click to open"
       style={{ perspective: '900px' }}
     >
@@ -1558,7 +1558,7 @@ function AllYearDayCell({ week, day, onOpen, matchesSearch = false, searchActive
       onClick={(e) => e.currentTarget.focus()}
       onDoubleClick={() => onOpen(week, day)}
       title="Double-click to open"
-      className={`relative border-r border-[#262626] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
+      className={`glass-cell relative border-r border-[#262626] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
       style={{ perspective: '900px' }}
     >
       <div className="absolute inset-[calc(4px*var(--tz))]" style={{ transformStyle: 'preserve-3d', transform: evaluation ? 'rotateY(180deg)' : 'rotateY(0deg)', transition: 'transform 0.6s ease' }}>
@@ -2969,7 +2969,7 @@ export default function WeeklyJournal() {
         <main className="flex-1 flex flex-col h-full bg-black relative overflow-hidden">
 
           {/* Top App Bar */}
-          <header className="bg-[#212121] border-b border-[#262626] flex items-center w-full px-md md:px-lg h-12 shrink-0 z-30 gap-4">
+          <header className="glass-header bg-[#212121] border-b border-[#262626] flex items-center w-full px-md md:px-lg h-12 shrink-0 z-30 gap-4">
             {/* Left: title + search */}
             <div className="flex items-center gap-4 flex-1 min-w-0">
               <span className="font-headline-lg text-headline-lg font-bold text-primary shrink-0">Snowball</span>

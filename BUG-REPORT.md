@@ -1445,3 +1445,9 @@ Black liquid-glass pill top-right, bold white "Dec 2", only when a
 date was selected in detail page. Journal + All-years + Groups,
 hidden in Evaluation, scales with zoom, pointer-events none.
 Spec date-capsule 1/1, vitest 148/148.
+
+## Liquid glass edge + tiny capsule (2026-12-23)
+Cells glass edge only (rounded, specular top, depth shadow), bulk
+and colours unchanged; header/buttons frosted, active toggle solid
+white. Date capsule halved, solid black, tiny reference text.
+vitest 148/148, capsule+keyboard specs 3/3.
