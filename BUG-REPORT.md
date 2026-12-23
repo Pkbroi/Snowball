@@ -1439,3 +1439,9 @@ round-8 specs 6/6+9/9, targeted rerun green.
 remarks cells (journal + All-years) bottom hairline partitioning
 per week, quiet journal footer (index · year/All years · weeks),
 hidden in Groups/Events. Screenshot-approved first. vitest 148/148.
+
+## Date capsule on cells (2026-12-23)
+Black liquid-glass pill top-right, bold white "Dec 2", only when a
+date was selected in detail page. Journal + All-years + Groups,
+hidden in Evaluation, scales with zoom, pointer-events none.
+Spec date-capsule 1/1, vitest 148/148.

@@ -233,6 +233,38 @@ const OutcomeBadge = memo(function OutcomeBadge({ outcome }) {
 // the epoch has to live at module level (the journal is a singleton).
 let detailNavEpoch = 0;
 
+
+// Date capsule (2026-12-23, screenshot-approved): black liquid-glass
+// pill, top-right of a cell, bold white "Dec 2" — shown only when a
+// date was selected for that day in the detail page.
+const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+function fmtCapsuleDate(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso ?? ''));
+  if (!m) return '';
+  const mon = MONTHS[Number(m[2]) - 1];
+  return mon ? `${mon} ${Number(m[3])}` : '';
+}
+function DateCapsule({ iso }) {
+  const label = fmtCapsuleDate(iso);
+  if (!label) return null;
+  return (
+    <div
+      data-testid="date-capsule"
+      aria-hidden="true"
+      className="absolute z-[5] pointer-events-none rounded-full text-white font-bold"
+      style={{
+        top: 'calc(8px * var(--tz, 1))', right: 'calc(8px * var(--tz, 1))',
+        padding: 'calc(3px * var(--tz, 1)) calc(10px * var(--tz, 1))',
+        fontSize: 'calc(12px * var(--tz, 1))', lineHeight: 1.25, letterSpacing: '0.02em',
+        background: 'rgba(0,0,0,0.55)',
+        backdropFilter: 'blur(8px) saturate(1.4)', WebkitBackdropFilter: 'blur(8px) saturate(1.4)',
+        border: '1px solid rgba(255,255,255,0.28)',
+        boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.35), 0 2px 8px rgba(0,0,0,0.45)',
+      }}
+    >{label}</div>
+  );
+}
+
 const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks, search, matchesSearch = false, searchActive = false, thumbsVersion, evaluation = false, rowIndex = 0, colIndex = 0 }) {
   const navigate = useNavigate();
   // Synchronous, zero-latency retrieval from pre-cached memory!
@@ -446,6 +478,7 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
           </div>
           <EvalReportFace scores={ruleScores} />
         </div>
+        {!evaluation && <DateCapsule iso={getTradeDate(weekId, day.day)} />}
         {dragging && (
           <div className="absolute inset-0 z-10 pointer-events-none flex flex-col items-center justify-center gap-[calc(2px*var(--tz))] bg-black/60">
             <span className="material-symbols-outlined text-[calc(20px*var(--tz))] text-white">file_upload</span>
@@ -492,6 +525,7 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
         </div>
         <EvalReportFace scores={ruleScores} />
       </div>
+      {!evaluation && <DateCapsule iso={getTradeDate(weekId, day.day)} />}
     </div>
   );
 });
@@ -1232,6 +1266,7 @@ function GroupDayCell({ week, day, onOpen, evaluation = false, rowIndex = 0, col
         </div>
         <EvalReportFace scores={day.rules ?? {}} params={week.params} />
       </div>
+      {!evaluation && <DateCapsule iso={day.date} />}
       <div className="absolute bottom-0 left-0 right-0 bg-black/70 px-[calc(8px*var(--tz,1))] py-[calc(4px*var(--tz,1))]">
         <div className="text-white text-[calc(12px*var(--tz,1))] font-bold leading-tight">{day.day}{day.date ? ` · ${fmtGroupDate(day.date)}` : ''}</div>
         {day.tags.length > 0 && (
@@ -1537,6 +1572,7 @@ function AllYearDayCell({ week, day, onOpen, matchesSearch = false, searchActive
         </div>
         <EvalReportFace scores={day.rules ?? {}} params={week.params} />
       </div>
+      {!evaluation && <DateCapsule iso={day.date} />}
     </div>
   );
 }
