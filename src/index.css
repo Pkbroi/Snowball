@@ -206,3 +206,23 @@ img { -webkit-user-drag: none; user-drag: none; }
   background: #ffffff !important;
   color: #000000 !important;
 }
+.glass-capsule {
+  border-radius: 999px !important;
+  background: rgba(20,20,20,.55) !important;
+  backdrop-filter: blur(10px) saturate(1.5);
+  -webkit-backdrop-filter: blur(10px) saturate(1.5);
+  border: 1px solid rgba(255,255,255,.25) !important;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.4), 0 4px 14px rgba(0,0,0,.55) !important;
+}
+[data-testid="tag-chip"] button {
+  background: transparent !important; border: none !important;
+  box-shadow: none !important; backdrop-filter: none !important;
+}
+.detail-glass-btn, [data-testid="detail-header"] button {
+  background: rgba(20,20,20,.55) !important;
+  backdrop-filter: blur(10px) saturate(1.5);
+  -webkit-backdrop-filter: blur(10px) saturate(1.5);
+  border: 1px solid rgba(255,255,255,.25) !important;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.4), 0 4px 14px rgba(0,0,0,.55) !important;
+}
+[data-testid="detail-header"] button.bg-white { background: #ffffff !important; color: #000000 !important; }

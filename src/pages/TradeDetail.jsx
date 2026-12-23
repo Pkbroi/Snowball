@@ -951,7 +951,7 @@ export default function TradeDetail() {
         onClick={handleBack} 
         data-testid="back-button" 
         aria-label="Back to Journal" 
-        className="fixed top-4 left-4 md:top-6 md:left-6 z-40 flex items-center gap-1.5 text-on-surface-variant/80 hover:text-primary transition-all bg-[#212121]/50 backdrop-blur-md border border-[#262626]/50 px-3 py-1.5 rounded-full shadow-sm hover:bg-[#212121]/80 hover:shadow-md duration-200"
+        className="detail-glass-btn fixed top-4 left-4 md:top-6 md:left-6 z-40 flex items-center gap-1.5 text-on-surface-variant/80 hover:text-primary transition-all bg-[#212121]/50 backdrop-blur-md border border-[#262626]/50 px-3 py-1.5 rounded-full shadow-sm hover:bg-[#212121]/80 hover:shadow-md duration-200"
       >
         <span className="material-symbols-outlined text-[16px]">arrow_back</span>
         <span className="text-[11px] font-medium tracking-wide uppercase">Back</span>
@@ -971,7 +971,7 @@ export default function TradeDetail() {
         aria-label="Previous day"
         title="Previous day"
         style={{ fontVariationSettings: "'FILL' 0, 'wght' 700" }}
-        className="fixed left-4 md:left-6 top-1/2 -translate-y-1/2 z-40 w-12 h-12 rounded-full bg-[#212121]/50 backdrop-blur-md border border-[#262626]/50 text-white flex items-center justify-center shadow-sm hover:bg-[#212121]/80 hover:shadow-md disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-[#212121]/50 transition-all"
+        className="detail-glass-btn fixed left-4 md:left-6 top-1/2 -translate-y-1/2 z-40 w-12 h-12 rounded-full bg-[#212121]/50 backdrop-blur-md border border-[#262626]/50 text-white flex items-center justify-center shadow-sm hover:bg-[#212121]/80 hover:shadow-md disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-[#212121]/50 transition-all"
       >
         <span className="material-symbols-outlined text-[26px]">chevron_left</span>
       </button>
@@ -982,7 +982,7 @@ export default function TradeDetail() {
         aria-label="Next day"
         title="Next day"
         style={{ fontVariationSettings: "'FILL' 0, 'wght' 700" }}
-        className="fixed right-4 md:right-6 top-1/2 -translate-y-1/2 z-40 w-12 h-12 rounded-full bg-[#212121]/50 backdrop-blur-md border border-[#262626]/50 text-white flex items-center justify-center shadow-sm hover:bg-[#212121]/80 hover:shadow-md disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-[#212121]/50 transition-all"
+        className="detail-glass-btn fixed right-4 md:right-6 top-1/2 -translate-y-1/2 z-40 w-12 h-12 rounded-full bg-[#212121]/50 backdrop-blur-md border border-[#262626]/50 text-white flex items-center justify-center shadow-sm hover:bg-[#212121]/80 hover:shadow-md disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-[#212121]/50 transition-all"
       >
         <span className="material-symbols-outlined text-[26px]">chevron_right</span>
       </button>
@@ -997,6 +997,7 @@ export default function TradeDetail() {
         <div className="flex flex-col gap-1.5 -mb-2" data-testid="detail-header">
           <div className="flex items-center justify-between flex-wrap gap-4">
             <div className="flex items-center gap-2 flex-wrap">
+              <div className="glass-capsule flex items-center gap-2 px-3.5 py-1">
               <div 
                 className="flex items-center gap-2 text-on-surface-variant relative cursor-pointer" 
                 onClick={() => {
@@ -1011,7 +1012,7 @@ export default function TradeDetail() {
                   setTimeout(() => dateInputRef.current?.showPicker?.(), 0);
                 }}
               >
-                <span className="font-label-md text-label-md bg-[#000000] text-white font-bold px-2.5 py-1 rounded-md border border-[#262626] hover:bg-[#1a1a1a] transition-colors flex items-center gap-2">
+                <span className="font-label-md text-label-md text-white font-bold flex items-center gap-2">
                   {displayDate}
                   <span className="material-symbols-outlined text-[18px]">calendar_month</span>
                 </span>
@@ -1025,6 +1026,7 @@ export default function TradeDetail() {
               </div>
               <span className="text-outline-variant">·</span>
               <span className="font-label-md text-label-md text-white font-bold">{day.day}</span>
+              </div>
               <div className="ml-2 w-16 text-left">
                 <span className={`text-[11px] font-label-md transition-opacity duration-300 ${saveStatus === 'Save failed' ? 'text-[#dc2626]' : saveStatus === 'Saving...' ? 'text-on-surface-variant' : 'text-primary'}`}>
                   {saveStatus}
@@ -1059,7 +1061,7 @@ export default function TradeDetail() {
             /* Image present: show with delete button, double-click expands */
             <div
               ref={inlineContainerRef}
-              className="w-full rounded-lg overflow-hidden border border-outline-variant aspect-[1916/1000] bg-surface-container-lowest relative cursor-crosshair group"
+              className="glass-cell w-full rounded-lg overflow-hidden border border-outline-variant aspect-[1916/1000] bg-surface-container-lowest relative cursor-crosshair group"
               data-testid="chart-image-container"
               tabIndex={0}
               onDoubleClick={handleChartDoubleClick}
@@ -1187,7 +1189,7 @@ export default function TradeDetail() {
               />
             </span>
           ) : (
-            <span key={tag} data-testid="tag-chip" onContextMenu={(e) => openTagMenu(e, tag)} className="flex items-center gap-1 bg-[#000000] text-white font-bold border border-[#262626] px-2 py-0.5 rounded-md text-[12px]">
+            <span key={tag} data-testid="tag-chip" onContextMenu={(e) => openTagMenu(e, tag)} className="glass-capsule flex items-center gap-1 text-white font-bold px-2.5 py-0.5 text-[12px]">
               {tag}
               <button onClick={() => removeTag(tag)} className="text-white/60 hover:text-white mt-0.5">
                 <span className="material-symbols-outlined text-[12px]">close</span>
