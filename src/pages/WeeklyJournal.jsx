@@ -788,10 +788,13 @@ function SettingsModal({ onClose }) {
         // skipped pictures before the reload (the cells keep their
         // metadata but no picture — re-upload the originals).
         const skipped = result?.skippedEmptyImages ?? [];
+        const importWarnings = result?.warnings ?? [];
+        const notes = [...importWarnings];
         if (skipped.length > 0) {
           const shown = skipped.slice(0, 3).join('\n');
-          alert(`Import finished, but ${skipped.length} empty image${skipped.length === 1 ? ' was' : 's were'} skipped (0-byte files are not valid pictures):\n${shown}${skipped.length > 3 ? `\n…and ${skipped.length - 3} more` : ''}`);
+          notes.push(`${skipped.length} empty image${skipped.length === 1 ? ' was' : 's were'} skipped (0-byte files are not valid pictures):\n${shown}${skipped.length > 3 ? `\n…and ${skipped.length - 3} more` : ''}`);
         }
+        if (notes.length > 0) alert(`Import finished.\n\n${notes.join('\n\n')}`);
       });
 
       setOp(s => ({ ...s, step: 'Finishing up…' }));

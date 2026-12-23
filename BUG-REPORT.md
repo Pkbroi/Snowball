@@ -1456,3 +1456,42 @@ vitest 148/148, capsule+keyboard specs 3/3.
 Chart frame glass edge, frosted buttons, date+day glass capsule,
 tag glass capsules with plain delete. vitest 148/148, tag specs 4/4.
 Capsules deep black, bold white text for contrast.
+
+## Stability round 9 — backup integrity (2026-12-24, scan 2026-12-24)
+All 10 Round 9 plan items fixed, none deferred:
+1. Decode-validate inside setStoredImg/setEventCellImage (grid
+   drop/paste corrupt file no longer destroys chart/marks) and on
+   import/export (magic-byte sniff + createImageBitmap decode;
+   legacy svg/no-base64 canonicalised byte-for-byte, text/html and
+   fake images rejected before wipe/download).
+2. Shared isDerivedKey/isImageKey predicates for export+import —
+   orphan derived key without weekday suffix no longer produces an
+   unrestorable backup.
+3. Single-dataset import keeps sb_groups/sb_events/sb_ev_* global
+   instead of mangling them under the dataset prefix.
+4. Registry cross-check (ghost datasets, duplicate/invalid ids
+   incl. '__', legacy keys to unregistered default) + groups/events
+   entry validation + unregistered event data rejection.
+5. Manifest v2 checksums EVERY entry (metadata/notes tamper caught),
+   always present; v1 still accepted; manifest-less imports with a
+   user warning; unverifiable (no WebCrypto) warns, never silent.
+6. Thumb/med-only chart promoted to image entry on export+import
+   with warning; dangling event picture rejects import/fails export.
+7. Quota preflight: decoded + derivative allowance (35%, min
+   32KB/chart) + 10% overhead vs quota minus retained (usage minus
+   measured wiped bytes) — refuses before wipe, no partial restore.
+8. Export snapshot: any key vanishing or appearing mid-export fails
+   loudly (derived tiers exempt for background backfill).
+9. Legacy rules_ keys migrate into week docs and are deleted;
+   document authoritative when present, cleared scores never
+   resurrect.
+10. Unknown week-doc fields, unknown day fields and Saturday days
+    preserved verbatim across edits/export (dataset|week keyed).
+Tests: vitest 164/164 (16 new round-9 crafted-backup tests),
+Playwright round-9 + backup-manifest + backup-roundtrip +
+chart-cell-drop 9/9. Build + verify-dist pass. Not pushed, no exe
+(per instruction); rounds 10-12 remain as planned.
+Targeted round-8/evaluation/event batch: 18 passed, 2 failed
+(HIGH3 group-scroll overlay intercept, MED21 failed-delete day
+change) — both reproduce with round-9 decode-validation disabled,
+i.e. pre-existing async/UI issues for rounds 10/12, not round 9.

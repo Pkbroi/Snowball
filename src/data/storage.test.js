@@ -241,9 +241,12 @@ describe('Datasets (index × year)', () => {
     ]]);
     expect(data).toContainEqual(['sb_current_dataset', 'bank-nifty_2026']);
     expect(data.find(([k]) => k === 'sb_dataset')).toBeUndefined();
-    // Keys sorted: the file is deterministic and grouped by dataset.
-    const keys = data.map(([k]) => k);
+    // Keys sorted (manifest last, round 9 v2): deterministic file.
+    const keys = data.map(([k]) => k).filter((k) => k !== 'sb_backup_manifest');
     expect(keys).toEqual([...keys].sort());
+    const manifest = data.find(([k]) => k === 'sb_backup_manifest')[1];
+    expect(manifest.v).toBe(2);
+    expect(Object.keys(manifest.entries).sort()).toEqual(keys);
   });
 
   it('import restores the whole database, including the selected dataset', async () => {
@@ -888,7 +891,7 @@ describe('Round 7 — tag-list cache and import quota preflight', () => {
       configurable: true,
     });
     try {
-      await expect(storage.importDatabase(backup)).rejects.toThrow(/larger than the storage.*Nothing was changed/);
+      await expect(storage.importDatabase(backup)).rejects.toThrow(/needs about.*Nothing was changed/);
     } finally {
       Object.defineProperty(navigator, 'storage', { value: original, configurable: true });
     }

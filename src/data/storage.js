@@ -1,5 +1,9 @@
 import { get, set, del, keys, entries, clear } from 'idb-keyval';
-import { dataURLtoBlob, parseBackup } from './backupParse.js';
+import {
+  dataURLtoBlob, parseBackup, isDerivedKey, isImageKey,
+  parseDataURL, validateImageBlob, sha256HexOf,
+} from './backupParse.js';
+import { validateDecodableImage } from './exportChart.js';
 import { DEFAULT_PARAMS } from './rules.js';
 import { dayMatchesQuery, dayOutlineMatchesQuery, parseSearchQuery } from './searchQuery.js';
 
@@ -647,10 +651,23 @@ const chainEventImg = (cacheKey, fn) => {
 };
 const normalizeImageBlob = (blob) =>
   (blob && (!blob.type || !blob.type.startsWith('image/')) ? new Blob([blob], { type: 'image/png' }) : blob);
+// Round 9 HIGH1: decode-validate INSIDE the storage entry points, so
+// no caller can forget (the grid drop/paste path did, and a corrupt
+// file overwrote the existing chart + cleared its marks). Throws
+// before anything is mutated; callers' failure alerts fire.
+// jsdom cannot decode blob URLs, so unit tests skip the pixel check
+// (the browser specs cover it with real files).
+const assertDecodableImage = async (blob) => {
+  if (typeof window !== 'undefined' && window.navigator?.userAgent?.includes('jsdom')) return;
+  if (!(await validateDecodableImage(blob).catch(() => false))) {
+    throw new Error('That file is not a readable image, so nothing was changed.');
+  }
+};
 export const setEventCellImage = (eventId, rowId, colId, rawFile) => chainEventImg(`${eventId}|${rowId}|${colId}`, async () => {
   const file = normalizeImageBlob(rawFile);
   // L6: same as setStoredImg — a 0-byte file is not a picture.
   if (file instanceof Blob && file.size === 0) throw new Error('Empty image file: the file has no data.');
+  await assertDecodableImage(file);
   const key = eventImgKey(eventId, rowId, colId);
   await set(key, file);
   const cacheKey = `${eventId}|${rowId}|${colId}`;
@@ -838,10 +855,37 @@ export const THUMB_MAX_DIM = 480;
  */
 const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
 const wkKey = (weekId) => `${dsPrefix()}wk_${weekId}`;
+// Round 9: unknown week-doc fields are preserved verbatim across a
+// save. buildWeekDoc used to rebuild the document from known fields
+// only, so the NEXT new per-day field (or a Saturday day, or a newer
+// app version's data restored into this build) was silently dropped
+// on the first edit. Extras are keyed dataset|week so a same-named
+// week in another dataset can never inherit them.
+const weekDocExtras = new Map(); // `${datasetId}|${weekId}` -> { top, days }
+const KNOWN_DOC_FIELDS = new Set(['v', 'label', 'remarks', 'days']);
+const KNOWN_DAY_FIELDS = new Set(['notes', 'tags', 'meta', 'date', 'rules']);
+const captureWeekDocExtras = (weekId, doc) => {
+  const top = {};
+  for (const [k, v] of Object.entries(doc)) if (!KNOWN_DOC_FIELDS.has(k)) top[k] = v;
+  if (doc.v != null && doc.v !== 1) top.v = doc.v;
+  const days = {};
+  const rawDays = doc.days && typeof doc.days === 'object' ? doc.days : {};
+  for (const [day, d] of Object.entries(rawDays)) {
+    if (!d || typeof d !== 'object') { days[day] = d; continue; }
+    if (!DAYS.includes(day)) { days[day] = d; continue; } // Saturday etc: whole day verbatim
+    const extra = {};
+    for (const [k, v] of Object.entries(d)) if (!KNOWN_DAY_FIELDS.has(k)) extra[k] = v;
+    if (Object.keys(extra).length > 0) days[day] = extra;
+  }
+  const key = `${currentDatasetId}|${weekId}`;
+  if (Object.keys(top).length > 0 || Object.keys(days).length > 0) weekDocExtras.set(key, { top, days });
+  else weekDocExtras.delete(key);
+};
 
 /** Fan a loaded week document out into the per-key memCache entries. */
 const fanOutWeekDoc = (weekId, doc) => {
   if (!doc || typeof doc !== 'object') return;
+  captureWeekDocExtras(weekId, doc);
   if (doc.label != null && (typeof doc.label === 'object' || typeof doc.label === 'string')) memCache.set(wlblKey(weekId), doc.label);
   if (typeof doc.remarks === 'string') memCache.set(remKey(weekId), doc.remarks);
   const days = doc.days && typeof doc.days === 'object' ? doc.days : {};
@@ -860,7 +904,8 @@ const fanOutWeekDoc = (weekId, doc) => {
 /** Build a week's document from the current memCache entries.
  *  Returns null when the week holds no metadata (no document stored). */
 const buildWeekDoc = (weekId) => {
-  const doc = { v: 1 };
+  const extras = weekDocExtras.get(`${currentDatasetId}|${weekId}`);
+  const doc = { ...(extras?.top ?? {}), v: extras?.top?.v ?? 1 };
   const label = memCache.get(wlblKey(weekId));
   if (label != null) doc.label = label;
   const remarks = memCache.get(remKey(weekId));
@@ -878,10 +923,16 @@ const buildWeekDoc = (weekId) => {
     if (date != null) d.date = date;
     const rules = memCache.get(rulesKey(weekId, day));
     if (rules != null) d.rules = rules;
-    if (Object.keys(d).length > 0) days[day] = d;
+    const merged = { ...(extras?.days?.[day] ?? {}), ...d };
+    if (Object.keys(merged).length > 0) days[day] = merged;
+  }
+  // Unknown days (Saturday, future day kinds) ride along verbatim.
+  for (const [day, d] of Object.entries(extras?.days ?? {})) {
+    if (!DAYS.includes(day) && days[day] == null) days[day] = d;
   }
   if (Object.keys(days).length > 0) doc.days = days;
-  if (doc.label == null && doc.remarks == null && !doc.days) return null;
+  const hasExtras = extras && (Object.keys(extras.top).length > 0 || Object.keys(extras.days).length > 0);
+  if (doc.label == null && doc.remarks == null && !doc.days && !hasExtras) return null;
   return doc;
 };
 
@@ -1104,7 +1155,7 @@ const parseOldMetaKey = (key) => {
   const rest = key.slice(p.length);
   let m = rest.match(/^(rem|wlbl)_(.+)$/);
   if (m) return { weekId: m[2], field: m[1], day: null };
-  m = rest.match(/^(notes|tags|meta|date)_(.+)_(Monday|Tuesday|Wednesday|Thursday|Friday)$/);
+  m = rest.match(/^(notes|tags|meta|date|rules)_(.+)_(Monday|Tuesday|Wednesday|Thursday|Friday)$/);
   if (m) return { weekId: m[2], field: m[1], day: m[3] };
   return null;
 };
@@ -1152,7 +1203,8 @@ const migrateWeekDocs = async (allKeys) => {
   for (const [weekId, fields] of byWeek) {
     try {
       const existing = await get(wkKey(weekId));
-      const doc = existing && typeof existing === 'object' ? { ...existing } : { v: 1 };
+      const hadDoc = !!(existing && typeof existing === 'object');
+      const doc = hadDoc ? { ...existing } : { v: 1 };
       if (doc.days == null) doc.days = {};
       for (const [k, parsed] of fields) {
         const val = await get(k);
@@ -1161,12 +1213,25 @@ const migrateWeekDocs = async (allKeys) => {
         else if (parsed.field === 'wlbl') { if (doc.label == null) doc.label = val; }
         else {
           const d = doc.days[parsed.day] ?? {};
-          if (d[parsed.field] == null) d[parsed.field] = val;
+          // Round 9: legacy rules_ keys were never migrated, so scores
+          // cleared in the document resurrected from the stale key.
+          // When a document already exists it is authoritative for
+          // rules (absence = cleared): delete the legacy key without
+          // merging. With no document, merge as before.
+          if (!(parsed.field === 'rules' && hadDoc) && d[parsed.field] == null) d[parsed.field] = val;
           doc.days[parsed.day] = d;
         }
       }
       if (Object.keys(doc.days).length === 0) delete doc.days;
-      if (doc.label == null && doc.remarks == null && !doc.days) continue;
+      if (doc.label == null && doc.remarks == null && !doc.days) {
+        // Nothing to store, but stale legacy keys (cleared rules)
+        // must still go, or they resurrect on the next load.
+        if (hadDoc) {
+          await runBatched(fields.map(([k]) => k), (k) => del(k), 16);
+          for (const [k] of fields) deleted.add(k);
+        }
+        continue;
+      }
       await set(wkKey(weekId), doc);
       const back = await get(wkKey(weekId));
       if (!back || JSON.stringify(back) !== JSON.stringify(doc)) {
@@ -1516,6 +1581,7 @@ export const initStorage = async (onProgress) => {
   for (const url of memCache.values()) revokeBlobUrl(url);
   revokeAllThumbUrls();
   memCache.clear();
+  weekDocExtras.clear(); // re-captured by the fan-out below, this dataset only
   mediumLru.clear(); // perf 2: the medium-URL bookkeeping restarts too
   thumbKnown.clear(); // repopulated by the thumbnail load below (round-2 improvement 4)
   cancelAllThumbEvictions();
@@ -2125,6 +2191,7 @@ export const setStoredImg = async (weekId, dayName, val) => {
   // database (every later backup containing it failed to import). Reject
   // it before anything is mutated, so the callers' failure alerts fire.
   if (blob.size === 0) throw new Error('Empty image file: the file has no data.');
+  await assertDecodableImage(blob);
 
   // A new upload for this cell invalidates any earlier upload still
   // deriving for it (scan fix #1): its post-await writes must not land.
@@ -2517,6 +2584,7 @@ export const deleteWeekData = async (weekId) => {
   // previously failed mark write cannot fail every later export
   // (MED5 chains now retain their rejection).
   for (const d of DAYS) annSaveChains.delete(annKey(weekId, d));
+  weekDocExtras.delete(`${currentDatasetId}|${weekId}`);
 };
 
 /* ─── Cell day notes (stored as HTML string) ─── */
@@ -3267,13 +3335,6 @@ const clearWeekStashByPrefix = (prefix) => {
   } catch { /* best effort */ }
 };
 
-const sha256Hex = async (blob) => {
-  try {
-    const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
-    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
-  } catch { return null; }
-};
-
 export const exportDatabase = async (onProgress) => {
   // Flush pending week-document saves first, so the backup includes the
   // latest edits (a note typed seconds ago is otherwise still only in
@@ -3304,81 +3365,116 @@ export const exportDatabase = async (onProgress) => {
   // while import dropped the thumb, so the backup could never
   // restore. Anchored to the dataset prefix so an ann_/notes_ key
   // whose week id contains '__thumb_' is never excluded.
-  const isDerived = (k) => /^sb_ds_[^_]+(?:_[^_]+)*?__(thumb|med)_.+_(Monday|Tuesday|Wednesday|Thursday|Friday)$/.test(k);
-  const exportKeys = (await keys())
-    .filter((k) =>
-      typeof k === 'string' &&
-      (k === 'sb_datasets' || k === 'sb_current_dataset' || k === 'sb_groups' || k === 'sb_events' || k.startsWith('sb_ds_') || k.startsWith('sb_ev_')) &&
-      !isDerived(k))
-    .sort();
+  // Round 9: ONE shared derived/image predicate with import. The
+  // export copy required a weekday suffix, so an orphan derived key
+  // without one was exported + manifested, then dropped on import —
+  // an unrestorable backup, produced forever.
+  const allKeysAtStart = await keys();
+  const inScope = (k) => typeof k === 'string'
+    && (k === 'sb_datasets' || k === 'sb_current_dataset' || k === 'sb_groups' || k === 'sb_events' || k.startsWith('sb_ds_') || k.startsWith('sb_ev_'));
+  const exportKeys = allKeysAtStart.filter((k) => inScope(k) && !isDerivedKey(k)).sort();
+  // Thumb/med-only charts: the derived tier is the only copy left.
+  // Excluding it silently lost the picture; promote the best tier
+  // (medium over thumb) to the image entry, as import does.
+  const derivedByImgKey = new Map();
+  for (const k of allKeysAtStart) {
+    if (!isDerivedKey(k)) continue;
+    const imgKey = k.replace(/__(thumb|med)_/, '__img_');
+    const slot = derivedByImgKey.get(imgKey) ?? {};
+    slot[k.includes('__med_') ? 'med' : 'thumb'] = k;
+    derivedByImgKey.set(imgKey, slot);
+  }
+  const promotedFrom = new Map(); // imgKey -> derived key it came from
+  for (const [imgKey, slot] of derivedByImgKey) {
+    if (!exportKeys.includes(imgKey)) promotedFrom.set(imgKey, slot.med ?? slot.thumb);
+  }
+  const readKeys = [...exportKeys, ...promotedFrom.keys()].sort();
 
-  // Progress total = image keys (chart + event pictures); metadata
-  // entries ride along without counting.
-  const total = exportKeys.filter((k) => k.includes('__img_')).length;
+  const total = readKeys.filter((k) => isImageKey(k)).length;
   let done = 0;
   if (onProgress && total > 0) onProgress(0, total);
 
-  const result = new Array(exportKeys.length);
+  const result = new Array(readKeys.length);
   const manifestImages = {};
-  const missingImages = [];
-  await runBatched(exportKeys, async (k, _i, idx) => {
-    const v = await get(k);
-    // MED8: true image keys only (anchored, as in backupParse) — a
-    // Blob under a non-image key or garbage under an image key would
-    // produce a backup import now rightly rejects, so fail the
-    // export loudly instead of downloading an unrestorable file.
-    const isImageKey = /^sb_ds_[^_]+(?:_[^_]+)*?__img_.+$/.test(k)
-      || /^sb_ev_[^_]+(?:_[^_]+)*?__img_.+$/.test(k);
-    if (v === undefined) {
-      if (isImageKey) missingImages.push(k);
-      return; // deleted mid-export; gap filtered below
+  const manifestEntries = {};
+  const missingKeys = [];
+  const hashOrFail = async (data) => {
+    const hash = await sha256HexOf(data).catch(() => null);
+    if (!hash) throw new Error('Export failed: a checksum could not be computed, so the backup would not verify on restore. Nothing was downloaded — try again.');
+    return hash;
+  };
+  await runBatched(readKeys, async (k, _i, idx) => {
+    const sourceKey = promotedFrom.get(k) ?? k;
+    const v = await get(sourceKey);
+    // Snapshot guard (round 9): ANY key vanishing mid-export fails
+    // the export — non-image keys used to leave a silent gap, so the
+    // file mixed generations and looked complete.
+    if (v === undefined) { missingKeys.push(k); return; }
+    const image = isImageKey(k);
+    if (image && !(v instanceof Blob) && !(typeof v === 'string' && v.startsWith('data:'))) {
+      throw new Error(`Export incomplete: the image stored under "${sourceKey}" could not be read as image data. Nothing was downloaded — try again.`);
     }
-    if (isImageKey && !(v instanceof Blob)
-      && !(typeof v === 'string' && v.startsWith('data:'))) {
-      throw new Error(`Export incomplete: the image stored under "${k}" could not be read as image data. Nothing was downloaded — try again.`);
-    }
-    if (!isImageKey && (v instanceof Blob
-      || (typeof v === 'string' && v.startsWith('data:image')))) {
+    if (!image && (v instanceof Blob || (typeof v === 'string' && v.startsWith('data:image')))) {
       throw new Error(`Export incomplete: image data is stored under "${k}", which is not an image entry. Nothing was downloaded — try again.`);
     }
-    if (v instanceof Blob) {
-      // Lossless read — no re-compression whatsoever. The manifest
-      // hash lets import prove every image arrived byte-for-byte.
-      const [dataUrl, hash] = await Promise.all([blobToDataURL(v), sha256Hex(v)]);
-      if (!hash) throw new Error('Export failed: an image checksum could not be computed, so the backup would not verify on restore. Nothing was downloaded — try again.');
+    if (image) {
+      // Decode-validate + canonicalise (round 9): legacy svg /
+      // no-base64 / mislabelled data-URLs used to export into
+      // backups import rejected or restored broken. Bytes are
+      // preserved exactly; only the data-URL wrapper is normalised.
+      let blob;
+      try {
+        blob = v instanceof Blob ? v : dataURLtoBlob(v);
+        if (blob.size === 0) throw new Error('empty');
+        const sniffed = await validateImageBlob(blob);
+        if (blob.type !== sniffed) blob = new Blob([await blob.arrayBuffer()], { type: sniffed });
+      } catch {
+        throw new Error(`Export incomplete: the image stored under "${sourceKey}" is not a readable image, so the backup would not restore. Nothing was downloaded — try again.`);
+      }
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      const [dataUrl, hash] = await Promise.all([blobToDataURL(blob), hashOrFail(bytes)]);
       manifestImages[k] = hash;
+      manifestEntries[k] = hash;
       result[idx] = [k, dataUrl];
-    } else if (isImageKey && typeof v === 'string' && v.startsWith('data:')) {
-      // Legacy charts stored as data-URL strings (pre-Blob era): they
-      // export as-is, and get a manifest hash like every other image.
-      // Counting only Blobs here made the completeness guard reject
-      // real journals with legacy charts (reported 2026-12-15).
-      const hash = await sha256Hex(dataURLtoBlob(v)).catch(() => null);
-      if (!hash) throw new Error('Export failed: an image checksum could not be computed, so the backup would not verify on restore. Nothing was downloaded — try again.');
-      manifestImages[k] = hash;
-      result[idx] = [k, v];
-    } else {
-      result[idx] = [k, v];
-    }
-    if (isImageKey) {
       done++;
       if (onProgress && total > 0) onProgress(Math.min(done, total), total);
+    } else {
+      manifestEntries[k] = await hashOrFail(JSON.stringify(v ?? null));
+      result[idx] = [k, v];
     }
   }, 8);
 
-  // Completeness guard: every image key present at scan time must be
-  // in the file. A short backup that looks fine is the worst outcome.
-  if (missingImages.length > 0) {
-    throw new Error(`Export incomplete: ${missingImages.length} image(s) could not be read (${missingImages.slice(0, 3).join(', ')}). Nothing was downloaded — try again.`);
+  if (missingKeys.length > 0) {
+    throw new Error(`Export incomplete: ${missingKeys.length} entr${missingKeys.length === 1 ? 'y' : 'ies'} vanished while exporting (${missingKeys.slice(0, 3).join(', ')}). Nothing was downloaded — try again.`);
+  }
+  // Snapshot guard, other direction: a key appearing mid-export
+  // means the file would mix generations. Derived tiers are exempt
+  // (background backfill writes them legitimately).
+  const finalKeys = (await keys()).filter((k) => inScope(k) && !isDerivedKey(k)).sort();
+  if (JSON.stringify(finalKeys) !== JSON.stringify(exportKeys)) {
+    throw new Error('Export incomplete: the journal changed while exporting. Nothing was downloaded — try again.');
+  }
+  // Dangling event pictures: a grid referencing a picture that is
+  // not in the file would restore broken — fail here, loudly.
+  const exportedImgKeys = new Set(readKeys.filter((k) => isImageKey(k)));
+  for (const [k, v] of result) {
+    if (!k.startsWith('sb_ev_') || k.includes('__img_')) continue;
+    const rows = v && typeof v === 'object' && Array.isArray(v.rows) ? v.rows : [];
+    for (const row of rows) {
+      const cells = row && typeof row === 'object' && row.cells && typeof row.cells === 'object' ? row.cells : {};
+      for (const cell of Object.values(cells)) {
+        if (cell && typeof cell === 'object' && cell.t === 'image'
+          && typeof cell.key === 'string' && !exportedImgKeys.has(cell.key)) {
+          throw new Error(`Export incomplete: an event picture ("${cell.key}") is referenced by its grid but missing from storage. Nothing was downloaded — try again.`);
+        }
+      }
+    }
   }
 
-  // Serialize in yielding chunks so the main thread stays alive
-  // (a single JSON.stringify on 100 MB of base64 can freeze for 3+ seconds)
+  // Serialize in yielding chunks so the main thread stays alive.
+  // Manifest v2 (round 9): every entry checksummed, always present.
   const parts = ['['];
-  const finalResult = result.filter(Boolean); // remove any gaps
-  if (Object.keys(manifestImages).length > 0) {
-    finalResult.push(['sb_backup_manifest', { v: 1, images: manifestImages }]);
-  }
+  const finalResult = [...result, ['sb_backup_manifest', { v: 2, images: manifestImages, entries: manifestEntries }]];
   for (let i = 0; i < finalResult.length; i++) {
     if (i > 0) parts.push(',');
     parts.push(JSON.stringify(finalResult[i]));
@@ -3387,7 +3483,6 @@ export const exportDatabase = async (onProgress) => {
   parts.push(']');
   return parts.join('');
 };
-
 
 export const exportCSVDatabase = async () => {
   // Reads the memory cache, which holds the same per-key entries the old
@@ -3415,6 +3510,12 @@ export const exportCSVDatabase = async () => {
 
   return encodeURI(csvContent);
 };
+
+/** Bytes an import will need: decoded data + regenerated thumb/
+ *  medium allowance (~35% of image bytes, min 32 KB per chart) +
+ *  10% IndexedDB overhead. Pure, for the quota preflight + tests. */
+export const estimateImportNeed = ({ imageBytes = 0, otherBytes = 0, imageCount = 0 } = {}) =>
+  Math.ceil((imageBytes + otherBytes + Math.max(imageBytes * 0.35, imageCount * 32768)) * 1.1);
 
 export const importDatabase = async (input, onProgress) => {
   // Parse + validate + normalise + decode off the main thread when a
@@ -3467,26 +3568,42 @@ export const importDatabase = async (input, onProgress) => {
   } else {
     throw new Error('Invalid backup input: expected a backup file or JSON text');
   }
-  const { otherEntries, imageBlobs, importTargetId, wipeAll, wipePrefix, skippedEmptyImages = [] } = parsed;
-  // Quota preflight, BEFORE anything is wiped: the write phase below
-  // is not atomic, so a backup that cannot fit even in an empty
-  // origin would fail mid-write and leave a partial database. Refuse
-  // it up front with the existing data untouched. (Only the
-  // cannot-fit-at-all case is refused — available-space estimates
-  // would false-refuse restores that fit once the wipe frees the
-  // current database.)
+  const { otherEntries, imageBlobs, importTargetId, wipeAll, wipePrefix, skippedEmptyImages = [], warnings = [] } = parsed;
+  // Quota preflight, BEFORE anything is wiped (round 9): the write
+  // phase is not atomic, so a backup that cannot fit must refuse up
+  // front. The old check compared decoded bytes to TOTAL quota,
+  // ignoring retained data (single-dataset import keeps everything
+  // else), derivative regeneration (thumb+medium per chart), and
+  // IndexedDB overhead — a mid-write quota failure after the wipe
+  // left a partial database. Now: needed = decoded + derivative
+  // allowance + overhead; available = quota - retained, where
+  // retained = current usage minus the bytes this import wipes
+  // (measured from the keys it will delete).
   try {
     const est = await navigator?.storage?.estimate?.();
     if (est && typeof est.quota === 'number' && est.quota > 0) {
-      let decodedBytes = 0;
-      for (const blob of imageBlobs.values()) decodedBytes += blob?.size ?? 0;
-      for (const [k, v] of otherEntries) decodedBytes += k.length + JSON.stringify(v ?? null).length;
-      if (decodedBytes > est.quota) {
-        throw new Error(`This backup is larger than the storage this browser allows the app (${Math.round(decodedBytes / 1048576)} MB needed, ${Math.round(est.quota / 1048576)} MB allowed), so it cannot be restored here. Nothing was changed.`);
+      let imageBytes = 0;
+      for (const blob of imageBlobs.values()) imageBytes += blob?.size ?? 0;
+      let otherBytes = 0;
+      for (const [k, v] of otherEntries) otherBytes += k.length + JSON.stringify(v ?? null).length;
+      const needed = estimateImportNeed({ imageBytes, otherBytes, imageCount: imageBlobs.size });
+      const usage = typeof est.usage === 'number' ? est.usage : 0;
+      let wipedBytes = 0;
+      const doomedKeys = (await keys()).filter((k) => typeof k === 'string'
+        && (wipeAll ? k.startsWith('sb_') : (wipePrefix && k.startsWith(wipePrefix))));
+      await runBatched(doomedKeys, async (k) => {
+        const v = await get(k);
+        wipedBytes += k.length + (v instanceof Blob ? v.size
+          : typeof v === 'string' ? v.length : JSON.stringify(v ?? null).length);
+      }, 16);
+      const retained = Math.max(0, usage - wipedBytes);
+      const available = est.quota - retained;
+      if (needed > available) {
+        throw new Error(`This backup needs about ${Math.round(needed / 1048576)} MB but only about ${Math.round(Math.max(0, available) / 1048576)} MB is available to the app after keeping your other data, so restoring it could fail partway. Nothing was changed — free up disk space and try again.`);
       }
     }
   } catch (e) {
-    if (e && /larger than the storage/.test(e.message)) throw e;
+    if (e && /needs about/.test(e.message)) throw e;
     // estimate unavailable/failed: proceed as before
   }
   // The write phase below iterates imageEntries and looks each Blob up
@@ -3544,7 +3661,7 @@ export const importDatabase = async (input, onProgress) => {
     await initStorage(onProgress);
     // L6: report the skipped 0-byte images so the UI can warn the user
     // (the import itself succeeded).
-    return { skippedEmptyImages };
+    return { skippedEmptyImages, warnings };
   } catch (err) {
     err.wiped = true;
     throw err;

@@ -19,16 +19,103 @@
  * main thread's module state.
  */
 
-/** Convert a data-URL string directly to a Blob using atob + Uint8Array. */
+/** Parse a data-URL into { mime, bytes }. Handles the legacy forms
+ *  the old slice-based parser mangled: no ';base64' (percent-encoded
+ *  SVG/text payloads), parameters before ';base64', and a missing
+ *  mime. Throws on anything that is not a well-formed data URL. */
+export function parseDataURL(dataURL) {
+  const m = /^data:([^;,]*((?:;[^;,=]+(?:=[^;,]*)?)*)),([\s\S]*)$/.exec(String(dataURL));
+  if (!m) throw new Error('not a data URL');
+  const mime = (m[1] || 'text/plain').toLowerCase();
+  const params = m[2] || '';
+  const payload = m[3];
+  let bytes;
+  if (/(^|;)base64($|;)/i.test(params)) {
+    const binary = atob(payload.replace(/\s/g, ''));
+    bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  } else {
+    bytes = new TextEncoder().encode(decodeURIComponent(payload));
+  }
+  return { mime, bytes };
+}
+
+/** Convert a data-URL string directly to a Blob, byte-for-byte. */
 export function dataURLtoBlob(dataURL) {
-  const comma = dataURL.indexOf(',');
-  const mime = dataURL.slice(5, dataURL.indexOf(';'));
-  const b64 = dataURL.slice(comma + 1);
-  const binary = atob(b64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  const { mime, bytes } = parseDataURL(dataURL);
   return new Blob([bytes], { type: mime });
 }
+
+/** Sniff the real image type from magic bytes (null = not an image
+ *  this app can display). A declared MIME type proves nothing: a
+ *  text/html payload or random bytes under an image key used to
+ *  export/import cleanly and restore as a broken chart. */
+export function sniffImageMime(bytes) {
+  if (!bytes || bytes.length < 4) return null;
+  const starts = (...sig) => sig.every((b, i) => bytes[i] === b);
+  if (starts(0x89, 0x50, 0x4e, 0x47)) return 'image/png';
+  if (starts(0xff, 0xd8, 0xff)) return 'image/jpeg';
+  if (starts(0x47, 0x49, 0x46, 0x38)) return 'image/gif';
+  if (starts(0x52, 0x49, 0x46, 0x46) && bytes.length >= 12
+    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image/webp';
+  if (starts(0x42, 0x4d)) return 'image/bmp';
+  if (starts(0x00, 0x00, 0x01, 0x00)) return 'image/x-icon';
+  if (bytes.length >= 12 && bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) {
+    const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
+    if (brand.startsWith('avif') || brand.startsWith('avis')) return 'image/avif';
+    if (brand.startsWith('heic') || brand.startsWith('heix') || brand.startsWith('mif1')) return 'image/heic';
+  }
+  // SVG is text: an XML/HTML prolog then an <svg root in the head.
+  const head = new TextDecoder('utf-8', { fatal: false }).decode(bytes.slice(0, 1024)).trimStart();
+  if (head.startsWith('<') && /<svg[\s>]/i.test(head)) return 'image/svg+xml';
+  return null;
+}
+
+/** Decode-validate an image Blob: magic bytes must say image, and
+ *  where the platform can decode off-DOM (main thread + worker both
+ *  have createImageBitmap in Chromium) the pixels must actually
+ *  decode — a truncated PNG passes the sniff and fails here.
+ *  Returns the sniffed mime; throws when the bytes are not a
+ *  decodable image. SVG skips the bitmap decode (support varies;
+ *  the sniff already proved an <svg root). */
+export async function validateImageBlob(blob) {
+  if (!blob || blob.size === 0) throw new Error('empty image');
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const mime = sniffImageMime(bytes);
+  if (!mime) throw new Error('not image data');
+  if (mime !== 'image/svg+xml' && typeof createImageBitmap === 'function') {
+    let bitmap = null;
+    try {
+      bitmap = await createImageBitmap(blob);
+    } catch {
+      throw new Error('image cannot be decoded');
+    } finally {
+      bitmap?.close?.();
+    }
+  }
+  return mime;
+}
+
+/** Shared key-shape predicates (round 9): ONE definition for export
+ *  and import. They used to differ by a weekday suffix, so an orphan
+ *  derived key with a non-weekday suffix was exported, manifested,
+ *  then dropped on import — the backup could never restore, and
+ *  export kept producing it. The id segment cannot contain '__'
+ *  (validated on import), so an ann_/notes_ key whose week id
+ *  contains '__thumb_' is never mistaken for a derived tier. */
+export const isDerivedKey = (k) => typeof k === 'string'
+  && /^sb_ds_[^_]+(?:_[^_]+)*?__(thumb|med)_.+$/.test(k);
+export const isImageKey = (k) => typeof k === 'string'
+  && (/^sb_ds_[^_]+(?:_[^_]+)*?__img_.+$/.test(k)
+    || /^sb_ev_[^_]+(?:_[^_]+)*?__img_.+$/.test(k));
+/** Dataset/event ids must fit the key grammar above. */
+export const isValidId = (id) => typeof id === 'string' && /^[^_\s]+(?:_[^_\s]+)*$/.test(id);
+
+export const sha256HexOf = async (data) => {
+  const buf = typeof data === 'string' ? new TextEncoder().encode(data) : data;
+  const digest = await crypto.subtle.digest('SHA-256', buf);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+};
 
 const dsPrefixFor = (id) => `sb_ds_${id}__`;
 
@@ -93,11 +180,24 @@ export const parseBackup = async (
   //     exactly as the old whole-database backups did.
   const manifestEntry = data.find(([k]) => k === 'sb_backup_manifest');
   // A present-but-malformed manifest must fail, not silently disable
-  // verification (round 5).
-  if (manifestEntry !== undefined && !(manifestEntry[1]?.v === 1 && manifestEntry[1].images && typeof manifestEntry[1].images === 'object')) {
+  // verification (round 5). v1 manifested images only; v2 (round 9)
+  // manifests EVERY entry, so tampered/truncated metadata and notes
+  // pictures are caught too. A manifest-less backup still imports
+  // (old files must restore) but the caller warns — silently
+  // accepting it hid exactly the corruption the manifest exists for.
+  const manifestOk = (m) => m && typeof m === 'object'
+    && ((m.v === 1 && m.images && typeof m.images === 'object' && !Array.isArray(m.images))
+      || (m.v === 2 && m.images && typeof m.images === 'object' && !Array.isArray(m.images)
+        && m.entries && typeof m.entries === 'object' && !Array.isArray(m.entries)));
+  if (manifestEntry !== undefined && !manifestOk(manifestEntry[1])) {
     throw new Error('Invalid backup: the checksum manifest is malformed. Nothing was changed.');
   }
   const manifest = manifestEntry ? manifestEntry[1].images : null;
+  const manifestEntries = manifestEntry?.[1]?.v === 2 ? manifestEntry[1].entries : null;
+  const warnings = [];
+  if (!manifestEntry) {
+    warnings.push('This backup has no checksum manifest, so its contents could not be verified. It was imported as-is.');
+  }
   const marker = data.find(([k]) => k === 'sb_dataset');
   const hasRegistry = data.some(([k]) => k === 'sb_datasets');
 
@@ -119,9 +219,31 @@ export const parseBackup = async (
     const registryEntry = data.find(([k]) => k === 'sb_datasets');
     const currentEntry = data.find(([k]) => k === 'sb_current_dataset');
     const registry = registryEntry?.[1];
-    const isDatasetEntry = (d) => d && typeof d === 'object' && typeof d.id === 'string' && d.id !== '' && typeof d.index === 'string' && d.index !== '' && Number.isFinite(d.year);
-    if (!Array.isArray(registry) || registry.length === 0 || !registry.every(isDatasetEntry)) {
-      throw new Error('Invalid backup: the dataset list (sb_datasets) is missing, empty, or malformed.');
+    const isDatasetEntry = (d) => d && typeof d === 'object' && isValidId(d.id) && typeof d.index === 'string' && d.index !== '' && Number.isFinite(d.year);
+    if (!Array.isArray(registry) || registry.length === 0 || !registry.every(isDatasetEntry)
+      || new Set(registry.map((d) => d.id)).size !== registry.length) {
+      throw new Error('Invalid backup: the dataset list (sb_datasets) is missing, empty, malformed, or has duplicate/invalid ids.');
+    }
+    // Registry cross-check (round 9): data keys naming a dataset the
+    // registry does not list are ghost data — restored but invisible,
+    // and legacy flat keys land in the default dataset, which must
+    // therefore be registered. Both used to import silently.
+    const registeredIds = new Set(registry.map((d) => d.id));
+    let usesLegacyDefault = false;
+    for (const [k] of data) {
+      if (typeof k !== 'string' || !k.startsWith('sb_')) continue;
+      if (k.startsWith('sb_ds_')) {
+        const id = k.slice(6).split('__')[0];
+        if (!registeredIds.has(id)) {
+          throw new Error(`Invalid backup: it contains data for dataset "${id}", which is not in the dataset list. Nothing was changed.`);
+        }
+      } else if (!['sb_datasets', 'sb_current_dataset', 'sb_groups', 'sb_events', 'sb_dataset', 'sb_backup_manifest'].includes(k)
+        && !k.startsWith('sb_ev_')) {
+        usesLegacyDefault = true;
+      }
+    }
+    if (usesLegacyDefault && !registeredIds.has(defaultDatasetId)) {
+      throw new Error('Invalid backup: it contains legacy data for the default dataset, which is not in the dataset list. Nothing was changed.');
     }
     if (currentEntry !== undefined) {
       const cur = currentEntry[1];
@@ -142,7 +264,7 @@ export const parseBackup = async (
     // dataset; validate it the same way as the whole-DB registry above.
     if (marker !== undefined) {
       const m = marker[1];
-      if (!m || typeof m !== 'object' || typeof m.id !== 'string' || m.id === '' || typeof m.index !== 'string' || m.index === '' || !Number.isFinite(m.year)) {
+      if (!m || typeof m !== 'object' || !isValidId(m.id) || typeof m.index !== 'string' || m.index === '' || !Number.isFinite(m.year)) {
         throw new Error('Invalid backup: the dataset marker (sb_dataset) is malformed.');
       }
     }
@@ -159,6 +281,11 @@ export const parseBackup = async (
           throw new Error('Invalid backup: it mixes data from multiple index/year datasets.');
         }
         normalised.push([k, v]);
+      } else if (k === 'sb_groups' || k === 'sb_events' || k.startsWith('sb_ev_')) {
+        // Round 9: groups/events are global. A single-dataset backup
+        // carrying them used to have them mangled under the dataset
+        // prefix (sb_ds_<id>__groups), where nothing ever read them.
+        normalised.push([k, v]);
       } else {
         normalised.push([`${targetPrefix}${k.slice(3)}`, v]); // legacy flat key
       }
@@ -172,55 +299,111 @@ export const parseBackup = async (
     importTargetId = target.id;
   }
 
-  // Split the backup into image entries and everything else, BEFORE
-  // wiping — the split is needed for the validation below. Thumbnails
-  // and mediums are skipped: initStorage regenerates them from the
-  // full images after import. (Week ids may contain '_', so the
-  // derived pattern must allow underscores before the day name —
-  // round 8 MED9: 'thumb_my_week_Monday' used to be exported and
-  // manifested, then dropped here, making the backup unrestorable.)
-  //
-  // Round 8 MED8: classify by KEY SHAPE, not by value alone. The old
-  // value-first test let garbage under an __img_ key (a plain string,
-  // an object) slip past the manifest checks into otherEntries and be
-  // stored as-is, and turned a data-URL stored under an ann_ key into
-  // a Blob where an annotation array belongs. Now: a true image key
-  // must hold a data-URL string, and image data under a non-image,
-  // non-derived key is corruption — both throw before anything is
-  // wiped, manifest or no manifest.
-  // The dataset/event id segment cannot contain '__' (single
-  // underscores only), so an ann_/notes_ key whose week id happens to
-  // contain '__img_'/'__thumb_' is never mistaken for an image tier.
-  const isDerivedKey = (k) => /^sb_ds_[^_]+(?:_[^_]+)*?__(thumb|med)_.+$/.test(k);
-  const isImageKey = (k) => /^sb_ds_[^_]+(?:_[^_]+)*?__img_.+$/.test(k)
-    || /^sb_ev_[^_]+(?:_[^_]+)*?__img_.+$/.test(k);
-  for (const [k, v] of normalised) {
-    if (isDerivedKey(k)) continue; // dropped below, whatever it holds
-    if (isImageKey(k)) {
-      if (typeof v !== 'string' || !v.startsWith('data:')) {
-        throw new Error(`Invalid backup: the image stored under "${k}" is corrupted (not image data). Nothing was changed.`);
+  // Groups/events validation (round 9): these global registries used
+  // to pass through unvalidated — a malformed entry was filtered out
+  // at load, then the orphan sweep deleted its grid and pictures.
+  // Reject before the wipe instead. Event data keys must name a
+  // registered event when a registry is present.
+  const groupsEntry = normalised.find(([k]) => k === 'sb_groups');
+  if (groupsEntry !== undefined) {
+    const g = groupsEntry[1];
+    const ok = Array.isArray(g) && g.every((x) => x && typeof x === 'object'
+      && isValidId(x.id) && typeof x.name === 'string' && x.name !== ''
+      && typeof x.query === 'string' && x.query !== '')
+      && new Set(g.map((x) => x.id)).size === g.length;
+    if (!ok) throw new Error('Invalid backup: the groups list (sb_groups) is malformed. Nothing was changed.');
+  }
+  const eventsEntry = normalised.find(([k]) => k === 'sb_events');
+  let eventIds = null;
+  if (eventsEntry !== undefined) {
+    const ev = eventsEntry[1];
+    const ok = Array.isArray(ev) && ev.every((x) => x && typeof x === 'object'
+      && isValidId(x.id) && typeof x.name === 'string' && x.name !== ''
+      && typeof x.index === 'string' && x.index !== '')
+      && new Set(ev.map((x) => x.id)).size === ev.length;
+    if (!ok) throw new Error('Invalid backup: the events list (sb_events) is malformed. Nothing was changed.');
+    eventIds = new Set(ev.map((x) => x.id));
+    for (const [k] of normalised) {
+      if (!k.startsWith('sb_ev_')) continue;
+      const rest = k.slice('sb_ev_'.length);
+      const imgAt = rest.indexOf('__img_');
+      const id = imgAt === -1 ? rest : rest.slice(0, imgAt);
+      if (!eventIds.has(id)) {
+        throw new Error(`Invalid backup: it contains data for event "${id}", which is not in the events list. Nothing was changed.`);
       }
-    } else if (typeof v === 'string' && v.startsWith('data:image')) {
-      throw new Error(`Invalid backup: image data is stored under "${k}", which is not an image entry — the file is corrupted. Nothing was changed.`);
     }
   }
-  const imageEntries = normalised.filter(([k]) => isImageKey(k));
-  const otherEntries = normalised.filter(([k]) => !isImageKey(k) && !isDerivedKey(k));
 
-  // Decode every image BEFORE wiping: a corrupt/truncated base64 image
-  // (atob throws InvalidCharacterError) must fail here, while the old
-  // database is still intact — never after the wipe, which used to leave
-  // a half-restored database. The Blobs are held in memory and written
-  // after the wipe, so each image is decoded exactly once.
-  // Manifest completeness: an image listed in the manifest but absent
-  // from the file means the backup was truncated — fail before wiping.
+  // Split the backup into image entries and everything else, BEFORE
+  // wiping. Derived tiers are dropped and regenerated — EXCEPT when
+  // the original is missing: a thumb/med-only chart is the only copy
+  // left, and dropping it silently lost the picture (round 9). The
+  // best surviving tier (medium over thumb) is promoted to the image
+  // entry and the caller warns. Key-shape classification is round 8
+  // MED8, now via the shared predicates export also uses.
+  const derivedByImgKey = new Map(); // imgKey -> { med?: [k,v], thumb?: [k,v] }
+  for (const [k, v] of normalised) {
+    if (!isDerivedKey(k)) continue;
+    const tier = k.includes('__med_') ? 'med' : 'thumb';
+    const imgKey = k.replace(/__(thumb|med)_/, '__img_');
+    const slot = derivedByImgKey.get(imgKey) ?? {};
+    slot[tier] = [k, v];
+    derivedByImgKey.set(imgKey, slot);
+  }
+  const promotedKeys = new Set();
+  const imageEntries = [];
+  const otherEntries = [];
+  for (const [k, v] of normalised) {
+    if (isDerivedKey(k)) continue;
+    if (isImageKey(k)) { imageEntries.push([k, v]); continue; }
+    if (typeof v === 'string' && v.startsWith('data:image')) {
+      throw new Error(`Invalid backup: image data is stored under "${k}", which is not an image entry — the file is corrupted. Nothing was changed.`);
+    }
+    otherEntries.push([k, v]);
+  }
+  const presentImgKeys = new Set(imageEntries.map(([k]) => k));
+  for (const [imgKey, slot] of derivedByImgKey) {
+    if (presentImgKeys.has(imgKey)) continue; // original present: tiers regenerate
+    const best = slot.med ?? slot.thumb;
+    if (!best) continue;
+    const [fromKey, v] = best;
+    if (typeof v !== 'string' || !v.startsWith('data:')) {
+      throw new Error(`Invalid backup: the only surviving copy of the chart under "${fromKey}" is corrupted (not image data). Nothing was changed.`);
+    }
+    imageEntries.push([imgKey, v]);
+    promotedKeys.add(imgKey);
+    warnings.push(`The original of ${imgKey} was missing, so its surviving ${slot.med ? 'medium' : 'thumbnail'} copy was restored instead.`);
+  }
+  for (const [k, v] of imageEntries) {
+    if (typeof v !== 'string' || !v.startsWith('data:')) {
+      throw new Error(`Invalid backup: the image stored under "${k}" is corrupted (not image data). Nothing was changed.`);
+    }
+  }
+
+  // Dangling event pictures (round 9): a grid cell pointing at a
+  // picture the backup does not contain would restore as a broken
+  // cell. Reject before the wipe.
+  const presentAllImg = new Set(imageEntries.map(([k]) => k));
+  for (const [k, v] of otherEntries) {
+    if (!k.startsWith('sb_ev_') || k.includes('__img_')) continue;
+    const rows = v && typeof v === 'object' && Array.isArray(v.rows) ? v.rows : [];
+    for (const row of rows) {
+      const cells = row && typeof row === 'object' && row.cells && typeof row.cells === 'object' ? row.cells : {};
+      for (const cell of Object.values(cells)) {
+        if (cell && typeof cell === 'object' && cell.t === 'image'
+          && typeof cell.key === 'string' && !presentAllImg.has(cell.key)) {
+          throw new Error(`Invalid backup: an event picture ("${cell.key}") is referenced by its grid but missing from the file. Nothing was changed.`);
+        }
+      }
+    }
+  }
+
+  // Manifest completeness: a listed image absent from the file means
+  // truncation. Promoted tiers were never manifested by old exports,
+  // so they warn (above) instead of failing coverage.
   if (manifest) {
-    const present = new Set(imageEntries.map(([k]) => k));
-    // Manifest entries for derived tiers are ignored: older exports
-    // manifested an underscore-week thumb that import drops and
-    // regenerates (MED9) — that backup must still restore.
-    const absent = Object.keys(manifest).filter((k) => !present.has(k) && !isDerivedKey(k));
-    const uncovered = [...present].filter((k) => !manifest[k]);
+    const absent = Object.keys(manifest).filter((k) => !presentAllImg.has(k) && !isDerivedKey(k));
+    const uncovered = [...presentAllImg].filter((k) => !manifest[k] && !promotedKeys.has(k));
     if (uncovered.length > 0) {
       throw new Error(`Invalid backup: ${uncovered.length} image(s) have no checksum in the manifest — the file is corrupted or tampered. Nothing was changed.`);
     }
@@ -228,43 +411,81 @@ export const parseBackup = async (
       throw new Error(`Invalid backup: ${absent.length} image(s) listed in the checksum manifest are missing from the file — it is truncated or corrupted. Nothing was changed.`);
     }
   }
+
+  // Decode + decode-validate every image BEFORE wiping, and verify
+  // checksums. The Blobs are held in memory and written after the
+  // wipe, so each image is decoded exactly once.
   const imageBlobs = new Map();
   const skippedEmptyImages = [];
-  // Batched 8-wide: checksum hashing is native/async, so overlapping
-  // it with the next decodes keeps verification near-free.
+  let cryptoUnavailable = false;
+  const verifyHash = async (k, expected, data) => {
+    if (!expected) return;
+    try {
+      const hex = await sha256HexOf(data);
+      if (hex !== expected) {
+        throw new Error(`Invalid backup: the entry stored under "${k}" does not match its checksum — the backup file is corrupted. Nothing was changed.`);
+      }
+    } catch (err) {
+      if (err.message?.includes('checksum')) throw err;
+      cryptoUnavailable = true; // warned below, never silent
+    }
+  };
   for (let i = 0; i < imageEntries.length; i += 8) {
     await Promise.all(imageEntries.slice(i, i + 8).map(async ([k, v]) => {
-      let blob;
+      let parsed;
       try {
-        blob = dataURLtoBlob(v);
+        parsed = parseDataURL(v);
       } catch {
         throw new Error(`Invalid backup: the image stored under "${k}" is corrupted (bad base64 data). Nothing was changed.`);
       }
-      if (blob.size === 0) {
-        // L6: skip 0-byte images, report them, import the rest.
-        skippedEmptyImages.push(k);
+      if (!parsed.mime.startsWith('image/')) {
+        throw new Error(`Invalid backup: the image stored under "${k}" is corrupted (not image data). Nothing was changed.`);
+      }
+      if (parsed.bytes.length === 0) {
+        skippedEmptyImages.push(k); // L6: skip, report, import the rest
         return;
       }
-      // Integrity: when the backup carries a manifest, every image
-      // must match its SHA-256 — silent file corruption fails here,
-      // before anything is wiped, instead of restoring damaged charts.
-      if (manifest && manifest[k]) {
-        try {
-          const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
-          const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
-          if (hex !== manifest[k]) {
-            throw new Error(`Invalid backup: the image stored under "${k}" does not match its checksum — the backup file is corrupted. Nothing was changed.`);
-          }
-        } catch (err) {
-          if (err.message?.includes('checksum')) throw err;
-          // No WebCrypto (old environment): skip verification.
-        }
+      let blob = new Blob([parsed.bytes], { type: parsed.mime });
+      let sniffed;
+      try {
+        sniffed = await validateImageBlob(blob);
+      } catch {
+        throw new Error(`Invalid backup: the image stored under "${k}" is corrupted (not a decodable image). Nothing was changed.`);
       }
+      // Bytes are truth: a mislabelled mime is corrected, not stored.
+      if (sniffed !== parsed.mime) blob = new Blob([parsed.bytes], { type: sniffed });
+      await verifyHash(k, manifest?.[k], parsed.bytes);
+      if (manifestEntries) await verifyHash(k, manifestEntries[k], parsed.bytes);
       imageBlobs.set(k, blob);
     }));
-    // Yield between batches so the main-thread fallback stays alive.
     await new Promise((r) => setTimeout(r, 0));
   }
 
-  return { otherEntries, imageBlobs, importTargetId, wipeAll, wipePrefix, skippedEmptyImages };
+  // Manifest v2: every non-image entry is checksummed too. Absent
+  // listed entries = truncation; uncovered entries in a whole-DB
+  // backup = tampering (single-dataset normalisation adds registry
+  // entries the manifest never saw, so coverage is whole-DB only).
+  if (manifestEntries) {
+    const presentKeys = new Set([...otherEntries.map(([k]) => k), ...presentAllImg]);
+    const absent = Object.keys(manifestEntries).filter((k) => !presentKeys.has(k) && !isDerivedKey(k));
+    if (absent.length > 0) {
+      throw new Error(`Invalid backup: ${absent.length} entr${absent.length === 1 ? 'y' : 'ies'} listed in the checksum manifest are missing from the file — it is truncated or corrupted. Nothing was changed.`);
+    }
+    if (wipeAll) {
+      const uncovered = [...presentKeys].filter((k) => !manifestEntries[k] && !promotedKeys.has(k));
+      if (uncovered.length > 0) {
+        throw new Error(`Invalid backup: ${uncovered.length} entr${uncovered.length === 1 ? 'y has' : 'ies have'} no checksum in the manifest — the file is corrupted or tampered. Nothing was changed.`);
+      }
+    }
+    for (let i = 0; i < otherEntries.length; i += 16) {
+      await Promise.all(otherEntries.slice(i, i + 16).map(async ([k, v]) => {
+        await verifyHash(k, manifestEntries[k], JSON.stringify(v ?? null));
+      }));
+    }
+  }
+  if (cryptoUnavailable) {
+    warnings.push('Checksums could not be verified in this browser, so the backup was imported unverified.');
+  }
+
+  return { otherEntries, imageBlobs, importTargetId, wipeAll, wipePrefix, skippedEmptyImages, warnings };
 };

@@ -35,7 +35,7 @@ test('backup manifest verifies images and rejects tampering', async ({ page }) =
     return { hasManifest, tamperError, restored: !!url };
   }, { pngB64: png.toString('base64'), weekId });
   expect(out.hasManifest).toBe(true);
-  expect(out.tamperError).toContain('checksum');
+  expect(out.tamperError).toMatch(/checksum|not a decodable image/); // round 9: decode-validate may catch it first
   expect(out.restored).toBe(true);
 });
 
