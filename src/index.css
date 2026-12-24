@@ -271,3 +271,23 @@ img { -webkit-user-drag: none; user-drag: none; }
   background: rgba(127,29,29,.9) !important;
   color: #fecaca !important;
 }
+
+/* Round 12 a11y: visible keyboard focus over glass. The glass
+   box-shadows (!important) used to swallow focus rings entirely. */
+button:focus-visible, input:focus-visible, select:focus-visible,
+textarea:focus-visible, a:focus-visible, [tabindex]:focus-visible {
+  outline: 2px solid #ffffff !important;
+  outline-offset: 2px;
+}
+.glass-header button:focus-visible, .lb-glass-btn:focus-visible,
+.glass-capsule:focus-visible, .detail-glass-btn:focus-visible {
+  outline: 2px solid #ffffff !important;
+  outline-offset: 2px;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.4), 0 0 0 4px rgba(41,98,255,.85) !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

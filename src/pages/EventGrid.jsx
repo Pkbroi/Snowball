@@ -3,6 +3,7 @@ import { getEventCellImage, getEventCellOriginalUrl, getEventGrid, saveEventGrid
 import { validateDecodableImage, sanitizeAnnotations } from '../data/exportChart.js';
 import ChartLightbox from '../components/ChartLightbox.jsx';
 import ReadOnlyMarks from '../components/ReadOnlyMarks.jsx';
+import { openMenuFromKeyboard } from '../components/useDialogTrap.js';
 
 /* ── Event grid ──
    The freeform grid for one event: plain boxes, no names, no day
@@ -156,6 +157,7 @@ const EventCell = memo(function EventCell({
       onClick={(e) => handlers.cellClick(e, rowId, colId, cell)}
       onDoubleClick={() => handlers.cellDoubleClick(rowId, colId, cell)}
       onContextMenu={(e) => handlers.cellContextMenu(e, rowId, colId)}
+      onKeyDown={(e) => openMenuFromKeyboard(e, (ev) => handlers.cellContextMenu(ev, rowId, colId))}
       onDragOver={(e) => handlers.cellDragOver(e, key)}
       onDragLeave={() => handlers.cellDragLeave(key)}
       onDrop={(e) => handlers.cellDrop(e, rowId, colId)}
@@ -992,6 +994,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
             style={{ left: menu.x, top: menu.y }}
           >
             <button
+              autoFocus
               data-testid="ev-ctx-add-left"
               disabled={locked}
               title={locked ? 'Locked — unlock to adjust rows/columns' : undefined}

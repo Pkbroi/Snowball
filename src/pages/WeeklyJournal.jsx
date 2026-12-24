@@ -27,6 +27,7 @@ import EventGrid from './EventGrid.jsx';
 import { scoreParamMap, scoreVerdict } from '../data/rules.js';
 import { idxSlug } from '../utils/slug.js';
 import { handleKbNav } from '../utils/kbNav.js';
+import { useDialogTrap, openMenuFromKeyboard } from '../components/useDialogTrap.js';
 
 // Weekday slots in column order. Rows align days BY NAME (round 8
 // LOW33), like the group view already did: a week whose stored days
@@ -46,14 +47,21 @@ const daysByWeekday = (days, placeholder) =>
 // dropdown's scan counts them; other weeks count the matching
 // days the scan returned.
 function countGroupMatchedDays(weeks, parsed) {
+  // Round 12: count what is actually shown as matched — day-outline
+  // matches, plus ONE per week matched only by a rem= branch (its
+  // five day cells are empty gaps; counting them read "5 matched"
+  // over a row of gaps).
   let n = 0;
   for (const w of weeks ?? []) {
     const remarks = w.days?.find((d) => d.remarks)?.remarks ?? '';
-    const remBranchMatches = !!parsed && parsed.orGroups.some((group) =>
-      group.length > 0
-      && group.every((term) => term.type === 'remarks')
-      && dayMatchesQuery({ orGroups: [group] }, { tags: [], notes: '', remarks }));
-    n += remBranchMatches ? WEEKDAYS.length : (w.days?.length ?? 0);
+    let days = 0;
+    for (const d of w.days ?? []) {
+      if (dayOutlineMatchesQuery(parsed, {
+        tags: (d.tags ?? []).map((t) => String(t).toLowerCase()),
+        notes: String(d.notes ?? '').toLowerCase(), remarks,
+      })) days++;
+    }
+    n += days > 0 ? days : (remarksMatchQuery(parsed, remarks) ? 1 : 0);
   }
   return n;
 }
@@ -120,6 +128,7 @@ function EvalReportFace({ scores, params: paramsProp }) {
 const RemarksEditor = lazy(() => import('./RemarksEditor.jsx'));
 
 function RemarksModal({ trade, onClose }) {
+  const dialogRef = useDialogTrap();
   const [content, setContent] = useState(() => getRemarks(trade.id) ?? trade.remarks ?? '');
   const [saveStatus, setSaveStatus] = useState('');
   const timeoutRef = useRef(null);
@@ -172,6 +181,7 @@ function RemarksModal({ trade, onClose }) {
       onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
     >
       <div
+        ref={dialogRef} role="dialog" aria-modal="true" aria-label="Remarks"
         className="w-full max-w-4xl layer-surface rounded-xl flex flex-col animate-expand remarks-modal-container"
         style={{ maxHeight: '90vh' }}
       >
@@ -192,7 +202,7 @@ function RemarksModal({ trade, onClose }) {
             </div>
           </div>
           <button
-            onClick={onClose}
+            onClick={onClose} aria-label="Close remarks"
             className="flex items-center justify-center w-8 h-8 rounded-full bg-[#212121] border border-[#262626] text-on-surface hover:bg-surface-bright transition-colors shrink-0"
           >
             <span className="material-symbols-outlined text-[18px]">close</span>
@@ -242,10 +252,14 @@ const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov
 function fmtCapsuleDate(iso) {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso ?? ''));
   if (!m) return '';
-  const mon = MONTHS[Number(m[2]) - 1];
-  return mon ? `${mon} ${Number(m[3])}` : '';
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const mon = MONTHS[mo - 1];
+  // Round 12: reject impossible dates (2026-02-30, day 99) instead
+  // of rendering them; a stored invalid date shows no capsule.
+  if (!mon || d < 1 || d > new Date(y, mo, 0).getDate()) return '';
+  return `${mon} ${d}`;
 }
-function DateCapsule({ iso }) {
+function DateCapsule({ iso, belowBadge = false }) {
   const label = fmtCapsuleDate(iso);
   if (!label) return null;
   return (
@@ -254,7 +268,9 @@ function DateCapsule({ iso }) {
       aria-hidden="true"
       className="absolute z-[5] pointer-events-none rounded-full text-white font-bold"
       style={{
-        top: 'calc(4px * var(--tz, 1))', right: 'calc(4px * var(--tz, 1))',
+        // Round 12: sit below the outcome badge when one is present
+        // (same corner — the capsule used to hide underneath it).
+        top: belowBadge ? 'calc(20px * var(--tz, 1))' : 'calc(4px * var(--tz, 1))', right: 'calc(4px * var(--tz, 1))',
         padding: 'calc(1.5px * var(--tz, 1)) calc(5px * var(--tz, 1))',
         fontSize: 'calc(6px * var(--tz, 1))', lineHeight: 1.25, letterSpacing: '0.02em',
         background: '#000000',
@@ -479,7 +495,7 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
           </div>
           <EvalReportFace scores={ruleScores} />
         </div>
-        {!evaluation && <DateCapsule iso={getTradeDate(weekId, day.day)} />}
+        {!evaluation && <DateCapsule iso={getTradeDate(weekId, day.day)} belowBadge={!!day.outcome} />}
         {dragging && (
           <div className="absolute inset-0 z-10 pointer-events-none flex flex-col items-center justify-center gap-[calc(2px*var(--tz))] bg-black/60">
             <span className="material-symbols-outlined text-[calc(20px*var(--tz))] text-white">file_upload</span>
@@ -599,13 +615,13 @@ const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWe
     >
 
       {/* ── Week label — editable ── */}
-      <div data-testid={`week-label-${trade.id}`} onContextMenu={(e) => onWeekContextMenu(e, trade.id)} className={`p-[calc(12px*var(--tz))] border-r border-outline-variant flex flex-col justify-center gap-[calc(4px*var(--tz))] relative group/del`}>
+      <div data-testid={`week-label-${trade.id}`} onContextMenu={(e) => onWeekContextMenu(e, trade.id)} onKeyDown={(e) => openMenuFromKeyboard(e, (ev) => onWeekContextMenu(ev, trade.id))} title="Right-click or Shift+F10 for row options" className={`p-[calc(12px*var(--tz))] border-r border-outline-variant flex flex-col justify-center gap-[calc(4px*var(--tz))] relative group/del`}>
         {trade.isCustom && (
           <button 
             onClick={() => onDeleteWeek(trade.id)}
             data-testid={`delete-week-${trade.id}`}
             aria-label="Delete week"
-            className="absolute top-1 right-1 opacity-0 group-hover/del:opacity-100 hover:bg-error/20 hover:text-error text-on-surface-variant p-0.5 rounded transition-all"
+            className="absolute top-1 right-1 opacity-0 group-hover/del:opacity-100 focus:opacity-100 hover:bg-error/20 hover:text-error text-on-surface-variant p-0.5 rounded transition-all"
             title="Delete custom week"
           >
             <span className="material-symbols-outlined text-[calc(14px*var(--tz))]">delete</span>
@@ -685,6 +701,8 @@ const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWe
       <div 
         className={`p-[calc(12px*var(--tz))] flex items-start relative group/rem cursor-pointer hover:bg-surface-bright transition-colors border-b border-[#262626] ${remarksMatch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
         data-testid={`remarks-cell-${trade.id}`}
+        tabIndex={0} role="button" aria-label="Edit remarks"
+        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpenRemarks(trade); } }}
         onClick={() => onOpenRemarks(trade)}
         title="Click to add or edit remarks"
       >
@@ -1034,6 +1052,7 @@ function SettingsModal({ onClose }) {
    GoTo Modal
 ═══════════════════════════════════════════ */
 function GoToModal({ onClose, onApply }) {
+  const dialogRef = useDialogTrap();
   const [tab, setTab] = useState('date'); // 'date' | 'range'
   const [dateVal, setDateVal] = useState('');
   const [rangeFrom, setRangeFrom] = useState('');
@@ -1047,7 +1066,7 @@ function GoToModal({ onClose, onApply }) {
 
   return (
     <div className="fixed inset-0 z-[60] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="bg-surface-container-high rounded-xl p-6 w-[340px] shadow-2xl flex flex-col gap-4 animate-expand">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="Go to" className="bg-surface-container-high rounded-xl p-6 w-[340px] shadow-2xl flex flex-col gap-4 animate-expand">
         <div className="flex justify-between items-center mb-2">
           <h2 className="font-headline-sm text-on-surface font-bold">Go to</h2>
           <button onClick={onClose} className="text-on-surface-variant hover:text-on-surface transition-colors p-1 rounded-full hover:bg-surface-bright">
@@ -1136,6 +1155,7 @@ function GoToModal({ onClose, onApply }) {
    Add Dataset Modal — new (index, year) combination
 ═══════════════════════════════════════════ */
 function AddDatasetModal({ onClose, onCreated }) {
+  const dialogRef = useDialogTrap();
   const [indexName, setIndexName] = useState('');
   const [year, setYear] = useState(new Date().getFullYear());
   const [error, setError] = useState('');
@@ -1165,7 +1185,7 @@ function AddDatasetModal({ onClose, onCreated }) {
 
   return (
     <div className="fixed inset-0 z-[60] bg-black/50 flex items-center justify-center p-4" onClick={(e) => { if (e.target === e.currentTarget && !saving) onClose(); }}>
-      <form onSubmit={handleSubmit} className="bg-surface-container-high border border-[#262626] rounded-xl p-6 w-[340px] shadow-2xl flex flex-col gap-4 animate-expand">
+      <form ref={dialogRef} role="dialog" aria-modal="true" aria-label="Add index or year" onSubmit={handleSubmit} className="bg-surface-container-high border border-[#262626] rounded-xl p-6 w-[340px] shadow-2xl flex flex-col gap-4 animate-expand">
         <div className="flex justify-between items-center">
           <h2 className="font-headline-sm text-on-surface font-bold">Add index / year</h2>
           <button type="button" onClick={onClose} disabled={saving} className="bg-black text-white hover:bg-[#1a1a1a] transition-colors p-1.5 rounded-full disabled:opacity-30">
@@ -1225,7 +1245,7 @@ function AddDatasetModal({ onClose, onCreated }) {
 function fmtGroupDate(iso) {
   if (!iso) return '';
   const d = new Date(`${iso}T12:00:00`);
-  return Number.isNaN(d.getTime()) ? iso : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+  return Number.isNaN(d.getTime()) || fmtCapsuleDate(iso) === '' ? '' : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 }
 function GroupDayCell({ week, day, onOpen, evaluation = false, rowIndex = 0, colIndex = 0 }) {
   // Round 8 MED25: key the thumb to this cell (same pattern as
@@ -1711,6 +1731,7 @@ function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDa
    then Save. Same popup style as Add index / year. Saving creates
    the event (in the separate events format) and opens its grid. */
 function NewEventModal({ onClose, onCreated }) {
+  const dialogRef = useDialogTrap();
   const [eventName, setEventName] = useState('');
   const [indexName, setIndexName] = useState('');
   const [error, setError] = useState('');
@@ -1740,7 +1761,7 @@ function NewEventModal({ onClose, onCreated }) {
 
   return (
     <div className="fixed inset-0 z-[60] bg-black/50 flex items-center justify-center p-4" onClick={(e) => { if (e.target === e.currentTarget && !saving) onClose(); }}>
-      <form onSubmit={handleSubmit} className="bg-surface-container-high border border-[#262626] rounded-xl p-6 w-[340px] shadow-2xl flex flex-col gap-4 animate-expand">
+      <form ref={dialogRef} role="dialog" aria-modal="true" aria-label="New event" onSubmit={handleSubmit} className="bg-surface-container-high border border-[#262626] rounded-xl p-6 w-[340px] shadow-2xl flex flex-col gap-4 animate-expand">
         <div className="flex justify-between items-center">
           <h2 className="font-headline-sm text-on-surface font-bold">New event</h2>
           <button type="button" onClick={onClose} disabled={saving} className="bg-black text-white hover:bg-[#1a1a1a] transition-colors p-1.5 rounded-full disabled:opacity-30">
@@ -2870,15 +2891,19 @@ export default function WeeklyJournal() {
   // groups), over the rows actually shown: a day counts when it
   // matches the whole query, rem= included, same as groups.
   const matchedDayCount = useMemo(() => {
+    // Round 12 semantics, same as groups: day-outline matches, plus
+    // one per week matched only by a rem= branch (gap row).
     if (!search.trim() || !parsedQuery) return 0;
     if (allYears) {
       let n = 0;
       for (const w of filteredStack ?? []) {
+        let days = 0;
         for (const d of w.days) {
-          if (dayMatchesQuery(parsedQuery, {
+          if (dayOutlineMatchesQuery(parsedQuery, {
             tags: d.tags.map((t) => String(t).toLowerCase()), notes: d.notes, remarks: w.remarks,
-          })) n++;
+          })) days++;
         }
+        n += days > 0 ? days : (remarksMatchQuery(parsedQuery, w.remarks) ? 1 : 0);
       }
       return n;
     }
@@ -2889,9 +2914,11 @@ export default function WeeklyJournal() {
       if (!shown.has(t)) return;
       const e = searchIndex[i];
       if (!e) return;
+      let days = 0;
       for (const de of Object.values(e.days)) {
-        if (dayMatchesQuery(parsedQuery, { tags: de.tags, notes: de.notes, remarks: e.remarks })) n++;
+        if (dayOutlineMatchesQuery(parsedQuery, { tags: de.tags, notes: de.notes, remarks: e.remarks })) days++;
       }
+      n += days > 0 ? days : (remarksMatchQuery(parsedQuery, e.remarks) ? 1 : 0);
     });
     return n;
   }, [search, parsedQuery, allYears, filteredStack, searchIndex, filtered, allTrades]);
@@ -2952,6 +2979,7 @@ export default function WeeklyJournal() {
           style={{ left: weekCtxMenu.x, top: weekCtxMenu.y }}
         >
           <button
+            autoFocus
             data-testid="ctx-add-above"
             onClick={() => { insertRow(weekCtxMenu.weekId, 'above'); setWeekCtxMenu(null); }}
             className="flex w-full items-center rounded-full border border-[#262626] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors"
@@ -2975,13 +3003,13 @@ export default function WeeklyJournal() {
         <main className="flex-1 flex flex-col h-full bg-black relative overflow-hidden">
 
           {/* Top App Bar */}
-          <header className="glass-header bg-[#212121] border-b border-[#262626] flex items-center w-full px-md md:px-lg h-12 shrink-0 z-30 gap-4">
+          <header className="glass-header bg-[#212121] border-b border-[#262626] flex items-center w-full px-md md:px-lg h-12 shrink-0 z-30 gap-4 overflow-x-auto custom-scrollbar">
             {/* Left: title + search */}
-            <div className="flex items-center gap-4 flex-1 min-w-0">
-              <span className="font-headline-lg text-headline-lg font-bold text-primary shrink-0">Snowball</span>
+            <div className="flex items-center gap-4 flex-1 min-w-[230px]">
+              <span className="font-headline-lg text-headline-lg font-bold text-primary shrink-0 max-[1150px]:hidden">Snowball</span>
 
               {/* Inline search bar — matte black with bold white text, like the header buttons */}
-              <div className="relative flex items-center w-full max-w-sm">
+              <div className="relative flex items-center w-full max-w-sm min-w-[150px]">
                 <span className="material-symbols-outlined absolute left-3 text-white text-[18px] pointer-events-none">search</span>
                 <input
                   ref={searchInputRef}
@@ -3360,7 +3388,8 @@ export default function WeeklyJournal() {
                   >
                     {/* Header row — matte black with bold white text, like the header buttons */}
                     <div
-                      className="grid border-b border-[#262626] bg-black font-label-md font-bold text-white uppercase tracking-wider w-full"
+                      data-testid="weekday-header"
+                      className="sticky top-0 z-20 grid border-b border-[#262626] bg-black font-label-md font-bold text-white uppercase tracking-wider w-full"
                       style={{
                         gridTemplateColumns,
                         fontSize: 'calc(14px * var(--tz))',
@@ -3449,7 +3478,7 @@ export default function WeeklyJournal() {
               </div>{/* end grid wrapper */}
               {!eventMode && !activeGroup && (
                 <div data-testid="journal-footer" className="py-6 text-center text-[12px] font-semibold tracking-[0.08em] text-[#5a5a5a]">
-                  {currentDataset.index} · {allYears ? 'All years' : currentDataset.year} · {allTrades.length} {allTrades.length === 1 ? 'week' : 'weeks'}
+                  {currentDataset.index} · {allYears ? 'All years' : currentDataset.year} · {(() => { const shown = allYears ? (filteredStack?.length ?? 0) : filtered.length; const total = allYears ? null : allTrades.length; return total !== null && shown !== total ? `${shown} of ${total} weeks` : `${shown} ${shown === 1 ? 'week' : 'weeks'}`; })()}
                 </div>
               )}
 

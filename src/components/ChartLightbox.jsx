@@ -2,6 +2,7 @@ import { useRef, useState, useCallback, useEffect, useMemo } from 'react';
 import { AnnArrow, AnnPencil, AnnTrendline, PencilStroke } from './annIcons.jsx';
 import { pencilTopPoint, RESIZE_DIRS, RESIZE_HANDLE_POS, ANN_ARROW_STYLE } from './annMarks.js';
 import { exportChartPng, sanitizeAnnotations } from '../data/exportChart.js';
+import { useDialogTrap } from './useDialogTrap.js';
 
 /* ── Fullscreen chart lightbox with the annotation toolkit ──
    Extracted from TradeDetail.jsx 2026-12-11 so the event grid's
@@ -29,9 +30,13 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
   const [lbPan, setLbPan] = useState({ x: 0, y: 0 });
   const lbImgRef = useRef(null);
   const lbContainerRef = useRef(null);
+  const dialogTrapRef = useDialogTrap();
+  const setLbContainer = useCallback((el) => { lbContainerRef.current = el; dialogTrapRef.current = el; }, [dialogTrapRef]);
   const lbPointers = useRef(new Map());
   const lbLastPinch = useRef(0);
   const lbDragged = useRef(false);
+  const lbDownAt = useRef(null); // round 12: cumulative pan distance
+  const lbCloseTimer = useRef(null); // round 12: click-close waits out a double-click
   const lbZoomRef = useRef(1);
   const lbPanRef = useRef({ x: 0, y: 0 });
   // Annotation actions (disarm / delete-selected / reset), assigned by the
@@ -76,6 +81,16 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
   }, [applyLbZoom]);
 
   const lbResetZoom = useCallback(() => applyLbZoom(1, { x: 0, y: 0 }), [applyLbZoom]);
+  // Round 12: a click on the backdrop/picture closes only after a
+  // short wait, so the first click of a double-click zoom no longer
+  // closes the lightbox (previously with no marks it always did).
+  const scheduleLbClose = useCallback(() => {
+    if (lbCloseTimer.current) clearTimeout(lbCloseTimer.current);
+    lbCloseTimer.current = setTimeout(() => onCloseRef.current(), 260);
+  }, []);
+  const cancelLbClose = useCallback(() => {
+    if (lbCloseTimer.current) { clearTimeout(lbCloseTimer.current); lbCloseTimer.current = null; }
+  }, []);
 
   // Wheel zoom (non-passive: the browser would otherwise scroll the page
   // behind the lightbox) and pinch zoom via pointer events.
@@ -94,6 +109,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
   const onLbPointerDown = (e) => {
     lbPointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     lbDragged.current = false;
+    lbDownAt.current = { x: e.clientX, y: e.clientY };
     if (lbPointers.current.size === 2) {
       const pts = [...lbPointers.current.values()];
       lbLastPinch.current = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
@@ -115,7 +131,10 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
     // Drag to pan (only meaningful when zoomed in).
     const dx = e.clientX - prev.x;
     const dy = e.clientY - prev.y;
-    if (Math.abs(dx) + Math.abs(dy) > 2) lbDragged.current = true;
+    // Round 12: cumulative from pointer-down — a slow pan in small
+    // steps used to stay under the per-move threshold and the
+    // release click closed the lightbox.
+    if (lbDownAt.current && Math.hypot(e.clientX - lbDownAt.current.x, e.clientY - lbDownAt.current.y) > 4) lbDragged.current = true;
     if (lbZoomRef.current > 1) {
       applyLbZoom(lbZoomRef.current, { x: lbPanRef.current.x + dx, y: lbPanRef.current.y + dy });
     }
@@ -140,6 +159,12 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
       if ((e.key === 'Delete' || e.key === 'Backspace') && ae?.tagName !== 'TEXTAREA' && ae?.tagName !== 'INPUT' && !ae?.isContentEditable) {
         annActionsRef.current.deleteSelected?.();
       }
+      // Round 12 keyboard zoom (never while typing).
+      if (ae?.tagName !== 'TEXTAREA' && ae?.tagName !== 'INPUT' && !ae?.isContentEditable) {
+        if (e.key === '+' || e.key === '=') applyLbZoom(lbZoomRef.current * 1.25);
+        else if (e.key === '-' || e.key === '_') applyLbZoom(lbZoomRef.current / 1.25);
+        else if (e.key === '0') lbResetZoom();
+      }
     };
     document.addEventListener('keydown', onKey);
     const prevOverflow = document.body.style.overflow;
@@ -150,7 +175,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
       document.body.style.overflow = prevOverflow;
       lenisRef?.current?.start();
     };
-  }, [lenisRef]);
+  }, [lenisRef, applyLbZoom, lbResetZoom]);
 
   /* ── Chart annotations (lightbox only) ─────────────────────────────
      A mark is { id, type, x, y, text? } with x/y in % of the displayed
@@ -770,9 +795,9 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
   return (
         <div
           data-testid="chart-lightbox"
-          ref={lbContainerRef}
+          ref={setLbContainer} role="dialog" aria-modal="true" aria-label="Fullscreen chart"
           className="fixed inset-0 z-50 bg-black/95 flex items-center justify-center animate-expand cursor-crosshair touch-none select-none"
-          onClick={(e) => { if (e.target === e.currentTarget && !lbDragged.current) onClose(); }}
+          onClick={(e) => { if (e.target === e.currentTarget && !lbDragged.current) scheduleLbClose(); }}
           onMouseMove={(e) => {
             if (hLineRef.current && vLineRef.current) {
               hLineRef.current.style.top = `${e.clientY}px`;
@@ -793,6 +818,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
               || t?.closest?.('[data-testid="chart-lightbox-image"]')
               || t?.dataset?.testid === 'ann-overlay';
             if (!onPicture) return;
+            cancelLbClose();
             if (lbZoomRef.current > 1) lbResetZoom(); else applyLbZoom(2);
           }}
         >
@@ -815,7 +841,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
           )}
 
           <button
-            onClick={onClose}
+            onClick={onClose} aria-label="Close fullscreen chart" data-testid="lightbox-close-btn"
             className="lb-glass-btn absolute top-4 right-4 flex items-center justify-center w-10 h-10 rounded-full transition-colors z-[60] cursor-default"
           >
             <span className="material-symbols-outlined">close</span>
@@ -914,7 +940,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
                 // chart yet — once a mark is there, it does nothing
                 // (close with the × button or Escape instead).
                 setAnnMenuId(null);
-                if (annotations.length === 0) onClose();
+                if (annotations.length === 0) scheduleLbClose();
               }}
             >
               {annotations.map((a) => {

@@ -2,7 +2,8 @@ import { useRef, useState, useCallback, useEffect, useMemo, lazy, Suspense } fro
 import { useLenis } from '../hooks/useLenis.js';
 import { useNavigate, useParams, useLocation } from 'react-router-dom';
 import { getTradeById, DAYS } from '../data/trades.js';
-import { resolveImg, getStoredImgAsync, reloadStoredImg, resolveMediumAsync, getImageMeta, formatBytes, preloadNeighbourImages, setStoredImg, fileToDataUrl, getNotes, setNotes, normalizeRichTextHtml, getTags, setTags, getTradeDate, setTradeDate, getAnnotations, setAnnotations, getRuleScores, setRuleScores, getParameters, setParameters, flushAllWeekDocs, flushWeekDoc, evictDetailImageUrls, getExtraWeeks, onWeekSaveStatus } from '../data/storage.js';
+import { resolveImg, getStoredImgAsync, reloadStoredImg, resolveMediumAsync, getImageMeta, formatBytes, preloadNeighbourImages, setStoredImg, fileToDataUrl, getNotes, setNotes, normalizeRichTextHtml, getTags, setTags, getTradeDate, setTradeDate, getAnnotations, setAnnotations, getRuleScores, setRuleScores, getParameters, setParameters, flushAllWeekDocs, flushWeekDoc, evictDetailImageUrls, getExtraWeeks, onWeekSaveStatus, isValidTradeDate } from '../data/storage.js';
+import { openMenuFromKeyboard } from '../components/useDialogTrap.js';
 import { scoreParamMap, scoreVerdict } from '../data/rules.js';
 import ErrorBoundary from '../components/ErrorBoundary.jsx';
 import { validateDecodableImage, sanitizeAnnotations } from '../data/exportChart.js';
@@ -835,7 +836,7 @@ export default function TradeDetail() {
     setTradeDate(weekId, dayName, val);
     triggerSaveIndicator();
   };
-  const displayDate = tradeDate ? tradeDate.split('-').reverse().join('-') : 'Select date';
+  const displayDate = isValidTradeDate(tradeDate) ? tradeDate.split('-').reverse().join('-') : 'Select date';
 
   /* ── Tags Handling ── */
   const addTag = (e) => {
@@ -1216,9 +1217,9 @@ export default function TradeDetail() {
               />
             </span>
           ) : (
-            <span key={tag} data-testid="tag-chip" onContextMenu={(e) => openTagMenu(e, tag)} className="glass-capsule flex items-center gap-1 text-white font-bold px-2.5 py-0.5 text-[12px]">
+            <span key={tag} data-testid="tag-chip" tabIndex={0} role="button" aria-label={`Tag ${tag}. Shift+F10 to edit`} onContextMenu={(e) => openTagMenu(e, tag)} onKeyDown={(e) => { if (!openMenuFromKeyboard(e, (ev) => openTagMenu(ev, tag)) && e.key === 'Enter') { e.preventDefault(); startEditTag(tag); } }} className="glass-capsule flex items-center gap-1 text-white font-bold px-2.5 py-0.5 text-[12px]">
               {tag}
-              <button onClick={() => removeTag(tag)} className="text-white/60 hover:text-white mt-0.5">
+              <button onClick={() => removeTag(tag)} aria-label={`Remove tag ${tag}`} className="text-white/60 hover:text-white mt-0.5">
                 <span className="material-symbols-outlined text-[12px]">close</span>
               </button>
             </span>
@@ -1234,6 +1235,7 @@ export default function TradeDetail() {
           {tagMenu && tagMenu.weekId === weekId && tagMenu.dayName === dayName && (
             <div ref={tagMenuRef} data-testid="tag-ctx-menu" className="absolute z-50 bg-black border border-[#262626] rounded-lg p-1.5 flex flex-col gap-1 shadow-lg" style={{ left: tagMenu.x, top: tagMenu.y }}>
               <button
+                autoFocus
                 onClick={() => startEditTag(tagMenu.tag)}
                 data-testid="tag-ctx-edit"
                 className="text-[12px] font-bold text-white rounded-full px-3 py-1.5 border border-[#262626] hover:bg-[#2f2f2f] text-left"
@@ -1366,7 +1368,7 @@ export default function TradeDetail() {
                       );
                     }
                     return (
-                      <div key={param.id} data-testid={`param-row-${param.id}`} onContextMenu={(e) => openParamMenu(e, param.id)} className="flex items-center justify-between gap-3">
+                      <div key={param.id} data-testid={`param-row-${param.id}`} tabIndex={0} aria-label={`${param.label}. Shift+F10 for edit or delete`} onContextMenu={(e) => openParamMenu(e, param.id)} onKeyDown={(e) => openMenuFromKeyboard(e, (ev) => openParamMenu(ev, param.id))} className="flex items-center justify-between gap-3">
                         <span className="font-bold text-white text-[13px]">{param.label}</span>
                         <span className="flex items-center gap-1 shrink-0" data-testid={`param-${param.id}`}>
                           <span className="flex items-center gap-1 mr-1">
@@ -1440,6 +1442,7 @@ export default function TradeDetail() {
               {ctxMenu && (
                 <div ref={ctxMenuRef} data-testid="param-ctx-menu" className="absolute z-50 bg-black border border-[#262626] rounded-lg p-1.5 flex flex-col gap-1 shadow-lg" style={{ left: ctxMenu.x, top: ctxMenu.y }}>
                   <button
+                    autoFocus
                     onClick={() => { const p = evalParams.find((q) => q.id === ctxMenu.paramId); if (p) startEditParameter(p); }}
                     data-testid="param-ctx-edit"
                     className="text-[12px] font-bold text-white rounded-full px-3 py-1.5 border border-[#262626] hover:bg-[#2f2f2f] text-left"

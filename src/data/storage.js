@@ -5,7 +5,7 @@ import {
 } from './backupParse.js';
 import { validateDecodableImage } from './exportChart.js';
 import { DEFAULT_PARAMS } from './rules.js';
-import { dayMatchesQuery, dayOutlineMatchesQuery, parseSearchQuery } from './searchQuery.js';
+import { dayMatchesQuery, dayOutlineMatchesQuery, parseSearchQuery, remarksMatchQuery } from './searchQuery.js';
 
 /**
  * Snowball persistence helpers using idb-keyval (IndexedDB)
@@ -3063,7 +3063,15 @@ const setupAnnSaveFlush = () => {
 
 /* ─── Trade Dates (String: yyyy-mm-dd) ─── */
 export const getTradeDate = (weekId, dayName) => memCache.get(dateKey(weekId, dayName)) ?? '';
+export const isValidTradeDate = (dateStr) => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr ?? ''));
+  if (!m) return false;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  return mo >= 1 && mo <= 12 && d >= 1 && d <= new Date(y, mo, 0).getDate();
+};
 export const setTradeDate = (weekId, dayName, dateStr) => {
+  // Round 12: never store an impossible date (2026-02-30).
+  if (dateStr && !isValidTradeDate(dateStr)) return;
   if (dateStr) {
     memCache.set(dateKey(weekId, dayName), dateStr);
   } else {
@@ -3573,15 +3581,18 @@ export const scanGroupCounts = async (groups) => {
   const counts = {};
   for (const g of groups) counts[g.id] = 0;
   for (const w of weeks) {
-    for (const d of w.days) {
-      const dayEntry = {
-        tags: d.tags.map((t) => String(t).toLowerCase()),
-        notes: d.notes ?? '',
-        remarks: d.remarks ?? '',
-      };
-      for (let i = 0; i < groups.length; i++) {
-        if (dayMatchesQuery(parsed[i], dayEntry)) counts[groups[i].id] += 1;
+    // Round 12 count semantics: outline days, +1 for a rem-only week.
+    const remarks = w.days?.find((d) => d.remarks)?.remarks ?? '';
+    for (let i = 0; i < groups.length; i++) {
+      if (!parsed[i]) { counts[groups[i].id] += w.days.length; continue; }
+      let days = 0;
+      for (const d of w.days) {
+        if (dayOutlineMatchesQuery(parsed[i], {
+          tags: d.tags.map((t) => String(t).toLowerCase()),
+          notes: d.notes ?? '', remarks: d.remarks ?? '',
+        })) days++;
       }
+      counts[groups[i].id] += days > 0 ? days : (remarksMatchQuery(parsed[i], remarks) ? 1 : 0);
     }
   }
   return counts;

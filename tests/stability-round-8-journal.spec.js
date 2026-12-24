@@ -175,18 +175,18 @@ test('MED11: rem= group shows remarks on gap rows; counts are days everywhere', 
   await page.getByTestId('search-input').fill('tag=gapup');
   await page.keyboard.press('Escape');
   await expect(page.getByTestId('search-matched-count')).toHaveText('3 matched', { timeout: 10000 });
-  // rem= matches every day of its week: 5, like the dropdown.
+  // Round 12: rem= counts the matched WEEK once (gap row), everywhere.
   await page.getByTestId('search-input').fill('rem=expiry');
   await page.keyboard.press('Escape');
-  await expect(page.getByTestId('search-matched-count')).toHaveText('5 matched', { timeout: 10000 });
+  await expect(page.getByTestId('search-matched-count')).toHaveText('1 matched', { timeout: 10000 });
   await expect(page.getByTestId('remarks-cell-week-r-1')).toContainText('expiry week');
 
   // Dropdown and opened group agree, and the gap row shows remarks.
   await page.getByTestId('groups-btn').click();
-  await expect(page.getByTestId('group-item-grp-rem')).toContainText('5', { timeout: 15000 });
+  await expect(page.getByTestId('group-item-grp-rem')).toContainText('1', { timeout: 15000 });
   await page.getByTestId('group-item-grp-rem').click();
   const view = page.getByTestId('group-view');
-  await expect(view).toContainText('5 matched', { timeout: 15000 });
+  await expect(view).toContainText('1 matched', { timeout: 15000 });
   await expect(page.getByTestId('group-remarks-nifty-50_2026-week-r-1'))
     .toContainText('expiry week');
   for (const d of DAYS) {

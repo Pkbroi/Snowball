@@ -1610,3 +1610,69 @@ event DOM count); annotations/trendline/event/groups/backup
 42 passed + 2 trendline parallel flakes passed isolated (10/10);
 detail/notes/search/date/performance/lazy-quill 16/16.
 Not pushed, no exe (per instruction); round 12 remains.
+
+## Round 12 — UI correctness / a11y (2026-12-24, scan 2026-12-24)
+1. Date capsule sits below the outcome badge (same corner, used to
+   hide under it); impossible dates (2026-02-30, day 99) render no
+   capsule, are never stored (setTradeDate/isValidTradeDate), and
+   the detail header shows "Select date" for a stored invalid date.
+2. rem= count semantics, one unit everywhere (journal header,
+   All-years, group header, groups dropdown/scanGroupCounts):
+   day-outline matches + ONE per week matched only by a rem=
+   branch. A rem-only row no longer reads "5 matched" over gaps.
+3. Footer counts what is shown: "1 of 6 weeks" under search,
+   filtered-stack length in All-years (was always allTrades).
+4. Weekday header row is sticky in the journal/All-years grid.
+5. Focus-visible over glass: white outline + blue halo on glass
+   controls, white outline elsewhere (glass box-shadows used to
+   swallow focus rings); prefers-reduced-motion honoured.
+6. Dialog trap/return (useDialogTrap): Remarks, GoTo, Add
+   index/year, New event and the fullscreen lightbox trap Tab,
+   focus inside on open, return focus to the opener on close;
+   role=dialog/aria-modal/labels added.
+7. Keyboard alternatives for right-click: Shift+F10/ContextMenu
+   opens week insert menu, tag edit menu, parameter menu and
+   event-cell menu at the focused element; menus autofocus their
+   first item; remarks cell is a keyboard button (Enter/Space);
+   tag chip Enter edits; delete-week button shows on focus.
+8. Header narrow width: row scrolls horizontally instead of
+   clipping/overlapping, title yields under 1150px, search keeps
+   a floor. Screenshots: round-12-wide.png / round-12-narrow.png.
+9. Lightbox close/zoom: click-close waits 260ms so double-click
+   zoom works with no marks (first click used to close); pan drag
+   distance is cumulative (slow pan no longer closes on release);
+   keyboard zoom + / - / 0; close button labelled.
+Deferred / partial (ledger):
+- Annotation marks are not individually Tab-focusable; selected
+  mark Delete + toolbar remain the keyboard path.
+- Settings/event-settings panels are popovers, not trapped
+  dialogs (Escape/outside-click close as before).
+- Capsule text stays tiny by user direction (reference only).
+Tests: vitest 201/201 (2 new date tests; groups count test updated
+to round-12 semantics), build + verify-dist pass (20 assets).
+Playwright round-12 keyboard walkthrough 3/3 (capsule/badge/
+invalid date/footer/rem count/sticky, week menu + dialog trap/
+return + tag menu + lightbox dblclick/keyboard zoom, narrow
+header); date-capsule/keyboard/search/goto/tag batch 14/14;
+round-8/annotations/event/groups/evaluation batch 41/41.
+Not pushed, no exe (per instruction).
+
+## Final scan ledger — 2026-12-24 scan (73 findings), rounds 9-12
+- Round 9 backup integrity: all 10 plan items fixed, none deferred.
+- Round 10 async guards: all plan items fixed incl. legacy-image
+  export shapes, none deferred.
+- Round 11 perf/glass + fullscreen glass: fixed except event
+  COLUMN virtualisation (rows only), headless scroll FPS not
+  measured (DOM/backdrop counts instead), detail split partial
+  (notes isolated), event original fallback only when thumb
+  derivation is unavailable.
+- Round 12 UI/a11y: fixed except annotation-mark Tab focus,
+  settings popovers not trapped, capsule size by user direction.
+- Remaining known-open from earlier ledgers: scan items outside
+  the four round plans (grouped LOWs not named in a round:
+  search-language sharp edges, retention leaks, icon-ligature
+  announcements in places, download completion unverified) and
+  round-8 deferred large-import memory (parse worker separated
+  in round 11; full-copy memory remains).
+Never claim all 73 fixed: the four rounds closed their plans;
+the deferred/partial items above remain open by name.

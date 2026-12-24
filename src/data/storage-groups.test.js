@@ -96,18 +96,23 @@ describe('Chart groups (sb_groups)', () => {
       await createGroup('Faded notes', 'faded'),
       await createGroup('No match', 'tag=doesnotexist'),
     ];
-    // Reference: one full scan per group, as the dropdown used to do.
+    // Round 12 semantics: outline days, +1 per rem-only week. The
+    // per-group scan still returns gap days for rem= weeks, so the
+    // reference counts a week with no matched day once.
     const expected = {};
     for (const g of groups) {
       const m = await scanGroupMatches(parseSearchQuery(g.query));
-      expected[g.id] = m.reduce((n, w) => n + w.days.length, 0);
+      expected[g.id] = m.reduce((n, w) => {
+        const matched = w.days.filter((d) => d.matched !== false).length;
+        return n + (matched > 0 ? matched : 1);
+      }, 0);
     }
     expect(await scanGroupCounts(groups)).toEqual(expected);
     expect(expected).toEqual({
       [groups[0].id]: 2, // gapup+loss: Mon 2026 + Mon 2025
       [groups[1].id]: 3, // gapup: Mon 2026 + Mon 2025 + Wed 2025
       [groups[2].id]: 1, // breakout: Tue 2026
-      [groups[3].id]: 3, // rem=fed: Mon/Tue/Fri of the 2026 week (the filled Wed/Thu have no remarks)
+      [groups[3].id]: 1, // rem=fed: the matched week counts once (gap row)
       [groups[4].id]: 1, // faded (notes): Mon 2026
       [groups[5].id]: 0,
     });
