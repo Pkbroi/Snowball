@@ -1688,3 +1688,19 @@ download/close/zoom unchanged. vitest 201/201, targeted 29/29.
 ## Logo (2026-12-24)
 New logo copied byte-for-byte (1024x1024) to build/icon.png and
 public/icon.png; no recompression or resize.
+
+## Header menus invisible — clipping fix (2026-12-24)
+Cause: round-12 header `overflow-x-auto` (narrow-width scroll)
+makes overflow-y compute to auto, clipping absolutely-positioned
+dropdowns to the 48px header — index/group menus opened in the
+DOM but were invisible. Fix: dataset menu, groups menu and search
+autocomplete portal to <body> at fixed coordinates from their
+anchor rect (`useAnchorRect`, recomputed on resize/scroll,
+clamped to viewport); settings panel already fixed, year is a
+native select. Regression: tests/header-menus-visible.spec.js
+clicks index/year/groups/settings/autocomplete and asserts each
+menu box is below the header and inside the viewport, with
+screenshot ~/workspace/your_files/header-menus-visible.png.
+vitest 201/201; targeted Playwright 23/24 — compact-header
+date-pill bg assertion fails pre-existing (detail pill
+transparent inside glass capsule, matte change), unrelated.

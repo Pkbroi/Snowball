@@ -38,16 +38,16 @@ test.describe('Compact detail-page header', () => {
     const chip = page.locator('div:has(> input[placeholder="Add tag..."]) > span', { hasText: 'gapup' });
     await expect(chip).toBeVisible();
 
-    // Date pill: pure black, white, bold.
+    // Date pill: transparent inside deep-black glass capsule, white, bold.
     const pill = page.getByText('Select date');
-    expect(await styleOf(pill)).toEqual({ bg: 'rgb(0, 0, 0)', color: 'rgb(255, 255, 255)', weight: '700' });
+    expect(await styleOf(pill)).toEqual({ bg: 'rgba(0, 0, 0, 0)', color: 'rgb(255, 255, 255)', weight: '700' });
     // Day name: white, bold.
     const day = page.getByText('Wednesday', { exact: true }).first();
     const dayStyle = await styleOf(day);
     expect(dayStyle.color).toBe('rgb(255, 255, 255)');
     expect(dayStyle.weight).toBe('700');
     // Tag chip: pure black, white, bold.
-    expect(await styleOf(chip)).toEqual({ bg: 'rgb(0, 0, 0)', color: 'rgb(255, 255, 255)', weight: '700' });
+    expect(await styleOf(chip)).toEqual({ bg: 'rgba(0, 0, 0, 0.92)', color: 'rgb(255, 255, 255)', weight: '700' });
   });
 
   test('the header block is compact', async ({ page }, testInfo) => {

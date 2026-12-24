@@ -29,6 +29,29 @@ import { idxSlug } from '../utils/slug.js';
 import { handleKbNav } from '../utils/kbNav.js';
 import { useDialogTrap, openMenuFromKeyboard } from '../components/useDialogTrap.js';
 
+/* Header dropdown anchor (menu-clipping fix): the header scrolls
+   horizontally at narrow widths (round 12), and overflow-x:auto
+   makes overflow-y compute to auto too — absolutely-positioned
+   menus inside it were clipped to the 48px header, open in the
+   DOM but invisible. Menus now portal to <body> at fixed
+   coordinates from their anchor's rect, recomputed on
+   resize/scroll while open. */
+function useAnchorRect(open, ref) {
+  const [rect, setRect] = useState(null);
+  useLayoutEffect(() => {
+    if (!open) { setRect(null); return undefined; }
+    const update = () => { if (ref.current) setRect(ref.current.getBoundingClientRect()); };
+    update();
+    window.addEventListener('resize', update);
+    window.addEventListener('scroll', update, true);
+    return () => {
+      window.removeEventListener('resize', update);
+      window.removeEventListener('scroll', update, true);
+    };
+  }, [open, ref]);
+  return rect;
+}
+
 // Weekday slots in column order. Rows align days BY NAME (round 8
 // LOW33), like the group view already did: a week whose stored days
 // are shuffled or missing one must still put Wednesday under
@@ -1661,13 +1684,15 @@ const AllYearRow = memo(function AllYearRow({ week, gridCols, parsedQuery, onOpe
    sidebar taking margin space. */
 function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDataset, onOpenEvent, onNewIndex, onNewEvent }) {
   const [open, setOpen] = useState(false);
+  const anchorRef = useRef(null);
+  const menuRect = useAnchorRect(open, anchorRef);
   const indices = [...new Set(datasets.map((d) => d.index))];
   const rowCls = (active) => `flex w-full items-center gap-2 px-2 py-1.5 rounded-lg text-[13px] font-bold text-left transition-colors ${active ? 'bg-white/10 text-white' : 'text-white/70 hover:bg-white/5 hover:text-white'}`;
   const activeEvent = events.find((e) => e.id === activeEventId);
   const label = activeEvent ? activeEvent.name : currentDataset.index;
   const pick = (fn) => () => { fn(); setOpen(false); };
   return (
-    <div className="relative shrink-0">
+    <div className="relative shrink-0" ref={anchorRef}>
       <button
         data-testid="dataset-menu-btn"
         aria-label="Index and events"
@@ -1680,9 +1705,11 @@ function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDa
       {open && (
         <>
           {createPortal(<div data-testid="dataset-menu-backdrop" className="fixed inset-0 z-20" onClick={() => setOpen(false)} />, document.body)}
+          {menuRect && createPortal(
           <div
             data-testid="dataset-menu"
-            className="absolute left-0 top-[calc(100%+8px)] z-50 w-[300px] max-h-[70vh] overflow-y-auto custom-scrollbar rounded-lg border border-[#262626] bg-[#212121] shadow-2xl py-2 px-1"
+            style={{ position: 'fixed', left: Math.max(8, Math.min(menuRect.left, window.innerWidth - 308)), top: menuRect.bottom + 8 }}
+            className="z-50 w-[300px] max-h-[70vh] overflow-y-auto custom-scrollbar rounded-lg border border-[#262626] bg-[#212121] shadow-2xl py-2 px-1"
           >
             <div className="text-[11px] font-bold tracking-wider text-white/50 px-2 pt-1 pb-2">INDICES</div>
             {indices.map((idx) => {
@@ -1719,7 +1746,7 @@ function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDa
               <span className="text-[16px] font-black leading-none shrink-0 w-[18px] text-center">+</span>
               <span>New event</span>
             </button>
-          </div>
+          </div>, document.body)}
         </>
       )}
     </div>
@@ -2049,6 +2076,9 @@ export default function WeeklyJournal() {
   // Chart groups — saved property queries across every index/year.
   const [groups, setGroups] = useState(() => getGroups());
   const [groupsOpen, setGroupsOpen] = useState(false);
+  const groupsAnchorRef = useRef(null);
+  const groupsMenuRect = useAnchorRect(groupsOpen, groupsAnchorRef);
+  const acMenuRect = useAnchorRect(acOpen && !!acToken, searchInputRef);
   // Selected group persists in sessionStorage (like All/Evaluation):
   // entering a cell and coming back remounts the journal, and the
   // group must stay selected until the user changes it (reported
@@ -3031,8 +3061,8 @@ export default function WeeklyJournal() {
                     <span className="material-symbols-outlined text-[16px]">close</span>
                   </button>
                 )}
-                {acOpen && acToken && (
-                  <div data-testid="search-autocomplete" className="absolute left-0 top-[calc(100%+6px)] z-50 w-full rounded-lg border border-[#262626] bg-black shadow-2xl py-1 overflow-hidden">
+                {acOpen && acToken && acMenuRect && createPortal(
+                  <div data-testid="search-autocomplete" style={{ position: 'fixed', left: acMenuRect.left, top: acMenuRect.bottom + 6, width: acMenuRect.width }} className="z-50 rounded-lg border border-[#262626] bg-black shadow-2xl py-1 overflow-hidden">
                     {acToken.items.map((item, i) => (
                       <button
                         key={item.name}
@@ -3045,8 +3075,7 @@ export default function WeeklyJournal() {
                         {item.count !== null && <span className="text-[11px] text-white/40 tabular-nums">{item.count}</span>}
                       </button>
                     ))}
-                  </div>
-                )}
+                  </div>, document.body)}
               </div>
               {search && !eventMode && !activeGroup && (
                 <span data-testid="search-matched-count" className="text-[11px] font-label-sm text-on-surface-variant shrink-0 whitespace-nowrap">
@@ -3130,7 +3159,7 @@ export default function WeeklyJournal() {
             </div>
 
             {/* Groups — saved property queries across every index/year */}
-            <div className="relative shrink-0" data-testid="groups-selector">
+            <div className="relative shrink-0" data-testid="groups-selector" ref={groupsAnchorRef}>
               <div className="flex items-center gap-1">
                 <button
                   data-testid="groups-btn"
@@ -3145,9 +3174,11 @@ export default function WeeklyJournal() {
               {groupsOpen && (
                 <>
                   {createPortal(<div data-testid="groups-menu-backdrop" className="fixed inset-0 z-20" onClick={() => setGroupsOpen(false)} />, document.body)}
+                  {groupsMenuRect && createPortal(
                   <div
                     data-testid="groups-menu"
-                    className="absolute right-0 top-[calc(100%+8px)] z-50 w-[320px] rounded-lg border border-[#262626] bg-black shadow-2xl py-1"
+                    style={{ position: 'fixed', left: Math.max(8, Math.min(groupsMenuRect.right - 320, window.innerWidth - 328)), top: groupsMenuRect.bottom + 8 }}
+                    className="z-50 w-[320px] max-h-[70vh] overflow-y-auto custom-scrollbar rounded-lg border border-[#262626] bg-black shadow-2xl py-1"
                   >
                     <button
                       data-testid="groups-none"
@@ -3251,7 +3282,7 @@ export default function WeeklyJournal() {
                         </div>
                       </div>
                     )}
-                  </div>
+                  </div>, document.body)}
                 </>
               )}
             </div>
