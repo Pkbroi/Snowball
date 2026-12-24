@@ -8,11 +8,27 @@ import { test, expect } from '@playwright/test';
 // scrolling in layout px. Zoom is now real layout scaling (calc() with
 // a --tz variable) and Virtuoso remounts on zoom change so no stale
 // sizes measured at the old zoom survive.
+// Round 17 test-debt: no fixed sleeps — wait until the virtualised
+// list's total height + mounted row count stop changing.
+async function settle(page) {
+  let prev = null;
+  await expect.poll(async () => {
+    const key = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="main-scroll-container"]');
+      const rows = document.querySelectorAll('[data-testid^="week-row-"]').length;
+      return `${el?.scrollHeight}|${rows}`;
+    });
+    const stable = key === prev && !key.endsWith('|0');
+    prev = key;
+    return stable;
+  }, { timeout: 15000, intervals: [100, 150, 200, 250] }).toBe(true);
+}
+
 test.describe('Zoomed scrolling', () => {
   test.beforeEach(async ({ page }) => {
     await page.goto('/');
     for (let i = 0; i < 30; i++) await page.getByTestId('add-week-btn').click();
-    await page.waitForTimeout(500);
+    await settle(page);
   });
 
   const container = (page) => page.getByTestId('main-scroll-container');
@@ -27,21 +43,21 @@ test.describe('Zoomed scrolling', () => {
     test(`zoom ${label}: bottom, middle and top rows all load, total height stable`, async ({ page }) => {
       // Capture the first and last week ids at 100% zoom.
       await scrollTo(page, 1e9);
-      await page.waitForTimeout(500);
+      await settle(page);
       const idsAtBottom = await rowIds(page);
       const lastId = idsAtBottom[idsAtBottom.length - 1];
       await scrollTo(page, 0);
-      await page.waitForTimeout(500);
+      await settle(page);
       const firstId = (await rowIds(page))[0];
 
       // Zoom in.
       for (let i = 0; i < clicks; i++) await page.getByTestId('zoom-in-btn').click();
-      await page.waitForTimeout(800);
+      await settle(page);
       const heights = [];
 
       // Bottom: the last week must render.
       await scrollTo(page, 1e9);
-      await page.waitForTimeout(800);
+      await settle(page);
       heights.push((await metrics(page)).scrollHeight);
       await expect(page.locator(`[data-testid="${lastId}"]`)).toBeVisible();
       expect((await rowIds(page)).length).toBeGreaterThanOrEqual(5);
@@ -49,7 +65,7 @@ test.describe('Zoomed scrolling', () => {
       // Middle: rows must render (not a blank window), total unchanged.
       const mid = (await metrics(page)).scrollHeight / 2;
       await scrollTo(page, mid);
-      await page.waitForTimeout(800);
+      await settle(page);
       heights.push((await metrics(page)).scrollHeight);
       const midIds = await rowIds(page);
       expect(midIds.length).toBeGreaterThanOrEqual(5);
@@ -58,7 +74,7 @@ test.describe('Zoomed scrolling', () => {
 
       // Top: the first week must render, total still unchanged.
       await scrollTo(page, 0);
-      await page.waitForTimeout(800);
+      await settle(page);
       heights.push((await metrics(page)).scrollHeight);
       await expect(page.locator(`[data-testid="${firstId}"]`)).toBeVisible();
 
@@ -71,18 +87,18 @@ test.describe('Zoomed scrolling', () => {
 
   test('zooming while scrolled mid-list does not jump back to the top', async ({ page }) => {
     await scrollTo(page, 1e9);
-    await page.waitForTimeout(500);
+    await settle(page);
     const mid = (await metrics(page)).scrollHeight / 2;
     await scrollTo(page, mid);
-    await page.waitForTimeout(500);
+    await settle(page);
     await page.getByTestId('zoom-in-btn').click();
     await page.getByTestId('zoom-in-btn').click();
-    await page.waitForTimeout(800);
+    await settle(page);
     const after = await metrics(page);
     expect(after.scrollTop).toBeGreaterThan(0);
     // …and the bottom is still reachable with the last row rendering.
     await scrollTo(page, 1e9);
-    await page.waitForTimeout(800);
+    await settle(page);
     const ids = await rowIds(page);
     expect(ids.length).toBeGreaterThanOrEqual(5);
   });
@@ -92,7 +108,7 @@ test.describe('Zoom out', () => {
   test.beforeEach(async ({ page }) => {
     await page.goto('/');
     for (let i = 0; i < 30; i++) await page.getByTestId('add-week-btn').click();
-    await page.waitForTimeout(500);
+    await settle(page);
   });
 
   const container = (page) => page.getByTestId('main-scroll-container');
@@ -108,27 +124,27 @@ test.describe('Zoom out', () => {
   for (const [label, clicks] of [['90%', 1], ['70%', 3], ['50%', 5]]) {
     test(`zoom out to ${label}: bottom, middle and top rows all load, total height stable`, async ({ page }) => {
       await scrollTo(page, 1e9);
-      await page.waitForTimeout(500);
+      await settle(page);
       const idsAtBottom = await rowIds(page);
       const lastId = idsAtBottom[idsAtBottom.length - 1];
       await scrollTo(page, 0);
-      await page.waitForTimeout(500);
+      await settle(page);
       const firstId = (await rowIds(page))[0];
 
       for (let i = 0; i < clicks; i++) await page.getByTestId('zoom-out-btn').click();
-      await page.waitForTimeout(800);
+      await settle(page);
       expect(await zoomLabel(page)).toContain(label.replace('%', ''));
       const heights = [];
 
       await scrollTo(page, 1e9);
-      await page.waitForTimeout(800);
+      await settle(page);
       heights.push((await metrics(page)).scrollHeight);
       await expect(page.locator(`[data-testid="${lastId}"]`)).toBeVisible();
       expect((await rowIds(page)).length).toBeGreaterThanOrEqual(5);
 
       const mid = (await metrics(page)).scrollHeight / 2;
       await scrollTo(page, mid);
-      await page.waitForTimeout(800);
+      await settle(page);
       heights.push((await metrics(page)).scrollHeight);
       const midIds = await rowIds(page);
       expect(midIds.length).toBeGreaterThanOrEqual(5);
@@ -138,7 +154,7 @@ test.describe('Zoom out', () => {
       if (label !== '50%') expect(midIds).not.toContain(lastId);
 
       await scrollTo(page, 0);
-      await page.waitForTimeout(800);
+      await settle(page);
       heights.push((await metrics(page)).scrollHeight);
       await expect(page.locator(`[data-testid="${firstId}"]`)).toBeVisible();
 
@@ -148,22 +164,22 @@ test.describe('Zoom out', () => {
 
   test('zooming out while scrolled mid-list does not jump back to the top', async ({ page }) => {
     await scrollTo(page, 1e9);
-    await page.waitForTimeout(500);
+    await settle(page);
     const mid = (await metrics(page)).scrollHeight / 2;
     await scrollTo(page, mid);
-    await page.waitForTimeout(500);
+    await settle(page);
     await page.getByTestId('zoom-out-btn').click();
     await page.getByTestId('zoom-out-btn').click();
-    await page.waitForTimeout(800);
+    await settle(page);
     expect((await metrics(page)).scrollTop).toBeGreaterThan(0);
     await scrollTo(page, 1e9);
-    await page.waitForTimeout(800);
+    await settle(page);
     expect((await rowIds(page)).length).toBeGreaterThanOrEqual(5);
   });
 
   test('zoom-out stops at 50% and the button disables', async ({ page }) => {
     for (let i = 0; i < 5; i++) await page.getByTestId('zoom-out-btn').click();
-    await page.waitForTimeout(500);
+    await settle(page);
     expect(await zoomLabel(page)).toContain('50');
     await expect(page.getByTestId('zoom-out-btn')).toBeDisabled();
   });

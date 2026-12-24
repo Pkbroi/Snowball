@@ -71,7 +71,7 @@ test.describe('Notes pictures', () => {
 
   test('dragging a corner handle resizes the picture and the size persists', async ({ page }) => {
     test.setTimeout(120000);
-    const { editor, img } = await openDetailWithNotesImage(page);
+    const { img } = await openDetailWithNotesImage(page);
     const before = await img.evaluate((el) => ({ w: el.offsetWidth, h: el.offsetHeight }));
     expect(before.w).toBe(800);
     const box = await img.boundingBox();

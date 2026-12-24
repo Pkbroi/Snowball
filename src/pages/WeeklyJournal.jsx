@@ -15,7 +15,7 @@ import {
   getRemarks, setRemarks, getRemarksPreview,
   getWeekLabel, setWeekLabel,
   getExtraWeeks, setExtraWeeks, deleteWeekData,
-  exportDatabase, importDatabase, formatDatabase, deleteDataset, deleteIndex, getTradeDate,
+  exportDatabaseBlob, importDatabase, formatDatabase, deleteDataset, deleteIndex, getTradeDate,
   getDatasets, getCurrentDataset, createDataset, switchDataset, datasetIdFor, datasetLabel,
   getGroups, createGroup, deleteGroup, renameGroup, scanGroupMatches, scanGroupCounts, scanIndexStack, flushAllWeekDocs, getStoredThumbFor, retainGroupThumb, releaseGroupThumb,
   getEvents, createEvent, deleteEvent, renameEvent,
@@ -26,8 +26,10 @@ import {
 import EventGrid from './EventGrid.jsx';
 import { scoreParamMap, scoreVerdict } from '../data/rules.js';
 import { idxSlug } from '../utils/slug.js';
-import { handleKbNav } from '../utils/kbNav.js';
-import { useDialogTrap, openMenuFromKeyboard } from '../components/useDialogTrap.js';
+import { handleKbNav, installRovingGrids } from '../utils/kbNav.js';
+import { sanitizeRichTextHtml } from '../data/sanitizeHtml.js';
+import { trackDownload, onDownloadDone } from '../data/downloadFeedback.js';
+import { useDialogTrap, openMenuFromKeyboard, useMenuPattern } from '../components/useDialogTrap.js';
 
 /* Header dropdown anchor (menu-clipping fix): the header scrolls
    horizontally at narrow widths (round 12), and overflow-x:auto
@@ -94,7 +96,7 @@ function countGroupMatchedDays(weeks, parsed) {
    one ✓ / ✗ / – chip per parameter (hover shows the parameter name),
    and the followed/broke count. Green when the total is above zero,
    red when below, grey when unscored or zero. */
-function EvalReportFace({ scores, params: paramsProp }) {
+const EvalReportFace = memo(function EvalReportFace({ scores, params: paramsProp }) {
   // Cross-year cells pass their own dataset's set; the normal grid
   // passes nothing and reads the current dataset's set, as before.
   const params = paramsProp ?? getParameters();
@@ -106,7 +108,7 @@ function EvalReportFace({ scores, params: paramsProp }) {
       style={{ backfaceVisibility: 'hidden', transform: 'rotateY(180deg)' }}
     >
       {answered === 0 ? (
-        <span className="text-white/40 font-label-md text-[calc(9px*var(--tz))] uppercase tracking-wide text-center px-[calc(4px*var(--tz))]">Not scored yet</span>
+        <span className="text-white/60 font-label-md text-[calc(9px*var(--tz))] uppercase tracking-wide text-center px-[calc(4px*var(--tz))]">Not scored yet</span>
       ) : (
         <>
           <span
@@ -137,6 +139,42 @@ function EvalReportFace({ scores, params: paramsProp }) {
       )}
     </div>
   );
+});
+
+/* Round 14 flip faces: only the shown face is mounted at rest (both
+   faces used to mount in every cell — chart img + report DOM in
+   Charts mode, report + hidden img decode in Evaluation). On toggle
+   both mount, the rotation starts next frame, and the hidden face
+   unmounts once the 0.6s flip settles. */
+function FlipBox({ evaluation, className, front, back }) {
+  const [shown, setShown] = useState(evaluation);
+  const [animating, setAnimating] = useState(false);
+  const shownRef = useRef(evaluation);
+  const timerRef = useRef(null);
+  useEffect(() => {
+    if (evaluation === shownRef.current) return undefined;
+    setAnimating(true);
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        shownRef.current = evaluation;
+        setShown(evaluation);
+      });
+    });
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => setAnimating(false), 750);
+    return () => { cancelAnimationFrame(raf1); if (raf2) cancelAnimationFrame(raf2); };
+  }, [evaluation]);
+  useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current); }, []);
+  return (
+    <div
+      className={className}
+      style={{ transformStyle: 'preserve-3d', transform: shown ? 'rotateY(180deg)' : 'rotateY(0deg)', transition: 'transform 0.6s ease' }}
+    >
+      {(!shown || animating) && front}
+      {(shown || animating) && back}
+    </div>
+  );
 }
 
 
@@ -152,7 +190,7 @@ const RemarksEditor = lazy(() => import('./RemarksEditor.jsx'));
 
 function RemarksModal({ trade, onClose }) {
   const dialogRef = useDialogTrap();
-  const [content, setContent] = useState(() => getRemarks(trade.id) ?? trade.remarks ?? '');
+  const [content, setContent] = useState(() => sanitizeRichTextHtml(getRemarks(trade.id) ?? trade.remarks ?? ''));
   const [saveStatus, setSaveStatus] = useState('');
   const timeoutRef = useRef(null);
 
@@ -211,7 +249,7 @@ function RemarksModal({ trade, onClose }) {
         {/* Header */}
         <div className="flex items-center justify-between px-xl pt-xl pb-md shrink-0">
           <div className="flex items-center gap-3 flex-wrap">
-            <span className="material-symbols-outlined text-[18px] text-on-surface-variant">calendar_month</span>
+            <span aria-hidden="true" className="material-symbols-outlined text-[18px] text-on-surface-variant">calendar_month</span>
             <span className="font-label-md text-label-md text-on-surface-variant">
               {weekLabel.weekStart} – {weekLabel.weekEnd}
             </span>
@@ -219,7 +257,7 @@ function RemarksModal({ trade, onClose }) {
             <span className="font-label-md text-label-md text-on-surface">Remarks</span>
             
             <div className="ml-4 w-16 text-left">
-              <span className={`text-[11px] font-label-md transition-opacity duration-300 ${saveStatus === 'Save failed' ? 'text-[#dc2626]' : saveStatus === 'Saving...' ? 'text-on-surface-variant' : 'text-primary'}`}>
+              <span aria-live="polite" className={`text-[11px] font-label-md transition-opacity duration-300 ${saveStatus === 'Save failed' ? 'text-[#dc2626]' : saveStatus === 'Saving...' ? 'text-on-surface-variant' : 'text-primary'}`}>
                 {saveStatus}
               </span>
             </div>
@@ -228,7 +266,7 @@ function RemarksModal({ trade, onClose }) {
             onClick={onClose} aria-label="Close remarks"
             className="flex items-center justify-center w-8 h-8 rounded-full bg-[#212121] border border-[#262626] text-on-surface hover:bg-surface-bright transition-colors shrink-0"
           >
-            <span className="material-symbols-outlined text-[18px]">close</span>
+            <span aria-hidden="true" className="material-symbols-outlined text-[18px]">close</span>
           </button>
         </div>
         <div className="border-t border-[#262626] mx-xl shrink-0" />
@@ -487,6 +525,7 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
         tabIndex={0}
         className={`glass-cell relative border-r border-[#262626] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer focus:ring-1 focus:ring-inset focus:ring-outline transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
         data-testid={`day-cell-${weekId}-${day.day}`} data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex}
+        role="button" aria-label={`${day.day}${getTradeDate(weekId, day.day) ? ` ${fmtGroupDate(getTradeDate(weekId, day.day))}` : ''}, chart${day.outcome ? `, outcome ${day.outcome}` : ''}. Press Enter to open`}
         onDoubleClick={goToDetail}
         onMouseEnter={handleMouseEnter}
         onMouseLeave={handleMouseLeave}
@@ -508,20 +547,21 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
       >
         {/* Evaluation flip: the chart face and the report face share
             this box; the toggle rotates the inner wrapper 180°. */}
-        <div className="absolute inset-[calc(4px*var(--tz))]" style={{ transformStyle: 'preserve-3d', transform: evaluation ? 'rotateY(180deg)' : 'rotateY(0deg)', transition: 'transform 0.6s ease' }}>
+        <FlipBox evaluation={evaluation} className="absolute inset-[calc(4px*var(--tz))]"
+          back={<EvalReportFace scores={ruleScores} />}
+          front={(
           <div className="absolute inset-0 border border-outline-variant/50 rounded bg-surface-container-lowest overflow-hidden" style={{ backfaceVisibility: 'hidden' }}>
-            <img alt={`${day.day} chart`} src={cellImg} decoding="async" loading="lazy"
+            <img alt="" src={cellImg} decoding="async" loading="lazy"
               fetchPriority="low" draggable={false} onLoad={() => setImgLoaded(true)}
               onError={() => setImgLoaded(true)}
               className={`w-full h-full object-cover transition-opacity duration-300 hover:opacity-100 ${imgLoaded ? 'opacity-90' : 'opacity-0'}`} />
             <OutcomeBadge outcome={day.outcome} />
           </div>
-          <EvalReportFace scores={ruleScores} />
-        </div>
+          )} />
         {!evaluation && <DateCapsule iso={getTradeDate(weekId, day.day)} belowBadge={!!day.outcome} />}
         {dragging && (
           <div className="absolute inset-0 z-10 pointer-events-none flex flex-col items-center justify-center gap-[calc(2px*var(--tz))] bg-black/60">
-            <span className="material-symbols-outlined text-[calc(20px*var(--tz))] text-white">file_upload</span>
+            <span aria-hidden="true" className="material-symbols-outlined text-[calc(20px*var(--tz))] text-white">file_upload</span>
             <span className="font-label-md text-[calc(9px*var(--tz))] uppercase tracking-wide text-white">Drop to replace</span>
           </div>
         )}
@@ -535,6 +575,7 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
       tabIndex={0}
       className={`glass-cell relative border-r border-[#262626] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer focus:ring-1 focus:ring-inset focus:ring-outline transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
       data-testid={`day-cell-${weekId}-${day.day}`} data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex}
+      role="button" aria-label={`${day.day}${getTradeDate(weekId, day.day) ? ` ${fmtGroupDate(getTradeDate(weekId, day.day))}` : ''}, no chart. Press Enter to open`}
       onDoubleClick={goToDetail}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
@@ -549,22 +590,23 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
       style={{ perspective: '900px' }}
     >
       {/* Evaluation flip: same box, report on the back face. */}
-      <div className="absolute inset-[calc(4px*var(--tz))]" style={{ transformStyle: 'preserve-3d', transform: evaluation ? 'rotateY(180deg)' : 'rotateY(0deg)', transition: 'transform 0.6s ease' }}>
+      <FlipBox evaluation={evaluation} className="absolute inset-[calc(4px*var(--tz))]"
+        back={<EvalReportFace scores={ruleScores} />}
+        front={(
         <div className={`absolute inset-0 rounded border flex flex-col items-center justify-center gap-[calc(2px*var(--tz))] transition-colors ${
           dragging
             ? 'border-primary bg-surface-container-high border-solid'
             : 'border-outline-variant/50 border-dashed bg-surface-container-lowest'
         }`} style={{ backfaceVisibility: 'hidden' }}>
           {dragging
-            ? <span className="material-symbols-outlined text-[calc(20px*var(--tz))] text-primary">file_upload</span>
+            ? <span aria-hidden="true" className="material-symbols-outlined text-[calc(20px*var(--tz))] text-primary">file_upload</span>
             : <>
-                <span className="text-on-surface-variant/40 font-label-md text-[calc(9px*var(--tz))] uppercase tracking-wide text-center px-[calc(4px*var(--tz))]">No Trade</span>
-                <span className="text-on-surface-variant/25 font-label-md text-[calc(8px*var(--tz))] text-center px-[calc(4px*var(--tz))]">drop / paste</span>
+                <span className="text-on-surface-variant/70 font-label-md text-[calc(9px*var(--tz))] uppercase tracking-wide text-center px-[calc(4px*var(--tz))]">No Trade</span>
+                <span className="text-on-surface-variant/70 font-label-md text-[calc(8px*var(--tz))] text-center px-[calc(4px*var(--tz))]">drop / paste</span>
               </>
           }
         </div>
-        <EvalReportFace scores={ruleScores} />
-      </div>
+        )} />
       {!evaluation && <DateCapsule iso={getTradeDate(weekId, day.day)} />}
     </div>
   );
@@ -643,16 +685,17 @@ const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWe
           <button 
             onClick={() => onDeleteWeek(trade.id)}
             data-testid={`delete-week-${trade.id}`}
-            aria-label="Delete week"
+            aria-label={`Delete week ${weekStart} ${weekEnd}`}
             className="absolute top-1 right-1 opacity-0 group-hover/del:opacity-100 focus:opacity-100 hover:bg-error/20 hover:text-error text-on-surface-variant p-0.5 rounded transition-all"
             title="Delete custom week"
           >
-            <span className="material-symbols-outlined text-[calc(14px*var(--tz))]">delete</span>
+            <span aria-hidden="true" className="material-symbols-outlined text-[calc(14px*var(--tz))]">delete</span>
           </button>
         )}
         <input
           ref={startRef}
           type="text"
+          aria-label="Week month label"
           placeholder="Month"
           value={weekStart}
           onChange={(e) => { setWeekStart(e.target.value); saveLabel('start', e.target.value); }}
@@ -675,6 +718,7 @@ const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWe
         <input
           ref={endRef}
           type="text"
+          aria-label="Week dates label"
           placeholder="Dates"
           value={weekEnd}
           onChange={(e) => { setWeekEnd(e.target.value); saveLabel('end', e.target.value); }}
@@ -724,19 +768,19 @@ const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWe
       <div 
         className={`p-[calc(12px*var(--tz))] flex items-start relative group/rem cursor-pointer hover:bg-surface-bright transition-colors border-b border-[#262626] ${remarksMatch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
         data-testid={`remarks-cell-${trade.id}`}
-        tabIndex={0} role="button" aria-label="Edit remarks"
+        tabIndex={0} role="button" aria-label={`Edit remarks for week ${weekStart} ${weekEnd}`}
         onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpenRemarks(trade); } }}
         onClick={() => onOpenRemarks(trade)}
         title="Click to add or edit remarks"
       >
         <div className="w-full font-body-md text-[calc(13px*var(--tz))] leading-snug text-primary font-bold line-clamp-5 whitespace-pre-line">
-          {remarksPreview || <span className="text-on-surface-variant/50 font-normal">Click to add remarks…</span>}
+          {remarksPreview || <span className="text-on-surface-variant/70 font-normal">Click to add remarks…</span>}
         </div>
-        <button
-          className="absolute top-[calc(6px*var(--tz))] right-[calc(6px*var(--tz))] opacity-0 group-hover/rem:opacity-60 hover:!opacity-100 transition-opacity text-on-surface-variant p-[calc(2px*var(--tz))] rounded bg-surface-container/50"
+        <span aria-hidden="true"
+          className="absolute top-[calc(6px*var(--tz))] right-[calc(6px*var(--tz))] opacity-0 group-hover/rem:opacity-60 transition-opacity text-on-surface-variant p-[calc(2px*var(--tz))] rounded bg-surface-container/50"
         >
-          <span className="material-symbols-outlined text-[calc(14px*var(--tz))]">open_in_full</span>
-        </button>
+          <span aria-hidden="true" className="material-symbols-outlined text-[calc(14px*var(--tz))]">open_in_full</span>
+        </span>
       </div>
     </div>
   );
@@ -746,13 +790,26 @@ const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWe
    Settings Modal
 ═══════════════════════════════════════════ */
 function SettingsModal({ onClose }) {
+  // Round 17: settings was the one panel Tab could escape from
+  // (scan ledger). Same trap + focus return as every dialog.
+  const dialogRef = useDialogTrap();
   const fileInputRef = useRef(null);
+  const confirmCancelRef = useRef(null);
 
   /**
    * op: { status: 'idle' | 'exporting' | 'importing', step: string, done: number, total: number }
    * Controls all loading states and progress rendering.
    */
   const [op, setOp] = useState({ status: 'idle', step: '', done: 0, total: 0 });
+  // Round 16: where the backup actually landed (shell reports it via
+  // the preload bridge; empty in browser dev).
+  const [savedPath, setSavedPath] = useState('');
+  useEffect(() => onDownloadDone(({ filename, path, state }) => {
+    if (!filename.startsWith('snowball-backup-')) return;
+    if (state === 'completed' && path) setSavedPath(path);
+    else if (state === 'cancelled') setSavedPath('Download cancelled — nothing was saved.');
+    else if (state === 'interrupted') setSavedPath('Download interrupted — the backup was not saved.');
+  }), []);
   const isBusy = op.status !== 'idle';
   // confirm: null | 'wipe' | 'deleteDataset' | 'delete' — the in-panel data-loss confirmation step.
   const [confirm, setConfirm] = useState(null);
@@ -772,27 +829,39 @@ function SettingsModal({ onClose }) {
 
   const currentDs = getCurrentDataset();
 
+  // Round 17: entering the data-loss confirmation moves focus to
+  // Cancel — Enter/Space by reflex must never confirm a wipe.
+  useEffect(() => {
+    if (confirm) confirmCancelRef.current?.focus();
+  }, [confirm]);
+
   const handleExport = async () => {
     try {
       setOp({ status: 'exporting', step: 'Reading database…', done: 0, total: 0 });
       // Yield so React can paint the loading state before the async work begins
       await new Promise(r => setTimeout(r, 0));
 
-      const jsonString = await exportDatabase((done, total) => {
+      // Round 15 M6: streamed Blob parts straight to the download —
+      // no whole-file string + Blob copy in heap.
+      const blob = await exportDatabaseBlob((done, total) => {
         setOp(s => ({ ...s, step: `Exporting images… ${done} / ${total}`, done, total }));
       });
 
-      setOp(s => ({ ...s, step: 'Preparing download…', done: s.total, total: s.total }));
+      setOp(s => ({ ...s, step: `Preparing download… (${(blob.size / 1048576).toFixed(1)} MB)`, done: s.total, total: s.total }));
       await new Promise(r => setTimeout(r, 0));
 
-      const blob = new Blob([jsonString], { type: 'application/json' });
+      setSavedPath('');
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
       a.download = `snowball-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
       a.click();
-      // Small delay before revoking so the browser has time to pick up the download
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      a.remove();
+      // Round 16: revoke when the shell reports the download done
+      // (saved path shown below); 60s timer fallback in browser dev
+      // (round 15: 1s raced large downloads).
+      trackDownload(url, a.download);
 
       setOp({ status: 'idle', step: '', done: 0, total: 0 });
     } catch (err) {
@@ -902,8 +971,9 @@ function SettingsModal({ onClose }) {
     >
       {/* Panel: top-right corner, just under the 48px header, above the Remarks column. */}
       <div
+        ref={dialogRef} role="dialog" aria-modal="true" aria-label="Settings"
         data-testid="settings-panel"
-        className="absolute top-[60px] right-4 w-[380px] max-h-[calc(100vh-76px)] overflow-y-auto bg-black border border-[#262626] rounded-xl shadow-2xl flex flex-col p-4 gap-3"
+        className="absolute top-[60px] right-4 w-[380px] max-h-[calc(100vh-76px)] overflow-y-auto custom-scrollbar bg-black border border-[#262626] rounded-xl shadow-2xl flex flex-col p-4 gap-3"
       >
         {/* Header */}
         <div className="flex items-center justify-between">
@@ -911,9 +981,10 @@ function SettingsModal({ onClose }) {
           <button
             onClick={() => { if (!isBusy) onClose(); }}
             disabled={isBusy}
+            aria-label="Close settings"
             className="w-7 h-7 flex items-center justify-center rounded-full bg-black border border-[#262626] text-white hover:bg-[#1a1a1a] disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
           >
-            <span className="material-symbols-outlined text-[16px]">close</span>
+            <span aria-hidden="true" className="material-symbols-outlined text-[16px]">close</span>
           </button>
         </div>
         <div className="border-t border-[#262626]" />
@@ -921,16 +992,17 @@ function SettingsModal({ onClose }) {
         {/* ── Progress panel (shown while exporting, importing, wiping or deleting) ── */}
         {isBusy && (
           <div className="flex flex-col items-center gap-3 py-4 px-2">
-            <span className="material-symbols-outlined text-[32px] text-white animate-spin select-none">
+            <span aria-hidden="true" className="material-symbols-outlined text-[32px] text-white animate-spin select-none">
               progress_activity
             </span>
-            <p className="text-white font-bold text-center leading-snug">{op.step}</p>
+            <p aria-live="polite" className="text-white font-bold text-center leading-snug">{op.step}</p>
 
             {op.total > 0 && (
               <div className="w-full flex flex-col gap-1.5">
                 {/* Progress bar */}
                 <div className="w-full bg-[#2f2f2f] rounded-full h-2 overflow-hidden">
                   <div
+                    role="progressbar" aria-label="Backup progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}
                     className="h-full bg-white rounded-full transition-all duration-300 ease-out"
                     style={{ width: `${pct}%` }}
                   />
@@ -966,6 +1038,7 @@ function SettingsModal({ onClose }) {
             </p>
             <div className="flex gap-3">
               <button
+                ref={confirmCancelRef}
                 data-testid="format-confirm-cancel"
                 onClick={() => setConfirm(null)}
                 className="flex-1 py-2 bg-black hover:bg-[#1a1a1a] border border-[#262626] rounded-lg text-white font-bold flex items-center justify-center transition-colors"
@@ -996,9 +1069,14 @@ function SettingsModal({ onClose }) {
                 onClick={handleExport}
                 className="w-full py-2 bg-black hover:bg-[#1a1a1a] border border-[#262626] rounded-lg text-white font-bold flex items-center justify-center gap-2 transition-colors"
               >
-                <span className="material-symbols-outlined text-[18px]">download</span>
+                <span aria-hidden="true" className="material-symbols-outlined text-[18px]">download</span>
                 Export as JSON
               </button>
+              {savedPath && (
+                <p aria-live="polite" data-testid="backup-saved-path" title={savedPath} className="text-white/60 text-[12px] mt-2 break-all">
+                  {savedPath.startsWith('/') || /^[A-Za-z]:/.test(savedPath) ? `Saved to: ${savedPath}` : savedPath}
+                </p>
+              )}
             </div>
 
             <div className="border-t border-[#262626]" />
@@ -1017,7 +1095,7 @@ function SettingsModal({ onClose }) {
                 onClick={() => fileInputRef.current?.click()}
                 className="w-full py-2 bg-black hover:bg-[#1a1a1a] border border-[#262626] rounded-lg text-white font-bold flex items-center justify-center gap-2 transition-colors"
               >
-                <span className="material-symbols-outlined text-[18px]">upload</span>
+                <span aria-hidden="true" className="material-symbols-outlined text-[18px]">upload</span>
                 Import JSON Backup
               </button>
             </div>
@@ -1033,7 +1111,7 @@ function SettingsModal({ onClose }) {
                   onClick={() => setConfirm('wipe')}
                   className="w-full py-1.5 px-3 bg-black hover:bg-[#1a1a1a] border border-[#262626] rounded-lg text-white font-bold flex items-center gap-2 transition-colors text-left"
                 >
-                  <span className="material-symbols-outlined text-[18px] text-[#dc2626]">warning</span>
+                  <span aria-hidden="true" className="material-symbols-outlined text-[18px] text-[#dc2626]">warning</span>
                   <span className="flex flex-col items-start leading-tight">
                     <span>Wipe {datasetLabel(currentDs)}</span>
                     <span className="text-white/60 font-normal text-[12px]">Wipe this Index × Year only</span>
@@ -1044,7 +1122,7 @@ function SettingsModal({ onClose }) {
                   onClick={() => setConfirm('deleteDataset')}
                   className="w-full py-1.5 px-3 bg-black hover:bg-[#1a1a1a] border border-[#262626] rounded-lg text-white font-bold flex items-center gap-2 transition-colors text-left"
                 >
-                  <span className="material-symbols-outlined text-[18px] text-[#dc2626]">warning</span>
+                  <span aria-hidden="true" className="material-symbols-outlined text-[18px] text-[#dc2626]">warning</span>
                   <span className="flex flex-col items-start leading-tight">
                     <span>Delete {datasetLabel(currentDs)}</span>
                     <span className="text-white/60 font-normal text-[12px]">Delete this Index × Year only</span>
@@ -1055,7 +1133,7 @@ function SettingsModal({ onClose }) {
                   onClick={() => setConfirm('delete')}
                   className="w-full py-1.5 px-3 bg-black hover:bg-[#1a1a1a] border border-[#262626] rounded-lg text-white font-bold flex items-center gap-2 transition-colors text-left"
                 >
-                  <span className="material-symbols-outlined text-[18px] text-[#dc2626]">warning</span>
+                  <span aria-hidden="true" className="material-symbols-outlined text-[18px] text-[#dc2626]">warning</span>
                   <span className="flex flex-col items-start leading-tight">
                     <span>Delete {currentDs.index} — all years</span>
                     <span className="text-white/60 font-normal text-[12px]">Delete this index with all its data</span>
@@ -1092,20 +1170,22 @@ function GoToModal({ onClose, onApply }) {
       <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="Go to" className="bg-surface-container-high rounded-xl p-6 w-[340px] shadow-2xl flex flex-col gap-4 animate-expand">
         <div className="flex justify-between items-center mb-2">
           <h2 className="font-headline-sm text-on-surface font-bold">Go to</h2>
-          <button onClick={onClose} className="text-on-surface-variant hover:text-on-surface transition-colors p-1 rounded-full hover:bg-surface-bright">
-            <span className="material-symbols-outlined text-[20px]">close</span>
+          <button onClick={onClose} aria-label="Close go to" className="text-on-surface-variant hover:text-on-surface transition-colors p-1 rounded-full hover:bg-surface-bright">
+            <span aria-hidden="true" className="material-symbols-outlined text-[20px]">close</span>
           </button>
         </div>
 
         {/* Tabs */}
-        <div className="flex gap-4 border-b border-outline-variant font-label-md">
-          <button 
+        <div role="tablist" aria-label="Go to mode" className="flex gap-4 border-b border-outline-variant font-label-md">
+          <button
+            role="tab" aria-selected={tab === 'date'}
             className={`pb-2 ${tab === 'date' ? 'text-primary border-b-2 border-primary' : 'text-on-surface-variant hover:text-on-surface'}`}
             onClick={() => setTab('date')}
           >
             Date
           </button>
-          <button 
+          <button
+            role="tab" aria-selected={tab === 'range'}
             className={`pb-2 ${tab === 'range' ? 'text-primary border-b-2 border-primary' : 'text-on-surface-variant hover:text-on-surface'}`}
             onClick={() => setTab('range')}
           >
@@ -1116,8 +1196,9 @@ function GoToModal({ onClose, onApply }) {
         {/* Form content */}
         {tab === 'date' ? (
           <div className="flex flex-col gap-2 py-2">
-            <input 
-              type="date" 
+            <input
+              type="date"
+              aria-label="Date"
               value={dateVal}
               onChange={(e) => setDateVal(e.target.value)}
               className="w-full bg-surface-container-low border border-outline-variant rounded-md py-2 px-3 text-on-surface focus:outline-none focus:border-primary"
@@ -1127,8 +1208,9 @@ function GoToModal({ onClose, onApply }) {
           <div className="flex flex-col gap-3 py-2">
             <div className="flex flex-col gap-1">
               <label className="text-on-surface-variant text-[12px] font-label-sm">From</label>
-              <input 
-                type="date" 
+              <input
+                type="date"
+                aria-label="From date"
                 value={rangeFrom}
                 onChange={(e) => setRangeFrom(e.target.value)}
                 className="w-full bg-surface-container-low border border-outline-variant rounded-md py-2 px-3 text-on-surface focus:outline-none focus:border-primary"
@@ -1136,8 +1218,9 @@ function GoToModal({ onClose, onApply }) {
             </div>
             <div className="flex flex-col gap-1">
               <label className="text-on-surface-variant text-[12px] font-label-sm">To</label>
-              <input 
-                type="date" 
+              <input
+                type="date"
+                aria-label="To date"
                 value={rangeTo}
                 onChange={(e) => setRangeTo(e.target.value)}
                 className="w-full bg-surface-container-low border border-outline-variant rounded-md py-2 px-3 text-on-surface focus:outline-none focus:border-primary"
@@ -1211,8 +1294,8 @@ function AddDatasetModal({ onClose, onCreated }) {
       <form ref={dialogRef} role="dialog" aria-modal="true" aria-label="Add index or year" onSubmit={handleSubmit} className="bg-surface-container-high border border-[#262626] rounded-xl p-6 w-[340px] shadow-2xl flex flex-col gap-4 animate-expand">
         <div className="flex justify-between items-center">
           <h2 className="font-headline-sm text-on-surface font-bold">Add index / year</h2>
-          <button type="button" onClick={onClose} disabled={saving} className="bg-black text-white hover:bg-[#1a1a1a] transition-colors p-1.5 rounded-full disabled:opacity-30">
-            <span className="material-symbols-outlined text-[20px]">close</span>
+          <button type="button" onClick={onClose} disabled={saving} aria-label="Close" className="bg-black text-white hover:bg-[#1a1a1a] transition-colors p-1.5 rounded-full disabled:opacity-30">
+            <span aria-hidden="true" className="material-symbols-outlined text-[20px]">close</span>
           </button>
         </div>
         <p className="text-on-surface-variant text-[13px]">
@@ -1245,7 +1328,7 @@ function AddDatasetModal({ onClose, onCreated }) {
             className="w-full bg-[#2f2f2f] rounded-full border border-[#262626] px-4 py-2 text-on-surface focus:outline-none focus:ring-2 focus:ring-primary text-[13px]"
           />
         </label>
-        {error && <p className="text-error text-[13px]" data-testid="add-dataset-error">{error}</p>}
+        {error && <p role="alert" className="text-error text-[13px]" data-testid="add-dataset-error">{error}</p>}
         <button
           type="submit"
           data-testid="add-dataset-submit"
@@ -1270,7 +1353,23 @@ function fmtGroupDate(iso) {
   const d = new Date(`${iso}T12:00:00`);
   return Number.isNaN(d.getTime()) || fmtCapsuleDate(iso) === '' ? '' : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 }
-function GroupDayCell({ week, day, onOpen, evaluation = false, rowIndex = 0, colIndex = 0 }) {
+// Round 14: group/all cells memoised. Scan results rebuild week/day
+// objects on every rescan/search keystroke, so identity compare
+// never hits — compare the fields the cell actually renders.
+const sameCrossCell = (a, b) => (
+  a.evaluation === b.evaluation
+  && a.rowIndex === b.rowIndex
+  && a.colIndex === b.colIndex
+  && a.onOpen === b.onOpen
+  && a.week.datasetId === b.week.datasetId
+  && a.week.weekId === b.week.weekId
+  && a.week.params === b.week.params
+  && a.day.day === b.day.day
+  && a.day.date === b.day.date
+  && a.day.rules === b.day.rules
+  && (a.day.tags ?? []).join('\u0001') === (b.day.tags ?? []).join('\u0001')
+);
+const GroupDayCell = memo(function GroupDayCell({ week, day, onOpen, evaluation = false, rowIndex = 0, colIndex = 0 }) {
   // Round 8 MED25: key the thumb to this cell (same pattern as
   // AllYearDayCell) — Virtuoso reuses the component for another
   // week/day while scrolling, and the old unkeyed state showed the
@@ -1291,6 +1390,7 @@ function GroupDayCell({ week, day, onOpen, evaluation = false, rowIndex = 0, col
     <div
       data-testid={`group-cell-${week.datasetId}-${week.weekId}-${day.day}`}
       data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex} tabIndex={0}
+      role="button" aria-label={`${day.day}${day.date ? ` ${fmtGroupDate(day.date)}` : ''}${day.tags?.length ? `, tags ${day.tags.join(', ')}` : ''}. Press Enter to open`}
       onClick={(e) => e.currentTarget.focus()}
       onDoubleClick={() => onOpen(week, day)}
       className="glass-cell relative border border-[#262626] rounded overflow-hidden aspect-[1916/1000] cursor-pointer bg-black hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] transition-shadow"
@@ -1301,19 +1401,20 @@ function GroupDayCell({ week, day, onOpen, evaluation = false, rowIndex = 0, col
           the report face share this box, the toggle rotates it 180°.
           The caption stays outside the flip so the day/date stays
           readable in both modes. */}
-      <div className="absolute inset-0" style={{ transformStyle: 'preserve-3d', transform: evaluation ? 'rotateY(180deg)' : 'rotateY(0deg)', transition: 'transform 0.6s ease' }}>
+      <FlipBox evaluation={evaluation} className="absolute inset-0"
+        back={<EvalReportFace scores={day.rules ?? {}} params={week.params} />}
+        front={(
         <div className="absolute inset-0 overflow-hidden" style={{ backfaceVisibility: 'hidden' }}>
           {thumb ? (
-            <img alt={`${day.day} chart`} src={thumb} decoding="async" loading="lazy" draggable={false}
+            <img alt="" src={thumb} decoding="async" loading="lazy" draggable={false}
               className="w-full h-full object-cover opacity-90" />
           ) : (
             <div className="w-full h-full flex items-center justify-center">
-              <span className="text-white/40 font-label-md text-[calc(11px*var(--tz,1))] uppercase tracking-wide">No Trade</span>
+              <span className="text-white/60 font-label-md text-[calc(11px*var(--tz,1))] uppercase tracking-wide">No Trade</span>
             </div>
           )}
         </div>
-        <EvalReportFace scores={day.rules ?? {}} params={week.params} />
-      </div>
+        )} />
       {!evaluation && <DateCapsule iso={day.date} />}
       <div className="absolute bottom-0 left-0 right-0 bg-black/70 px-[calc(8px*var(--tz,1))] py-[calc(4px*var(--tz,1))]">
         <div className="text-white text-[calc(12px*var(--tz,1))] font-bold leading-tight">{day.day}{day.date ? ` · ${fmtGroupDate(day.date)}` : ''}</div>
@@ -1323,7 +1424,7 @@ function GroupDayCell({ week, day, onOpen, evaluation = false, rowIndex = 0, col
       </div>
     </div>
   );
-}
+}, sameCrossCell);
 
 /* ── Cross-year view ──
    The panel shared by the group view and the All-years view: one
@@ -1460,6 +1561,7 @@ function CrossYearView({ testid, scrollId, title, subtitle, totalText, emptyText
   return (
     <div
       ref={panelRef}
+      role="region" aria-label={title}
       data-testid={testid}
       data-kb-scope
       data-kb-rows={weeks?.length ?? 0}
@@ -1493,7 +1595,7 @@ function CrossYearView({ testid, scrollId, title, subtitle, totalText, emptyText
         </button>
       </div>
       {weeks === null ? (
-        <div className="py-16 text-center text-on-surface-variant font-label-md text-label-md">Loading matches…</div>
+        <div role="status" className="py-16 text-center text-on-surface-variant font-label-md text-label-md">Loading matches…</div>
       ) : weeks.length === 0 ? (
         <div className="py-16 text-center text-on-surface-variant font-label-md text-label-md">{emptyText}</div>
       ) : (
@@ -1575,7 +1677,7 @@ function CrossYearView({ testid, scrollId, title, subtitle, totalText, emptyText
    year), remarks click opens that year's remarks. Editing happens in
    the year's own view / detail page, as before. Virtualised like the
    normal grid, so every year stays reachable by scrolling. */
-function AllYearDayCell({ week, day, onOpen, matchesSearch = false, searchActive = false, evaluation = false, rowIndex = 0, colIndex = 0 }) {
+const AllYearDayCell = memo(function AllYearDayCell({ week, day, onOpen, matchesSearch = false, searchActive = false, evaluation = false, rowIndex = 0, colIndex = 0 }) {
   const [thumbState, setThumbState] = useState({ key: '', url: null });
   const cellKey = `${week.datasetId}|${week.weekId}|${day.day}`;
   const thumb = thumbState.key === cellKey ? thumbState.url : null;
@@ -1604,27 +1706,32 @@ function AllYearDayCell({ week, day, onOpen, matchesSearch = false, searchActive
     <div
       data-testid={`all-day-cell-${week.datasetId}-${week.weekId}-${day.day}`}
       data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex} tabIndex={0}
+      role="button" aria-label={`${day.day}${day.date ? ` ${fmtGroupDate(day.date)}` : ''}, ${day.hasChart ? 'chart' : 'no chart'}. Press Enter to open`}
       onClick={(e) => e.currentTarget.focus()}
       onDoubleClick={() => onOpen(week, day)}
       title="Double-click to open"
       className={`glass-cell relative border-r border-[#262626] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
       style={{ perspective: '900px' }}
     >
-      <div className="absolute inset-[calc(4px*var(--tz))]" style={{ transformStyle: 'preserve-3d', transform: evaluation ? 'rotateY(180deg)' : 'rotateY(0deg)', transition: 'transform 0.6s ease' }}>
+      <FlipBox evaluation={evaluation} className="absolute inset-[calc(4px*var(--tz))]"
+        back={<EvalReportFace scores={day.rules ?? {}} params={week.params} />}
+        front={(
         <div className={`absolute inset-0 rounded border overflow-hidden ${thumb ? 'border-outline-variant/50 bg-surface-container-lowest' : 'border-outline-variant/50 border-dashed bg-surface-container-lowest flex flex-col items-center justify-center gap-[calc(2px*var(--tz))]'}`} style={{ backfaceVisibility: 'hidden' }}>
           {thumb ? (
-            <img alt={`${day.day} chart`} src={thumb} decoding="async" loading="lazy" draggable={false}
+            <img alt="" src={thumb} decoding="async" loading="lazy" draggable={false}
               className="w-full h-full object-cover opacity-90 hover:opacity-100 transition-opacity" />
           ) : (
-            <span className="text-on-surface-variant/40 font-label-md text-[calc(9px*var(--tz))] uppercase tracking-wide text-center px-[calc(4px*var(--tz))]">No Trade</span>
+            <span className="text-on-surface-variant/70 font-label-md text-[calc(9px*var(--tz))] uppercase tracking-wide text-center px-[calc(4px*var(--tz))]">No Trade</span>
           )}
         </div>
-        <EvalReportFace scores={day.rules ?? {}} params={week.params} />
-      </div>
+        )} />
       {!evaluation && <DateCapsule iso={day.date} />}
     </div>
   );
-}
+}, (a, b) => sameCrossCell(a, b)
+  && a.matchesSearch === b.matchesSearch
+  && a.searchActive === b.searchActive
+  && a.day.hasChart === b.day.hasChart);
 
 const AllYearRow = memo(function AllYearRow({ week, gridCols, parsedQuery, onOpen, onOpenRemarks, evaluation = false, rowIndex = 0 }) {
   const remarksMatch = parsedQuery ? remarksMatchQuery(parsedQuery, week.remarks) : false;
@@ -1643,7 +1750,7 @@ const AllYearRow = memo(function AllYearRow({ week, gridCols, parsedQuery, onOpe
         <div className="font-label-md font-bold text-on-surface-variant opacity-70 px-[calc(4px*var(--tz))] py-[calc(2px*var(--tz))] w-full" style={{ fontSize: 'calc(14px * var(--tz))', lineHeight: 'calc(20px * var(--tz))' }}>
           {week.weekEnd || 'Dates'}
         </div>
-        <div data-testid={`all-week-year-${week.datasetId}-${week.weekId}`} className="font-label-md font-bold text-white/40 px-[calc(4px*var(--tz))] w-full" style={{ fontSize: 'calc(11px * var(--tz))', lineHeight: 'calc(14px * var(--tz))' }}>
+        <div data-testid={`all-week-year-${week.datasetId}-${week.weekId}`} className="font-label-md font-bold text-white/60 px-[calc(4px*var(--tz))] w-full" style={{ fontSize: 'calc(11px * var(--tz))', lineHeight: 'calc(14px * var(--tz))' }}>
           {week.dataset.year}
         </div>
       </div>
@@ -1663,11 +1770,13 @@ const AllYearRow = memo(function AllYearRow({ week, gridCols, parsedQuery, onOpe
       <div
         className={`p-[calc(12px*var(--tz))] flex items-start relative group/rem cursor-pointer hover:bg-surface-bright transition-colors border-b border-[#262626] ${remarksMatch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
         data-testid={`all-remarks-cell-${week.datasetId}-${week.weekId}`}
+        tabIndex={0} role="button" aria-label={`Edit remarks for week ${week.weekStart} ${week.weekEnd}`}
+        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpenRemarks(week); } }}
         onClick={() => onOpenRemarks(week)}
         title="Click to add or edit remarks"
       >
         <div className="w-full font-body-md text-[calc(13px*var(--tz))] leading-snug text-primary font-bold line-clamp-5 whitespace-pre-line">
-          {week.remarksPreview || <span className="text-on-surface-variant/50 font-normal">Click to add remarks…</span>}
+          {week.remarksPreview || <span className="text-on-surface-variant/70 font-normal">Click to add remarks…</span>}
         </div>
       </div>
     </div>
@@ -1685,38 +1794,48 @@ const AllYearRow = memo(function AllYearRow({ week, gridCols, parsedQuery, onOpe
 function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDataset, onOpenEvent, onNewIndex, onNewEvent }) {
   const [open, setOpen] = useState(false);
   const anchorRef = useRef(null);
+  const btnRef = useRef(null);
+  const menuRef = useRef(null);
   const menuRect = useAnchorRect(open, anchorRef);
+  // Round 17 portal-menu pattern: Escape/focus-return/arrows/aria
+  // (Tab used to escape into the page behind the portal).
+  const { closeAndReturn } = useMenuPattern({
+    open, onClose: () => setOpen(false), anchorRef: btnRef, menuRef, initial: 'current',
+  });
   const indices = [...new Set(datasets.map((d) => d.index))];
   const rowCls = (active) => `flex w-full items-center gap-2 px-2 py-1.5 rounded-lg text-[13px] font-bold text-left transition-colors ${active ? 'bg-white/10 text-white' : 'text-white/70 hover:bg-white/5 hover:text-white'}`;
   const activeEvent = events.find((e) => e.id === activeEventId);
   const label = activeEvent ? activeEvent.name : currentDataset.index;
-  const pick = (fn) => () => { fn(); setOpen(false); };
+  const pick = (fn) => () => { fn(); closeAndReturn(); };
   return (
     <div className="relative shrink-0" ref={anchorRef}>
       <button
+        ref={btnRef}
         data-testid="dataset-menu-btn"
         aria-label="Index and events"
+        aria-haspopup="menu" aria-expanded={open}
         onClick={() => setOpen((o) => !o)}
         className="appearance-none bg-black border border-black rounded-full pl-3 pr-7 py-1.5 text-[13px] font-label-md font-bold text-white focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer max-w-[200px] flex items-center gap-1"
       >
         <span data-testid="dataset-menu-btn-label" className="truncate">{label}</span>
-        <span className="material-symbols-outlined absolute right-2 top-1/2 -translate-y-1/2 text-[16px] text-white pointer-events-none">expand_more</span>
+        <span aria-hidden="true" className="material-symbols-outlined absolute right-2 top-1/2 -translate-y-1/2 text-[16px] text-white pointer-events-none">expand_more</span>
       </button>
       {open && (
         <>
           {createPortal(<div data-testid="dataset-menu-backdrop" className="fixed inset-0 z-20" onClick={() => setOpen(false)} />, document.body)}
           {menuRect && createPortal(
           <div
+            ref={menuRef} role="menu" aria-label="Indices and events"
             data-testid="dataset-menu"
             style={{ position: 'fixed', left: Math.max(8, Math.min(menuRect.left, window.innerWidth - 308)), top: menuRect.bottom + 8 }}
             className="z-50 w-[300px] max-h-[70vh] overflow-y-auto custom-scrollbar rounded-lg border border-[#262626] bg-[#212121] shadow-2xl py-2 px-1"
           >
-            <div className="text-[11px] font-bold tracking-wider text-white/50 px-2 pt-1 pb-2">INDICES</div>
+            <div aria-hidden="true" className="text-[11px] font-bold tracking-wider text-white/50 px-2 pt-1 pb-2">INDICES</div>
             {indices.map((idx) => {
               const isCurrent = idx === currentDataset.index;
               return (
                 <button
-                  key={idx}
+                  key={idx} role="menuitem"
                   data-testid={`menu-index-${idxSlug(idx)}`}
                   aria-current={isCurrent && !activeEventId ? 'true' : undefined}
                   onClick={pick(() => onOpenDataset(idx))}
@@ -1726,14 +1845,14 @@ function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDa
                 </button>
               );
             })}
-            <button data-testid="menu-new-index" onClick={pick(onNewIndex)} className={rowCls(false)}>
+            <button role="menuitem" data-testid="menu-new-index" onClick={pick(onNewIndex)} className={rowCls(false)}>
               <span className="text-[16px] font-black leading-none shrink-0 w-[18px] text-center">+</span>
               <span>New index</span>
             </button>
-            <div className="text-[11px] font-bold tracking-wider text-white/50 px-2 pt-3 pb-2">EVENTS</div>
+            <div aria-hidden="true" className="text-[11px] font-bold tracking-wider text-white/50 px-2 pt-3 pb-2">EVENTS</div>
             {events.map((ev) => (
               <button
-                key={ev.id}
+                key={ev.id} role="menuitem"
                 data-testid={`menu-event-${ev.id}`}
                 onClick={pick(() => onOpenEvent(ev))}
                 className={`${rowCls(activeEventId === ev.id)} flex-col !items-start !gap-0 py-2`}
@@ -1742,7 +1861,7 @@ function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDa
                 <span className="text-white/50 text-[11px] font-bold">{ev.index}</span>
               </button>
             ))}
-            <button data-testid="menu-new-event" onClick={pick(onNewEvent)} className={rowCls(false)}>
+            <button role="menuitem" data-testid="menu-new-event" onClick={pick(onNewEvent)} className={rowCls(false)}>
               <span className="text-[16px] font-black leading-none shrink-0 w-[18px] text-center">+</span>
               <span>New event</span>
             </button>
@@ -1791,8 +1910,8 @@ function NewEventModal({ onClose, onCreated }) {
       <form ref={dialogRef} role="dialog" aria-modal="true" aria-label="New event" onSubmit={handleSubmit} className="bg-surface-container-high border border-[#262626] rounded-xl p-6 w-[340px] shadow-2xl flex flex-col gap-4 animate-expand">
         <div className="flex justify-between items-center">
           <h2 className="font-headline-sm text-on-surface font-bold">New event</h2>
-          <button type="button" onClick={onClose} disabled={saving} className="bg-black text-white hover:bg-[#1a1a1a] transition-colors p-1.5 rounded-full disabled:opacity-30">
-            <span className="material-symbols-outlined text-[20px]">close</span>
+          <button type="button" onClick={onClose} disabled={saving} aria-label="Close" className="bg-black text-white hover:bg-[#1a1a1a] transition-colors p-1.5 rounded-full disabled:opacity-30">
+            <span aria-hidden="true" className="material-symbols-outlined text-[20px]">close</span>
           </button>
         </div>
         <p className="text-on-surface-variant text-[13px]">
@@ -1823,7 +1942,7 @@ function NewEventModal({ onClose, onCreated }) {
             {existingIndexes.map((idx) => <option key={idx} value={idx} />)}
           </datalist>
         </label>
-        {error && <p className="text-error text-[13px]" data-testid="new-event-error">{error}</p>}
+        {error && <p role="alert" className="text-error text-[13px]" data-testid="new-event-error">{error}</p>}
         <button
           type="submit"
           data-testid="new-event-save-btn"
@@ -1843,15 +1962,26 @@ function NewEventModal({ onClose, onCreated }) {
    event): rename the event, or delete it with the red data-loss
    confirmation. */
 function EventSettingsPanel({ event, onClose, onRenamed, onDeleted }) {
+  // Round 17: trapped like Settings (was Tab-escapable, no Escape).
+  const dialogRef = useDialogTrap();
   const [name, setName] = useState(event.name);
   const [confirming, setConfirming] = useState(false);
   const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    const fn = (e) => {
+      if (e.key !== 'Escape' || saving) return;
+      if (confirming) setConfirming(false);
+      else onClose();
+    };
+    document.addEventListener('keydown', fn);
+    return () => document.removeEventListener('keydown', fn);
+  }, [onClose, confirming, saving]);
   return (
-    <div data-testid="event-settings" className="fixed right-4 top-[60px] z-50 w-[320px] rounded-lg border border-[#262626] bg-black shadow-2xl p-4 flex flex-col gap-3">
+    <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="Event settings" data-testid="event-settings" className="fixed right-4 top-[60px] z-50 w-[320px] rounded-lg border border-[#262626] bg-black shadow-2xl p-4 flex flex-col gap-3">
       <div className="flex justify-between items-center">
         <span className="font-bold text-white text-[14px]">Event settings</span>
         <button onClick={onClose} aria-label="Close settings" className="w-7 h-7 flex items-center justify-center rounded-full text-white/60 hover:text-white hover:bg-[#2f2f2f] transition-colors">
-          <span className="material-symbols-outlined text-[18px]">close</span>
+          <span aria-hidden="true" className="material-symbols-outlined text-[18px]">close</span>
         </button>
       </div>
       <label className="flex flex-col gap-1.5">
@@ -2063,6 +2193,8 @@ export default function WeeklyJournal() {
     return next;
   })), []);
   const [showSettings, setShowSettings] = useState(false);
+  // Round 17 roving tabindex: one Tab stop per grid (kbNav.js).
+  useEffect(() => { installRovingGrids(); }, []);
   const [showGoTo, setShowGoTo] = useState(false);
   // Right-click menu on a Week cell: { weekId, x, y } | null. Position is
   // the cursor, clamped into the viewport when the menu opens.
@@ -2077,6 +2209,20 @@ export default function WeeklyJournal() {
   const [groups, setGroups] = useState(() => getGroups());
   const [groupsOpen, setGroupsOpen] = useState(false);
   const groupsAnchorRef = useRef(null);
+  const groupsBtnRef = useRef(null);
+  const groupsMenuRef = useRef(null);
+  // Round 17: groups popover carries a form (rename/save), so Tab
+  // cycles inside it; Escape returns focus to the groups button.
+  const { closeAndReturn: closeGroupsAndReturn } = useMenuPattern({
+    open: groupsOpen, onClose: () => setGroupsOpen(false),
+    anchorRef: groupsBtnRef, menuRef: groupsMenuRef, trap: true,
+  });
+  // Week insert-row context menu: same pattern, opener = focused
+  // week-label input (Shift+F10) or wherever focus was (right-click).
+  const { closeAndReturn: closeWeekCtxAndReturn } = useMenuPattern({
+    open: !!weekCtxMenu, onClose: () => setWeekCtxMenu(null),
+    anchorRef: null, menuRef: weekCtxMenuRef,
+  });
   const groupsMenuRect = useAnchorRect(groupsOpen, groupsAnchorRef);
   const acMenuRect = useAnchorRect(acOpen && !!acToken, searchInputRef);
   // Selected group persists in sessionStorage (like All/Evaluation):
@@ -2693,19 +2839,16 @@ export default function WeeklyJournal() {
       if (weekCtxMenuRef.current?.contains(e.target)) return;
       setWeekCtxMenu(null);
     };
-    const onKeyDown = (e) => { if (e.key === 'Escape') setWeekCtxMenu(null); };
     const onScroll = () => setWeekCtxMenu(null);
     const onContextMenu = (e) => {
       if (e.target?.closest?.('[data-testid^="week-label-"]')) return;
       setWeekCtxMenu(null);
     };
     window.addEventListener('pointerdown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
     window.addEventListener('scroll', onScroll, true);
     window.addEventListener('contextmenu', onContextMenu);
     return () => {
       window.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('contextmenu', onContextMenu);
     };
@@ -3003,15 +3146,15 @@ export default function WeeklyJournal() {
       {/* ── Week context menu — right-click a Week cell ── */}
       {weekCtxMenu && (
         <div
-          ref={weekCtxMenuRef}
+          ref={weekCtxMenuRef} role="menu" aria-label="Week row options"
           data-testid="week-ctx-menu"
           className="fixed z-50 rounded-lg border border-[#262626] bg-black px-1.5 py-1 shadow-2xl"
           style={{ left: weekCtxMenu.x, top: weekCtxMenu.y }}
         >
           <button
-            autoFocus
+            role="menuitem"
             data-testid="ctx-add-above"
-            onClick={() => { insertRow(weekCtxMenu.weekId, 'above'); setWeekCtxMenu(null); }}
+            onClick={() => { insertRow(weekCtxMenu.weekId, 'above'); closeWeekCtxAndReturn(); }}
             className="flex w-full items-center rounded-full border border-[#262626] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors"
             style={{ fontSize: '14px' }}
           >
@@ -3019,8 +3162,9 @@ export default function WeeklyJournal() {
           </button>
           <div className="mx-2 h-px bg-[#262626]" />
           <button
+            role="menuitem"
             data-testid="ctx-add-below"
-            onClick={() => { insertRow(weekCtxMenu.weekId, 'below'); setWeekCtxMenu(null); }}
+            onClick={() => { insertRow(weekCtxMenu.weekId, 'below'); closeWeekCtxAndReturn(); }}
             className="flex w-full items-center rounded-full border border-[#262626] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors"
             style={{ fontSize: '14px' }}
           >
@@ -3040,10 +3184,14 @@ export default function WeeklyJournal() {
 
               {/* Inline search bar — matte black with bold white text, like the header buttons */}
               <div className="relative flex items-center w-full max-w-sm min-w-[150px]">
-                <span className="material-symbols-outlined absolute left-3 text-white text-[18px] pointer-events-none">search</span>
+                <span aria-hidden="true" className="material-symbols-outlined absolute left-3 text-white text-[18px] pointer-events-none">search</span>
                 <input
                   ref={searchInputRef}
                   type="text"
+                  role="combobox" aria-label="Search journal" aria-expanded={acOpen && !!acToken}
+                  aria-controls="search-autocomplete-listbox"
+                  aria-activedescendant={acOpen && acToken ? `ac-option-${acIndex}` : undefined}
+                  aria-autocomplete="list"
                   data-testid="search-input"
                   value={searchDraft}
                   disabled={!!activeGroup}
@@ -3056,39 +3204,40 @@ export default function WeeklyJournal() {
                   placeholder="Search… tag=(gapup+loss) + loss"
                 />
                 {searchDraft && (
-                  <button onClick={clearSearch}
+                  <button onClick={clearSearch} aria-label="Clear search"
                     className="absolute right-2 text-white hover:text-primary transition-colors">
-                    <span className="material-symbols-outlined text-[16px]">close</span>
+                    <span aria-hidden="true" className="material-symbols-outlined text-[16px]">close</span>
                   </button>
                 )}
                 {acOpen && acToken && acMenuRect && createPortal(
-                  <div data-testid="search-autocomplete" style={{ position: 'fixed', left: acMenuRect.left, top: acMenuRect.bottom + 6, width: acMenuRect.width }} className="z-50 rounded-lg border border-[#262626] bg-black shadow-2xl py-1 overflow-hidden">
+                  <div id="search-autocomplete-listbox" role="listbox" aria-label="Tag suggestions" data-testid="search-autocomplete" style={{ position: 'fixed', left: acMenuRect.left, top: acMenuRect.bottom + 6, width: acMenuRect.width }} className="z-50 rounded-lg border border-[#262626] bg-black shadow-2xl py-1 overflow-hidden">
                     {acToken.items.map((item, i) => (
                       <button
-                        key={item.name}
+                        key={item.name} id={`ac-option-${i}`} role="option" aria-selected={i === acIndex} tabIndex={-1}
                         data-testid={`ac-item-${item.name}`}
                         onMouseDown={(e) => { e.preventDefault(); acPick(item); }}
                         onMouseEnter={() => setAcIndex(i)}
                         className={`flex w-full items-center justify-between px-3 py-1.5 text-left text-[13px] font-bold transition-colors ${i === acIndex ? 'bg-[#2f2f2f] text-white' : 'text-white/80'}`}
                       >
                         <span>{item.name}</span>
-                        {item.count !== null && <span className="text-[11px] text-white/40 tabular-nums">{item.count}</span>}
+                        {item.count !== null && <span className="text-[11px] text-white/60 tabular-nums">{item.count}</span>}
                       </button>
                     ))}
                   </div>, document.body)}
               </div>
               {search && !eventMode && !activeGroup && (
-                <span data-testid="search-matched-count" className="text-[11px] font-label-sm text-on-surface-variant shrink-0 whitespace-nowrap">
+                <span aria-live="polite" data-testid="search-matched-count" className="text-[11px] font-label-sm text-on-surface-variant shrink-0 whitespace-nowrap">
                   {matchedDayCount} matched
                 </span>
               )}
               
-              <button 
-                onClick={() => setShowGoTo(true)} 
-                className="p-1.5 ml-2 hover:bg-surface-bright rounded text-on-surface-variant transition-colors flex items-center justify-center relative" 
+              <button
+                onClick={() => setShowGoTo(true)}
+                aria-label="Go to date filter" aria-haspopup="dialog" aria-pressed={!!dateFilter}
+                className="p-1.5 ml-2 hover:bg-surface-bright rounded text-on-surface-variant transition-colors flex items-center justify-center relative"
                 title="Go to date filter"
               >
-                <span className="material-symbols-outlined text-[20px]">calendar_month</span>
+                <span aria-hidden="true" className="material-symbols-outlined text-[20px]">calendar_month</span>
                 {dateFilter && <span className="absolute top-1 right-1 w-2 h-2 bg-primary rounded-full"></span>}
               </button>
               {dateFilter && (
@@ -3153,7 +3302,7 @@ export default function WeeklyJournal() {
                     <option key={y} value={y}>{y}</option>
                   ))}
                 </select>
-                <span className="material-symbols-outlined absolute right-2 top-1/2 -translate-y-1/2 text-[16px] text-white pointer-events-none">expand_more</span>
+                <span aria-hidden="true" className="material-symbols-outlined absolute right-2 top-1/2 -translate-y-1/2 text-[16px] text-white pointer-events-none">expand_more</span>
               </div>
               )}
             </div>
@@ -3162,27 +3311,31 @@ export default function WeeklyJournal() {
             <div className="relative shrink-0" data-testid="groups-selector" ref={groupsAnchorRef}>
               <div className="flex items-center gap-1">
                 <button
+                  ref={groupsBtnRef}
                   data-testid="groups-btn"
                   aria-label="Chart groups"
+                  aria-haspopup="dialog" aria-expanded={groupsOpen}
                   onClick={() => setGroupsOpen((o) => !o)}
                   className="appearance-none bg-black border border-black rounded-full pl-3 pr-7 py-1.5 text-[13px] font-label-md font-bold text-white focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer max-w-[180px] truncate"
                 >
                   {activeGroup ? activeGroup.name : 'None'}
                 </button>
-                <span className="material-symbols-outlined absolute right-2 top-1/2 -translate-y-1/2 text-[16px] text-white pointer-events-none">expand_more</span>
+                <span aria-hidden="true" className="material-symbols-outlined absolute right-2 top-1/2 -translate-y-1/2 text-[16px] text-white pointer-events-none">expand_more</span>
               </div>
               {groupsOpen && (
                 <>
                   {createPortal(<div data-testid="groups-menu-backdrop" className="fixed inset-0 z-20" onClick={() => setGroupsOpen(false)} />, document.body)}
                   {groupsMenuRect && createPortal(
                   <div
+                    ref={groupsMenuRef} role="dialog" aria-label="Chart groups"
                     data-testid="groups-menu"
                     style={{ position: 'fixed', left: Math.max(8, Math.min(groupsMenuRect.right - 320, window.innerWidth - 328)), top: groupsMenuRect.bottom + 8 }}
                     className="z-50 w-[320px] max-h-[70vh] overflow-y-auto custom-scrollbar rounded-lg border border-[#262626] bg-black shadow-2xl py-1"
                   >
                     <button
+                      data-menu-item aria-current={!activeGroupId ? 'true' : undefined}
                       data-testid="groups-none"
-                      onClick={() => { clearGroup(); setGroupsOpen(false); }}
+                      onClick={() => { clearGroup(); closeGroupsAndReturn(); }}
                       className="flex w-full items-center px-3 py-2 text-left text-[13px] font-bold text-white hover:bg-[#2f2f2f] transition-colors"
                     >
                       {!activeGroupId && <span className="mr-1">✓</span>}None
@@ -3191,7 +3344,7 @@ export default function WeeklyJournal() {
                       <div key={g.id} className="flex items-center px-1 hover:bg-[#2f2f2f] transition-colors">
                         {renamingGroupId === g.id ? (
                           <input
-                            autoFocus
+                            autoFocus data-escape-self aria-label={`Rename group ${g.name}`}
                             data-testid="group-rename-input"
                             value={renameDraft}
                             onChange={(e) => setRenameDraft(e.target.value)}
@@ -3202,8 +3355,9 @@ export default function WeeklyJournal() {
                         ) : (
                           <>
                             <button
+                              data-menu-item aria-current={g.id === activeGroupId ? 'true' : undefined}
                               data-testid={`group-item-${g.id}`}
-                              onClick={() => { closeEvent(); setAllYears(false); setActiveGroupId(g.id); setGroupsOpen(false); }}
+                              onClick={() => { closeEvent(); setAllYears(false); setActiveGroupId(g.id); closeGroupsAndReturn(); }}
                               className={`flex-1 min-w-0 flex items-center gap-2 px-2 py-2 text-left text-[13px] font-bold ${g.id === activeGroupId ? 'text-white' : 'text-white/80'}`}
                             >
                               {g.id === activeGroupId && <span className="shrink-0">✓</span>}
@@ -3217,7 +3371,7 @@ export default function WeeklyJournal() {
                               aria-label={`Rename ${g.name}`}
                               className="w-7 h-7 shrink-0 flex items-center justify-center rounded-full text-white/50 hover:text-white transition-colors"
                             >
-                              <span className="material-symbols-outlined text-[16px]">edit</span>
+                              <span aria-hidden="true" className="material-symbols-outlined text-[16px]">edit</span>
                             </button>
                             <button
                               data-testid={`group-delete-${g.id}`}
@@ -3225,7 +3379,7 @@ export default function WeeklyJournal() {
                               aria-label={`Delete ${g.name}`}
                               className="w-7 h-7 shrink-0 flex items-center justify-center rounded-full text-white/50 hover:text-[#ef4444] transition-colors"
                             >
-                              <span className="material-symbols-outlined text-[16px]">close</span>
+                              <span aria-hidden="true" className="material-symbols-outlined text-[16px]">close</span>
                             </button>
                           </>
                         )}
@@ -3234,7 +3388,7 @@ export default function WeeklyJournal() {
                     <div className="mx-2 my-1 h-px bg-[#262626]" />
                     {searchDraft.trim() && (
                       <button
-                        data-testid="groups-save-search"
+                        data-menu-item data-testid="groups-save-search"
                         onClick={() => { setNewGroupQuery(searchDraft.trim()); setShowNewGroup(true); }}
                         className="flex w-full items-center px-3 py-2 text-left text-[13px] font-bold text-white hover:bg-[#2f2f2f] transition-colors"
                       >
@@ -3242,7 +3396,7 @@ export default function WeeklyJournal() {
                       </button>
                     )}
                     <button
-                      data-testid="groups-new"
+                      data-menu-item data-testid="groups-new"
                       onClick={() => { setNewGroupQuery(searchDraft.trim()); setShowNewGroup(true); }}
                       className="flex w-full items-center px-3 py-2 text-left text-[13px] font-bold text-white hover:bg-[#2f2f2f] transition-colors"
                     >
@@ -3251,18 +3405,20 @@ export default function WeeklyJournal() {
                     {showNewGroup && (
                       <div className="px-3 py-2 border-t border-[#262626] space-y-2">
                         <input
+                          aria-label="Group name"
                           data-testid="group-name-input"
                           value={newGroupName}
                           onChange={(e) => setNewGroupName(e.target.value)}
                           placeholder="Group name"
-                          className="w-full bg-[#212121] border border-[#262626] rounded px-2 py-1.5 text-[13px] font-bold text-white placeholder:text-white/40 focus:outline-none focus:border-white"
+                          className="w-full bg-[#212121] border border-[#262626] rounded px-2 py-1.5 text-[13px] font-bold text-white placeholder:text-white/60 focus:outline-none focus:border-white"
                         />
                         <input
+                          aria-label="Group search query"
                           data-testid="group-query-input"
                           value={newGroupQuery}
                           onChange={(e) => setNewGroupQuery(e.target.value)}
                           placeholder="tag=(gapup+loss) + loss"
-                          className="w-full bg-[#212121] border border-[#262626] rounded px-2 py-1.5 text-[13px] text-white placeholder:text-white/40 focus:outline-none focus:border-white"
+                          className="w-full bg-[#212121] border border-[#262626] rounded px-2 py-1.5 text-[13px] text-white placeholder:text-white/60 focus:outline-none focus:border-white"
                         />
                         <div className="flex gap-2">
                           <button
@@ -3294,14 +3450,14 @@ export default function WeeklyJournal() {
               {!eventMode && (
               <div className="flex items-center bg-black border border-black rounded-full p-0.5" data-testid="view-mode-toggle">
                 <button
-                  onClick={() => setViewMode('charts')}
+                  onClick={() => setViewMode('charts')} aria-pressed={viewMode === 'charts'}
                   data-testid="view-charts-btn"
                   className={`text-[12px] font-bold rounded-full px-3 py-1.5 ${viewMode === 'charts' ? 'bg-white text-black' : 'text-white/60'}`}
                 >
                   Charts
                 </button>
                 <button
-                  onClick={() => setViewMode('evaluation')}
+                  onClick={() => setViewMode('evaluation')} aria-pressed={viewMode === 'evaluation'}
                   data-testid="view-evaluation-btn"
                   className={`text-[12px] font-bold rounded-full px-3 py-1.5 ${viewMode === 'evaluation' ? 'bg-white text-black' : 'text-white/60'}`}
                 >
@@ -3314,7 +3470,7 @@ export default function WeeklyJournal() {
                 <button
                   onClick={zoomOut}
                   data-testid="zoom-out-btn"
-                  aria-label="Zoom Out"
+                  aria-label={`Zoom out, currently ${Math.round(tableZoom * 100)} percent`}
                   disabled={tableZoom <= 0.5}
                   className="w-8 h-8 flex items-center justify-center rounded text-white font-bold leading-none hover:bg-surface-bright transition-colors disabled:opacity-30 disabled:cursor-not-allowed select-none"
                   title={`Zoom out (${Math.round(tableZoom * 100)}%)`}
@@ -3322,13 +3478,13 @@ export default function WeeklyJournal() {
                 >
                   −
                 </button>
-                <span className="text-[11px] font-bold text-white w-9 text-center select-none tabular-nums">
+                <span aria-hidden="true" className="text-[11px] font-bold text-white w-9 text-center select-none tabular-nums">
                   {Math.round(tableZoom * 100)}%
                 </span>
                 <button
                   onClick={zoomIn}
                   data-testid="zoom-in-btn"
-                  aria-label="Zoom In"
+                  aria-label={`Zoom in, currently ${Math.round(tableZoom * 100)} percent`}
                   disabled={tableZoom >= 3.0}
                   className="w-8 h-8 flex items-center justify-center rounded text-white font-bold leading-none hover:bg-surface-bright transition-colors disabled:opacity-30 disabled:cursor-not-allowed select-none"
                   title={`Zoom in (${Math.round(tableZoom * 100)}%)`}
@@ -3350,8 +3506,8 @@ export default function WeeklyJournal() {
                 +
               </button>
 
-              <button onClick={() => setShowSettings(true)} data-testid="settings-btn" aria-label="Settings" className="w-9 h-9 flex items-center justify-center rounded-full bg-black border border-black text-white hover:bg-[#1a1a1a] transition-colors" title="Settings">
-                <span className="material-symbols-outlined">settings</span>
+              <button onClick={() => setShowSettings(true)} data-testid="settings-btn" aria-label="Settings" aria-haspopup="dialog" aria-expanded={showSettings} className="w-9 h-9 flex items-center justify-center rounded-full bg-black border border-black text-white hover:bg-[#1a1a1a] transition-colors" title="Settings">
+                <span aria-hidden="true" className="material-symbols-outlined">settings</span>
               </button>
             </div>
           </header>
@@ -3401,6 +3557,7 @@ export default function WeeklyJournal() {
                 return (
                   <div
                     data-testid={allYears ? 'all-years-view' : undefined}
+                    role="region" aria-label={allYears ? 'All years journal grid' : 'Journal grid'}
                     data-kb-scope
                     data-kb-rows={allYears ? (filteredStack?.length ?? 0) : filtered.length}
                     data-kb-cols={5}
@@ -3431,7 +3588,7 @@ export default function WeeklyJournal() {
                       {['Monday','Tuesday','Wednesday','Thursday','Friday'].map((day) => (
                         <div key={day} className="p-[calc(8px*var(--tz))] border-r border-[#262626] flex items-center justify-between">
                           {day}
-                          <span className="material-symbols-outlined text-[calc(14px*var(--tz))] opacity-50">calendar_today</span>
+                          <span aria-hidden="true" className="material-symbols-outlined text-[calc(14px*var(--tz))] opacity-50">calendar_today</span>
                         </div>
                       ))}
                       <div className="p-[calc(8px*var(--tz))] flex items-center">Remarks</div>
@@ -3440,7 +3597,7 @@ export default function WeeklyJournal() {
                     {/* Data rows */}
                     <div className="flex flex-col divide-y divide-[#262626] w-full">
                       {allYears && filteredStack === null ? (
-                        <div className="py-16 text-center text-on-surface-variant font-label-md text-label-md">Loading all years…</div>
+                        <div role="status" className="py-16 text-center text-on-surface-variant font-label-md text-label-md">Loading all years…</div>
                       ) : (allYears ? filteredStack.length : filtered.length) > 0 ? (
                         <Virtuoso
                           ref={virtuosoRef}
@@ -3508,7 +3665,7 @@ export default function WeeklyJournal() {
               })()}
               </div>{/* end grid wrapper */}
               {!eventMode && !activeGroup && (
-                <div data-testid="journal-footer" className="py-6 text-center text-[12px] font-semibold tracking-[0.08em] text-[#5a5a5a]">
+                <div data-testid="journal-footer" className="py-6 text-center text-[12px] font-semibold tracking-[0.08em] text-[#9a9a9a]">
                   {currentDataset.index} · {allYears ? 'All years' : currentDataset.year} · {(() => { const shown = allYears ? (filteredStack?.length ?? 0) : filtered.length; const total = allYears ? null : allTrades.length; return total !== null && shown !== total ? `${shown} of ${total} weeks` : `${shown} ${shown === 1 ? 'week' : 'weeks'}`; })()}
                 </div>
               )}

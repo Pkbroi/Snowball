@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import './helpers/screenshots.js';
 import { makeChartPng } from './helpers/chart-png.js';
 
 test.use({ viewport: { width: 1700, height: 950 } });
@@ -36,10 +37,11 @@ test('fullscreen liquid glass: panels, buttons, active tool', async ({ page }) =
   await expect(selectBtn).toHaveClass(/lb-glass-active/);
   const bg = await selectBtn.evaluate((el) => getComputedStyle(el).backgroundColor);
   expect(bg).toBe('rgb(255, 255, 255)');
-  // Arrow colours kept.
+  // Arrow colours kept. Tool symbols float on the panel (matte
+  // change 2026-12-24): lb-float-btn, not glass circles.
   const arrow = page.getByTestId('ann-tool-arrow-green-up');
-  await expect(arrow).toHaveClass(/lb-glass-btn/);
-  await page.screenshot({ path: '/home/hatch/workspace/your_files/lightbox-liquid-glass-after.png' });
+  await expect(arrow).toHaveClass(/lb-float-btn/);
+  await page.screenshot({ path: `test-results/screenshots/lightbox-liquid-glass-after.png` });
   // Switching tool moves the active mark.
   await page.getByTestId('ann-tool-pencil').click();
   await expect(page.getByTestId('ann-tool-pencil')).toHaveClass(/lb-glass-active/);

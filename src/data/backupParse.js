@@ -31,13 +31,45 @@ export function parseDataURL(dataURL) {
   const payload = m[3];
   let bytes;
   if (/(^|;)base64($|;)/i.test(params)) {
-    const binary = atob(payload.replace(/\s/g, ''));
-    bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    bytes = base64ToBytesChunked(payload);
   } else {
     bytes = new TextEncoder().encode(decodeURIComponent(payload));
   }
   return { mime, bytes };
+}
+
+/** Base64 -> bytes in 32K-char chunks (round 15 M6): the old decode
+ *  built one binary string the size of the whole image, then copied
+ *  it byte by byte into a Uint8Array — two full-size buffers per
+ *  chart on top of the data-URL string itself. Chunked atob into a
+ *  preallocated array keeps one bytes buffer. Throws on bad base64,
+ *  like atob. */
+export function base64ToBytesChunked(b64) {
+  const clean = /\s/.test(b64) ? b64.replace(/\s/g, '') : b64;
+  const pad = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0;
+  const out = new Uint8Array(Math.max(0, Math.floor(clean.length * 3 / 4) - pad));
+  const CHUNK = 32768; // multiple of 4: chunk boundaries stay aligned
+  let written = 0;
+  for (let i = 0; i < clean.length; i += CHUNK) {
+    const binary = atob(clean.slice(i, i + CHUNK));
+    for (let j = 0; j < binary.length; j++) out[written++] = binary.charCodeAt(j);
+  }
+  return written === out.length ? out : out.slice(0, written);
+}
+
+/** Bytes -> base64 in chunks (round 15 M6): export used to hold the
+ *  Blob, its ArrayBuffer, a FileReader data-URL and the joined file
+ *  string at once. This encodes from the ONE bytes buffer the caller
+ *  already hashed. */
+export function bytesToBase64(bytes) {
+  const CHUNK = 32766; // multiple of 3: no padding mid-stream
+  const parts = [];
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    const slice = bytes.subarray(i, Math.min(i + CHUNK, bytes.length));
+    const binary = String.fromCharCode(...slice);
+    parts.push(btoa(binary));
+  }
+  return parts.join('');
 }
 
 /** Convert a data-URL string directly to a Blob, byte-for-byte. */
@@ -91,10 +123,7 @@ const base64ToBytes = (str) => {
   if (!clean || !/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) return null;
   const padded = clean + '='.repeat((4 - (clean.length % 4)) % 4);
   try {
-    const binary = atob(padded);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-    return bytes;
+    return base64ToBytesChunked(padded);
   } catch { return null; }
 };
 const bytesFromValue = async (value, depth) => {
@@ -170,6 +199,24 @@ export async function canonicaliseStoredImage(value) {
   return new Blob([found.bytes], { type: mime });
 }
 
+/** Canonicalise AND hand back the bytes (round 15 M6): export/import
+ *  hash the bytes, so the old shape — canonicalise to a Blob, then
+ *  blob.arrayBuffer() to get the bytes back — held two copies of
+ *  every chart. Here a legacy shape decodes once into `bytes` and
+ *  the Blob wraps that same buffer; a stored Blob is read once.
+ *  Returns { blob, bytes, mime } or null. */
+export async function canonicaliseStoredImageBytes(value) {
+  if (value instanceof Blob) {
+    if (value.size === 0) return null;
+    const bytes = new Uint8Array(await value.arrayBuffer());
+    return { blob: value, bytes, mime: value.type || null };
+  }
+  const found = await bytesFromValue(value, 0);
+  if (!found || found.bytes.length === 0) return null;
+  const mime = sniffImageMime(found.bytes) ?? found.mime ?? 'image/png';
+  return { blob: new Blob([found.bytes], { type: mime }), bytes: found.bytes, mime };
+}
+
 /** Decode-validate an image Blob: magic bytes must say image, and
  *  where the platform can decode off-DOM (main thread + worker both
  *  have createImageBitmap in Chromium) the pixels must actually
@@ -177,12 +224,33 @@ export async function canonicaliseStoredImage(value) {
  *  Returns the sniffed mime; throws when the bytes are not a
  *  decodable image. SVG skips the bitmap decode (support varies;
  *  the sniff already proved an <svg root). */
-export async function validateImageBlob(blob) {
+export async function validateImageBlob(blob, knownBytes = null) {
   if (!blob || blob.size === 0) throw new Error('empty image');
-  const bytes = new Uint8Array(await blob.arrayBuffer());
-  const mime = sniffImageMime(bytes);
+  // Round 15 M6: sniff from a 1KB slice, not a full arrayBuffer copy
+  // of every chart. Callers that already hold the bytes (hashing)
+  // pass them in and pay nothing.
+  const head = knownBytes
+    ? knownBytes.subarray(0, 1024)
+    : new Uint8Array(await blob.slice(0, 1024).arrayBuffer());
+  const mime = sniffImageMime(head);
   if (!mime) throw new Error('not image data');
-  if (mime !== 'image/svg+xml' && typeof createImageBitmap === 'function') {
+  // Round 15 M9 policy, explicit: HEIC/HEIF cannot be displayed by
+  // the app's Chromium — reject by name instead of restoring a
+  // broken chart (the bitmap decode below rejected it anyway, with
+  // a vaguer message). SVG is accepted only inert: an SVG carrying
+  // script / event handlers / javascript: links is active content,
+  // not a chart picture, and must not ride a backup into the journal.
+  if (mime === 'image/heic') throw new Error('HEIC image cannot be displayed');
+  if (mime === 'image/svg+xml') {
+    const text = knownBytes
+      ? new TextDecoder().decode(knownBytes)
+      : await blob.text();
+    if (/<script[\s>]/i.test(text) || /\son\w+\s*=/i.test(text) || /javascript\s*:/i.test(text)) {
+      throw new Error('SVG image contains active content');
+    }
+    return mime;
+  }
+  if (typeof createImageBitmap === 'function') {
     let bitmap = null;
     try {
       bitmap = await createImageBitmap(blob);
@@ -214,11 +282,140 @@ export const isImageKey = (k) => typeof k === 'string'
 /** Dataset/event ids must fit the key grammar above. */
 export const isValidId = (id) => typeof id === 'string' && /^[^_\s]+(?:_[^_\s]+)*$/.test(id);
 
+/** Round 13 HIGH3: the picture keys an event grid actually
+ *  references, DERIVED from row/col ids — the same derivation
+ *  getEventCellImage uses (sb_ev_<id>__img_<rowId>_<colId>). The
+ *  old dangling check looked for a cell.key field current cells do
+ *  not carry, so it was dead code: a missing picture exported and
+ *  imported clean and restored broken, and orphan pictures (cell
+ *  removed, Blob left) were carried forever. Shared by export and
+ *  import so both mean the same thing by "referenced". */
+export const eventPictureRefs = (entries) => {
+  const refs = new Set();
+  const malformed = [];
+  for (const [k, v] of entries) {
+    if (typeof k !== 'string' || !k.startsWith('sb_ev_') || k.includes('__img_') || k.includes('__thumb_')) continue;
+    const eventId = k.slice('sb_ev_'.length);
+    const rows = v && typeof v === 'object' && Array.isArray(v.rows) ? v.rows : [];
+    for (const row of rows) {
+      const cells = row && typeof row === 'object' && row.cells && typeof row.cells === 'object' ? row.cells : {};
+      for (const [colId, cell] of Object.entries(cells)) {
+        if (!cell || typeof cell !== 'object' || cell.t !== 'image') continue;
+        if (!row || row.id == null || colId === '') {
+          malformed.push(typeof cell.key === 'string' ? cell.key : `${k} (image cell with no row/column id)`);
+          continue;
+        }
+        refs.add(`sb_ev_${eventId}__img_${row.id}_${colId}`);
+      }
+    }
+  }
+  return { refs, malformed };
+};
+
 export const sha256HexOf = async (data) => {
   const buf = typeof data === 'string' ? new TextEncoder().encode(data) : data;
   const digest = await crypto.subtle.digest('SHA-256', buf);
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
 };
+
+
+/** Round 15 M9: shape-validate the non-image entries a backup
+ *  carries. Event grids / extra_weeks / week documents with
+ *  wrong-type fields used to import clean, render as empty (the
+ *  loaders' shape guards dropped the bad fields), and then LOSE the
+ *  data permanently on the next edit, which rewrote the document
+ *  from the guarded view. Reject before the wipe, naming the entry.
+ *  Unknown extra fields are preserved (forward compatibility) —
+ *  only known fields with the wrong type reject. */
+export function validateBackupShapes(otherEntries) {
+  const bad = (k, what) => {
+    throw new Error(`Invalid backup: the entry stored under "${k}" is malformed (${what}). Nothing was changed.`);
+  };
+  const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
+  for (const [k, v] of otherEntries) {
+    // Event grid document: sb_ev_<id> (pictures are image entries).
+    if (k.startsWith('sb_ev_') && !k.includes('__img_') && !k.includes('__thumb_')) {
+      if (!isObj(v)) bad(k, 'event grid is not an object');
+      if (!Array.isArray(v.cols) || v.cols.length === 0) bad(k, 'event grid cols is not a non-empty list');
+      if (!Array.isArray(v.rows) || v.rows.length === 0) bad(k, 'event grid rows is not a non-empty list');
+      const colIds = new Set();
+      for (const c of v.cols) {
+        if (!isObj(c) || c.id == null || c.id === '') bad(k, 'event grid column has no id');
+        if (colIds.has(String(c.id))) bad(k, 'event grid has duplicate column ids');
+        colIds.add(String(c.id));
+        if (c.w != null && !Number.isFinite(c.w)) bad(k, 'event grid column width is not a number');
+      }
+      const rowIds = new Set();
+      for (const r of v.rows) {
+        if (!isObj(r) || r.id == null || r.id === '') bad(k, 'event grid row has no id');
+        if (rowIds.has(String(r.id))) bad(k, 'event grid has duplicate row ids');
+        rowIds.add(String(r.id));
+        if (r.h != null && !Number.isFinite(r.h)) bad(k, 'event grid row height is not a number');
+        if (r.cells != null && !isObj(r.cells)) bad(k, 'event grid row cells is not an object');
+        for (const cell of Object.values(r.cells ?? {})) {
+          if (!isObj(cell) || (cell.t !== 'text' && cell.t !== 'image')) bad(k, 'event grid cell has an unknown type');
+          if (cell.t === 'text' && cell.v != null && typeof cell.v !== 'string') bad(k, 'event grid text cell is not text');
+          if (cell.t === 'image' && cell.ann != null && !Array.isArray(cell.ann)) bad(k, 'event grid image marks are not a list');
+        }
+      }
+      continue;
+    }
+    const ds = /^sb_ds_[^_]+(?:_[^_]+)*?__(.+)$/.exec(k);
+    if (!ds) continue;
+    const rest = ds[1];
+    if (rest === 'extra_weeks') {
+      if (!Array.isArray(v)) bad(k, 'extra weeks is not a list');
+      const ids = new Set();
+      for (const w of v) {
+        if (!isObj(w) || typeof w.id !== 'string' || w.id === '') bad(k, 'extra week has no id');
+        if (ids.has(w.id)) bad(k, 'extra weeks has duplicate ids');
+        ids.add(w.id);
+        for (const f of ['weekStart', 'weekEnd', 'remarks']) {
+          if (w[f] != null && typeof w[f] !== 'string') bad(k, `extra week ${f} is not text`);
+        }
+        if (w.days != null && !Array.isArray(w.days)) bad(k, 'extra week days is not a list');
+      }
+    } else if (rest === 'eval_params') {
+      if (!Array.isArray(v)) bad(k, 'evaluation parameters is not a list');
+      for (const param of v) {
+        if (!isObj(param) || typeof param.id !== 'string' || param.id === '') bad(k, 'evaluation parameter has no id');
+        if (param.points != null && !Number.isFinite(param.points)) bad(k, 'evaluation parameter points is not a number');
+        for (const f of ['short', 'label']) {
+          if (param[f] != null && typeof param[f] !== 'string') bad(k, `evaluation parameter ${f} is not text`);
+        }
+      }
+    } else if (rest.startsWith('wk_')) {
+      if (!isObj(v)) bad(k, 'week document is not an object');
+      if (v.label != null && typeof v.label !== 'string' && !isObj(v.label)) bad(k, 'week label has the wrong type');
+      if (isObj(v.label)) {
+        for (const f of ['weekStart', 'weekEnd']) {
+          if (v.label[f] != null && typeof v.label[f] !== 'string') bad(k, `week label ${f} is not text`);
+        }
+      }
+      if (v.remarks != null && typeof v.remarks !== 'string') bad(k, 'week remarks is not text');
+      if (v.days != null && !isObj(v.days)) bad(k, 'week days is not an object');
+      for (const [day, d] of Object.entries(v.days ?? {})) {
+        if (!isObj(d)) bad(k, `week day ${day} is not an object`);
+        if (d.notes != null && typeof d.notes !== 'string') bad(k, `week day ${day} notes is not text`);
+        if (d.tags != null && (!Array.isArray(d.tags) || d.tags.some((t) => typeof t !== 'string'))) bad(k, `week day ${day} tags is not a list of text`);
+        if (d.date != null && typeof d.date !== 'string') bad(k, `week day ${day} date is not text`);
+        if (d.meta != null && !isObj(d.meta)) bad(k, `week day ${day} image meta is not an object`);
+        if (d.rules != null && !isObj(d.rules)) bad(k, `week day ${day} scores is not an object`);
+      }
+    } else if (rest.startsWith('ann_')) {
+      if (!Array.isArray(v)) bad(k, 'annotations is not a list');
+    } else if (/^(notes|rem|date)_/.test(rest)) {
+      if (typeof v !== 'string') bad(k, 'text entry is not text');
+    } else if (/^tags_/.test(rest)) {
+      if (!Array.isArray(v) || v.some((t) => typeof t !== 'string')) bad(k, 'tags is not a list of text');
+    } else if (/^(wlbl|meta|rules)_/.test(rest)) {
+      if (!isObj(v) && typeof v !== 'string') bad(k, 'entry has the wrong type');
+      if (rest.startsWith('meta_') || rest.startsWith('rules_')) {
+        if (!isObj(v)) bad(k, 'entry is not an object');
+      }
+    }
+  }
+}
 
 const dsPrefixFor = (id) => `sb_ds_${id}__`;
 
@@ -239,7 +436,7 @@ const dsPrefixFor = (id) => `sb_ds_${id}__`;
  */
 export const parseBackup = async (
   jsonString,
-  { currentDataset, datasets, defaultDatasetId },
+  { currentDataset, datasets, defaultDatasetId, currentGroups = [], currentEvents = [] },
 ) => {
   let data;
   try {
@@ -402,6 +599,53 @@ export const parseBackup = async (
     importTargetId = target.id;
   }
 
+  // Round 13 M4: dedupe AFTER normalisation, last wins, in file
+  // order. Legacy flat keys and prefixed keys can normalise to the
+  // same key (sb_extra_weeks + sb_ds_<id>__extra_weeks); duplicates
+  // used to resolve by async completion order in the decode loop.
+  normalised = [...new Map(normalised.map(([k, v]) => [k, v])).entries()];
+
+  // Round 13 M3: a single-dataset backup carrying global groups /
+  // events must MERGE with the current globals, never overwrite
+  // them — restoring one year used to silently replace every group
+  // and event created since the backup, and the orphan sweep then
+  // deleted their grids/pictures. Union by id; the CURRENT entry
+  // wins a conflict (it is newer than the backup), backup-only
+  // entries are added, and a conflicting event's backup grid /
+  // pictures are dropped so the current event is untouched.
+  const preMergeValues = new Map(); // key -> backup value, for manifest hash checks
+  const droppedKeys = new Set(); // intentionally dropped: manifest-exempt
+  if (!wipeAll) {
+    const mergeRegistry = (key, current) => {
+      const entry = normalised.find(([k]) => k === key);
+      if (!entry || !Array.isArray(entry[1])) return;
+      const currentIds = new Set(current.map((x) => x.id));
+      const added = entry[1].filter((x) => x && typeof x === 'object' && !currentIds.has(x.id));
+      const conflicts = entry[1].filter((x) => x && typeof x === 'object' && currentIds.has(x.id));
+      preMergeValues.set(key, entry[1]);
+      entry[1] = [...current, ...added];
+      if (added.length || conflicts.length) {
+        warnings.push(`This single-dataset backup also contained ${key === 'sb_groups' ? 'groups' : 'events'}: ${added.length} added, ${conflicts.length} already present and kept as-is (your current ${key === 'sb_groups' ? 'groups' : 'events'} were not overwritten).`);
+      }
+    };
+    mergeRegistry('sb_groups', currentGroups);
+    mergeRegistry('sb_events', currentEvents);
+    // Conflicting events: drop the backup's grid/pictures for ids
+    // that already exist currently (current event wins whole).
+    const currentEventIds = new Set(currentEvents.map((x) => x.id));
+    if (currentEventIds.size) {
+      normalised = normalised.filter(([k]) => {
+        if (!k.startsWith('sb_ev_')) return true;
+        const rest = k.slice('sb_ev_'.length);
+        const imgAt = rest.search(/__(img|thumb)_/);
+        const id = imgAt === -1 ? rest : rest.slice(0, imgAt);
+        if (!currentEventIds.has(id)) return true;
+        droppedKeys.add(k);
+        return false;
+      });
+    }
+  }
+
   // Groups/events validation (round 9): these global registries used
   // to pass through unvalidated — a malformed entry was filtered out
   // at load, then the orphan sweep deleted its grid and pictures.
@@ -426,14 +670,39 @@ export const parseBackup = async (
       && new Set(ev.map((x) => x.id)).size === ev.length;
     if (!ok) throw new Error('Invalid backup: the events list (sb_events) is malformed. Nothing was changed.');
     eventIds = new Set(ev.map((x) => x.id));
-    for (const [k] of normalised) {
-      if (!k.startsWith('sb_ev_')) continue;
+    // Whole-database backups must be exact: unregistered event data
+    // rejects (round 9). Single-dataset backups merge (M3 above), so
+    // unregistered event data there is dropped with a warning below
+    // instead of rejecting the whole restore.
+    if (wipeAll) {
+      for (const [k] of normalised) {
+        if (!k.startsWith('sb_ev_')) continue;
+        const rest = k.slice('sb_ev_'.length);
+        const imgAt = rest.search(/__(img|thumb)_/);
+        const id = imgAt === -1 ? rest : rest.slice(0, imgAt);
+        if (!eventIds.has(id)) {
+          throw new Error(`Invalid backup: it contains data for event "${id}", which is not in the events list. Nothing was changed.`);
+        }
+      }
+    }
+  }
+  // Round 13 M3: orphan event data (no registered event — e.g. a
+  // single-dataset backup with grids but no events list) is dropped
+  // with a warning, never imported for the init sweep to delete
+  // silently.
+  {
+    const registered = eventIds ?? new Set((wipeAll ? [] : currentEvents).map((x) => x.id));
+    const orphans = normalised.filter(([k]) => {
+      if (!k.startsWith('sb_ev_')) return false;
       const rest = k.slice('sb_ev_'.length);
       const imgAt = rest.search(/__(img|thumb)_/);
       const id = imgAt === -1 ? rest : rest.slice(0, imgAt);
-      if (!eventIds.has(id)) {
-        throw new Error(`Invalid backup: it contains data for event "${id}", which is not in the events list. Nothing was changed.`);
-      }
+      return !registered.has(id);
+    });
+    if (orphans.length) {
+      for (const [k] of orphans) droppedKeys.add(k);
+      normalised = normalised.filter(([k]) => !droppedKeys.has(k));
+      warnings.push(`${orphans.length} event entr${orphans.length === 1 ? 'y' : 'ies'} in the backup belonged to no registered event and ${orphans.length === 1 ? 'was' : 'were'} not imported.`);
     }
   }
 
@@ -464,12 +733,16 @@ export const parseBackup = async (
     }
     otherEntries.push([k, v]);
   }
+  validateBackupShapes(otherEntries); // M9: wrong-type fields reject pre-wipe
   const presentImgKeys = new Set(imageEntries.map(([k]) => k));
+  // Round 13 HIGH3: referenced pictures derived from row/col ids.
+  const { refs: referencedPics, malformed: malformedPics } = eventPictureRefs(otherEntries);
   for (const [imgKey, slot] of derivedByImgKey) {
+    if (imgKey.startsWith('sb_ev_') && !referencedPics.has(imgKey)) continue; // orphan tier
     if (presentImgKeys.has(imgKey)) continue; // original present: tiers regenerate
     const best = slot.med ?? slot.thumb;
     if (!best) continue;
-    const [fromKey, v] = best;
+    const [, v] = best;
     imageEntries.push([imgKey, v]); // canonicalised + validated in the decode loop
     promotedKeys.add(imgKey);
     warnings.push(`The original of ${imgKey} was missing, so its surviving ${slot.med ? 'medium' : 'thumbnail'} copy was restored instead.`);
@@ -477,24 +750,30 @@ export const parseBackup = async (
   // Image values are canonicalised (any legacy shape) and
   // decode-validated in the decode loop below, before any wipe.
 
-  // Dangling event pictures (round 9): a grid cell pointing at a
-  // picture the backup does not contain would restore as a broken
-  // cell. Reject before the wipe.
-  const presentAllImg = new Set(imageEntries.map(([k]) => k));
-  for (const [k, v] of otherEntries) {
-    if (!k.startsWith('sb_ev_') || k.includes('__img_') || k.includes('__thumb_')) continue;
-    const rows = v && typeof v === 'object' && Array.isArray(v.rows) ? v.rows : [];
-    for (const row of rows) {
-      const cells = row && typeof row === 'object' && row.cells && typeof row.cells === 'object' ? row.cells : {};
-      for (const cell of Object.values(cells)) {
-        if (cell && typeof cell === 'object' && cell.t === 'image'
-          && typeof cell.key === 'string' && !presentAllImg.has(cell.key)) {
-          throw new Error(`Invalid backup: an event picture ("${cell.key}") is referenced by its grid but missing from the file. Nothing was changed.`);
-        }
+  // Round 13 HIGH3: orphan event pictures (no grid cell references
+  // them) are dropped with a warning instead of carried forever;
+  // dangling references (derived from row/col ids — the old
+  // cell.key check was dead code) reject before the wipe.
+  {
+    const orphanPics = imageEntries.filter(
+      ([k]) => k.startsWith('sb_ev_') && !referencedPics.has(k));
+    if (orphanPics.length) {
+      for (const [k] of orphanPics) droppedKeys.add(k);
+      for (let i = imageEntries.length - 1; i >= 0; i--) {
+        if (droppedKeys.has(imageEntries[i][0])) imageEntries.splice(i, 1);
       }
+      warnings.push(`${orphanPics.length} event picture(s) in the backup were referenced by no grid cell and were not imported.`);
     }
   }
+  const presentAllImg = new Set(imageEntries.map(([k]) => k));
+  const dangling = [...referencedPics].filter((k) => !presentAllImg.has(k));
+  if (malformedPics.length || dangling.length) {
+    const name = dangling[0] ?? malformedPics[0];
+    throw new Error(`Invalid backup: an event picture ("${name}") is referenced by its grid but missing from the file. Nothing was changed.`);
+  }
 
+  normalised = null; // M6: entry strings now live only in imageEntries/otherEntries
+  data = null;
   // Decode + decode-validate every image BEFORE wiping, and verify
   // checksums. The Blobs are held in memory and written after the
   // wipe, so each image is decoded exactly once.
@@ -513,12 +792,20 @@ export const parseBackup = async (
       cryptoUnavailable = true; // warned below, never silent
     }
   };
-  for (let i = 0; i < imageEntries.length; i += 8) {
-    await Promise.all(imageEntries.slice(i, i + 8).map(async ([k, v]) => {
+  // Round 15 M6: the parsed entry list still references every
+  // data-URL string; release each one as its Blob lands so peak
+  // memory is not (file string + parsed strings + decoded Blobs)
+  // all at once. Batch 6 (was 8): each decode-validate holds a
+  // full-size bitmap, so batch width is peak bitmap memory.
+  for (let i = 0; i < imageEntries.length; i += 6) {
+    await Promise.all(imageEntries.slice(i, i + 6).map(async (entry) => {
+      const [k, v] = entry;
+      entry[1] = null; // decoded below; the string copy can go
       // Round 10: accept every legacy stored shape (bare base64,
       // byte arrays, wrapped objects…), canonicalised byte-for-byte
-      // and still decode-validated below.
-      const canon = await canonicaliseStoredImage(v).catch(() => null);
+      // and still decode-validated below. Round 15: bytes come back
+      // with the Blob (one buffer, hashed directly).
+      const canon = await canonicaliseStoredImageBytes(v).catch(() => null);
       if (!canon) {
         // 0-byte payloads keep the L6 skip-and-report behaviour.
         const empty = v === '' || (typeof v === 'string' && /^data:[^,]*,$/.test(v.trim()));
@@ -526,18 +813,18 @@ export const parseBackup = async (
         const badB64 = typeof v === 'string' && v.startsWith('data:');
         throw new Error(`Invalid backup: the image stored under "${k}" is corrupted (${badB64 ? 'bad base64 data' : 'not image data'}). Nothing was changed.`);
       }
-      if (!canon.type.startsWith('image/')) {
+      if (!canon.blob.type.startsWith('image/')) {
         throw new Error(`Invalid backup: the image stored under "${k}" is corrupted (not image data). Nothing was changed.`);
       }
-      const parsed = { mime: canon.type, bytes: new Uint8Array(await canon.arrayBuffer()) };
+      const parsed = { mime: canon.blob.type, bytes: canon.bytes };
       if (parsed.bytes.length === 0) {
         skippedEmptyImages.push(k); // L6: skip, report, import the rest
         return;
       }
-      let blob = canon;
+      let blob = canon.blob;
       let sniffed;
       try {
-        sniffed = await validateImageBlob(blob);
+        sniffed = await validateImageBlob(blob, parsed.bytes);
       } catch {
         const declaredImage = typeof v === 'string' && v.startsWith('data:image/');
         const reason = (sniffImageMime(parsed.bytes) || declaredImage) ? 'not a decodable image' : 'not image data';
@@ -556,7 +843,7 @@ export const parseBackup = async (
   // truncation. Promoted tiers were never manifested by old exports,
   // so they warn (above) instead of failing coverage.
   if (manifest) {
-    const absent = Object.keys(manifest).filter((k) => !presentAllImg.has(k) && !isDerivedKey(k));
+    const absent = Object.keys(manifest).filter((k) => !presentAllImg.has(k) && !isDerivedKey(k) && !droppedKeys.has(k));
     const uncovered = [...presentAllImg].filter((k) => !manifest[k] && !promotedKeys.has(k));
     if (uncovered.length > 0) {
       throw new Error(`Invalid backup: ${uncovered.length} image(s) have no checksum in the manifest — the file is corrupted or tampered. Nothing was changed.`);
@@ -572,7 +859,7 @@ export const parseBackup = async (
   // entries the manifest never saw, so coverage is whole-DB only).
   if (manifestEntries) {
     const presentKeys = new Set([...otherEntries.map(([k]) => k), ...presentAllImg]);
-    const absent = Object.keys(manifestEntries).filter((k) => !presentKeys.has(k) && !isDerivedKey(k));
+    const absent = Object.keys(manifestEntries).filter((k) => !presentKeys.has(k) && !isDerivedKey(k) && !droppedKeys.has(k));
     if (absent.length > 0) {
       throw new Error(`Invalid backup: ${absent.length} entr${absent.length === 1 ? 'y' : 'ies'} listed in the checksum manifest are missing from the file — it is truncated or corrupted. Nothing was changed.`);
     }
@@ -584,7 +871,9 @@ export const parseBackup = async (
     }
     for (let i = 0; i < otherEntries.length; i += 16) {
       await Promise.all(otherEntries.slice(i, i + 16).map(async ([k, v]) => {
-        await verifyHash(k, manifestEntries[k], JSON.stringify(v ?? null));
+        // Merged registries verify against the BACKUP's value.
+        const original = preMergeValues.has(k) ? preMergeValues.get(k) : v;
+        await verifyHash(k, manifestEntries[k], JSON.stringify(original ?? null));
       }));
     }
   }

@@ -7,6 +7,13 @@ import { useEffect, useRef } from 'react';
 // focus returns to the opener. Attach the returned ref to the
 // dialog panel element.
 const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
+// Visible = not display:none/visibility:hidden (the hidden file
+// input in Settings must not become a trap stop). Computed style,
+// not layout rects, so it also holds under jsdom.
+const isVisible = (el) => {
+  const cs = getComputedStyle(el);
+  return cs.display !== 'none' && cs.visibility !== 'hidden';
+};
 
 export function useDialogTrap() {
   const ref = useRef(null);
@@ -20,7 +27,7 @@ export function useDialogTrap() {
     const onKey = (e) => {
       if (e.key !== 'Tab') return;
       const items = [...panel.querySelectorAll(FOCUSABLE)]
-        .filter((el) => el.offsetParent !== null || el === document.activeElement);
+        .filter((el) => isVisible(el) || el === document.activeElement);
       if (items.length === 0) { e.preventDefault(); return; }
       const first = items[0];
       const last = items[items.length - 1];
@@ -57,4 +64,114 @@ export function openMenuFromKeyboard(e, open) {
     clientX: r.left + 8, clientY: r.bottom - 4,
   });
   return true;
+}
+
+/* Round 17 portal-menu / popover pattern (APG menu + dialog-popover).
+   The header menus portal to <body>, so DOM order no longer matches
+   visual order: Tab used to escape into the page behind, Escape did
+   nothing, and focus never returned to the trigger. This hook owns
+   the whole pattern for one open menu:
+   - on open, focus moves to the current/first item;
+   - ArrowUp/ArrowDown/Home/End move between items (never while
+     typing in an input inside the popover, e.g. group rename);
+   - Escape closes and returns focus to the trigger/opener;
+   - Tab closes and lets the browser tab onward FROM the trigger
+     (menu pattern), or cycles inside when `trap` is set (popover
+     with a form, e.g. the groups menu's save-as-group fields);
+   - closeAndReturn() is for item picks: focus returns to the
+     trigger before any dialog the pick opens mounts, so that
+     dialog's trap records the trigger as its opener.
+   Outside-click close stays with the caller (mouse users clicked
+   somewhere deliberate; yanking focus back would fight them). */
+const MENU_ITEMS = '[role="menuitem"]:not([disabled]), [data-menu-item]:not([disabled])';
+const POPOVER_FOCUSABLE = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
+
+export function useMenuPattern({ open, onClose, anchorRef, menuRef, trap = false, initial = 'first' }) {
+  const openerRef = useRef(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const returnFocus = () => {
+    const target = anchorRef?.current ?? openerRef.current;
+    if (target && document.contains(target) && typeof target.focus === 'function') {
+      target.focus();
+    }
+  };
+  const closeAndReturn = () => {
+    onCloseRef.current();
+    returnFocus();
+  };
+
+  useEffect(() => {
+    if (!open) return undefined;
+    openerRef.current = anchorRef?.current ?? document.activeElement;
+    // Focus after the portal paints (menu rect state may land a
+    // frame after `open` flips).
+    let raf = requestAnimationFrame(() => {
+      const menu = menuRef.current;
+      if (!menu || menu.contains(document.activeElement)) return;
+      const items = [...menu.querySelectorAll(MENU_ITEMS)];
+      const current = initial === 'current'
+        ? items.find((el) => el.getAttribute('aria-current') === 'true')
+        : null;
+      (current ?? items[0] ?? menu.querySelector(POPOVER_FOCUSABLE))?.focus();
+    });
+    const onKey = (e) => {
+      const menu = menuRef.current;
+      if (!menu) return;
+      if (e.key === 'Escape') {
+        // A rename/save input inside the popover handles its own
+        // Escape first (cancel rename); only close when it bubbles
+        // unconsumed from elsewhere.
+        if (e.defaultPrevented) return;
+        if (e.target?.closest?.('[data-escape-self]')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onCloseRef.current();
+        returnFocus();
+        return;
+      }
+      if (e.key === 'Tab') {
+        if (trap) {
+          const items = [...menu.querySelectorAll(POPOVER_FOCUSABLE)]
+            .filter((el) => isVisible(el));
+          if (!items.length) { e.preventDefault(); return; }
+          const first = items[0];
+          const last = items[items.length - 1];
+          if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+          else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+          else if (!menu.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+        } else {
+          // Menu pattern: Tab dismisses. Focus the trigger first
+          // (synchronously) so the browser's default Tab continues
+          // from the trigger's place in the header, not from the
+          // portal at the end of <body>.
+          onCloseRef.current();
+          returnFocus();
+        }
+        return;
+      }
+      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+      const t = e.target;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+      if (!menu.contains(document.activeElement)) return;
+      const items = [...menu.querySelectorAll(MENU_ITEMS)]
+        .filter((el) => isVisible(el));
+      if (!items.length) return;
+      e.preventDefault();
+      const i = items.indexOf(document.activeElement);
+      const next = e.key === 'Home' ? items[0]
+        : e.key === 'End' ? items[items.length - 1]
+        : items[(i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length];
+      next?.focus();
+    };
+    document.addEventListener('keydown', onKey, true);
+    return () => {
+      cancelAnimationFrame(raf);
+      document.removeEventListener('keydown', onKey, true);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, trap, initial]);
+
+  return { closeAndReturn, returnFocus };
 }

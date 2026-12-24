@@ -1,19 +1,23 @@
 {
   "name": "trading-journal",
   "private": true,
-  "version": "0.0.0",
+  "version": "4.6.0",
   "type": "module",
   "main": "main.cjs",
   "scripts": {
     "dev": "node scripts/decode-font.cjs && vite",
     "build": "vite build",
-    "lint": "oxlint",
+    "lint": "oxlint --max-warnings=29",
     "preview": "vite preview",
     "electron:dev": "concurrently -k \"cross-env BROWSER=none npm run dev\" \"wait-on http://localhost:5173 && electron .\"",
     "electron:build": "npm run build && node scripts/verify-dist.cjs && electron-builder",
     "test:e2e": "playwright test",
     "test:e2e:ui": "playwright test --ui",
-    "prebuild": "node scripts/decode-font.cjs"
+    "prebuild": "node scripts/decode-font.cjs",
+    "test:unit": "vitest run",
+    "test:unit:coverage": "vitest run --coverage",
+    "test:e2e:dist": "npm run build && node scripts/verify-dist.cjs && playwright test --config playwright.dist.config.js",
+    "verify-dist": "node scripts/verify-dist.cjs"
   },
   "build": {
     "appId": "com.snowball.tradingjournal",
@@ -36,13 +40,31 @@
       "createStartMenuShortcut": true,
       "shortcutName": "Snowball Journal",
       "runAfterFinish": true,
-      "deleteAppDataOnUninstall": false
+      "deleteAppDataOnUninstall": false,
+      "artifactName": "Snowball Trading Journal Setup ${version}.${ext}"
     },
     "files": [
       "dist/**/*",
       "main.cjs",
+      "main-helpers.cjs",
+      "preload.cjs",
       "!**/node_modules/**"
-    ]
+    ],
+    "electronLanguages": [
+      "en-US"
+    ],
+    "electronFuses": {
+      "runAsNode": false,
+      "enableCookieEncryption": true,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true,
+      "grantFileProtocolExtraPrivileges": true
+    },
+    "portable": {
+      "artifactName": "Snowball Trading Journal ${version}.${ext}"
+    }
   },
   "dependencies": {
     "@fontsource/inter": "^5.3.0",
@@ -62,6 +84,7 @@
     "@types/react": "^19.2.18",
     "@types/react-dom": "^19.2.4",
     "@vitejs/plugin-react": "^6.1.0",
+    "@vitest/coverage-v8": "^4.1.11",
     "@vitest/ui": "^4.1.11",
     "autoprefixer": "^10.5.4",
     "concurrently": "^10.0.5",

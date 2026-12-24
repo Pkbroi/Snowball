@@ -114,7 +114,7 @@ img { -webkit-user-drag: none; user-drag: none; }
 .ql-editor.ql-blank::before {
   left: 0 !important;
   right: 0 !important;
-  color: #71717a !important;
+  color: #a1a1aa !important;
   font-style: normal !important;
 }
 
@@ -134,7 +134,9 @@ img { -webkit-user-drag: none; user-drag: none; }
 /* ─── Cell containment: isolate repaints to individual cells ─── */
 /* Tells the browser a cell's content can't affect layout outside it, so paint
    invalidation is scoped to a single composited tile rather than the whole page. */
-[data-testid^="day-cell-"] {
+[data-testid^="day-cell-"],
+[data-testid^="group-cell-"],
+[data-testid^="all-day-cell-"] {
   contain: layout style paint;
 }
 
@@ -191,9 +193,13 @@ img { -webkit-user-drag: none; user-drag: none; }
 }
 .glass-cell img { border-radius: 10px; }
 .glass-header {
-  background: rgba(10,10,10,.6) !important;
-  backdrop-filter: blur(14px) saturate(1.4);
-  -webkit-backdrop-filter: blur(14px) saturate(1.4);
+  /* Round 14: the header is in flow with nothing under it — the
+     backdrop blur was pure cost (repainted on every scroll frame
+     behind it). Solid colour = the old rgba(10,10,10,.6) composited
+     over the black page, so the look is unchanged. */
+  background: #060606 !important;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 /* Matte buttons (2026-12-24, screenshot-approved): deep matte black,
    thick white text, liquid-glass flare lightly around the perimeter
@@ -298,6 +304,18 @@ img { -webkit-user-drag: none; user-drag: none; }
   background: rgba(127,29,29,.9) !important;
   color: #fecaca !important;
 }
+/* Round 14: while the chart pans/zooms under the glass panels, the
+   backdrop blur repaints every frame over moving pixels. Drop it
+   for the gesture only (panels go near-opaque black, same read at
+   a glance); it returns the moment the gesture commits. The
+   crosshair hides too — its mix-blend over a moving chart is the
+   same per-frame backdrop read. */
+.lb-panning .lb-glass-panel {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background: rgba(0,0,0,.92) !important;
+}
+.lb-panning .lb-crosshair { opacity: 0; }
 
 /* Round 12 a11y: visible keyboard focus over glass. The glass
    box-shadows (!important) used to swallow focus rings entirely. */
@@ -317,4 +335,34 @@ textarea:focus-visible, a:focus-visible, [tabindex]:focus-visible {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+/* Round 17 a11y: overscroll containment — scrolling a menu, panel
+   or modal to its end must not chain into the journal behind it. */
+.custom-scrollbar, [data-testid="settings-panel"], [data-testid="dataset-menu"],
+[data-testid="groups-menu"], [data-testid="event-settings"],
+[data-testid="chart-lightbox"] {
+  overscroll-behavior: contain;
+}
+body { overscroll-behavior: none; }
+
+/* Round 17: annotation marks are keyboard-focusable (roving tab
+   stop in the lightbox). The focused mark gets a clear ring; the
+   full-overlay mark types (pencil/trendline) ring the picture edge
+   instead of a box around the stroke. */
+[data-testid="ann-mark"]:focus-visible {
+  outline: 2px solid #ffffff !important;
+  outline-offset: 2px;
+}
+[data-testid="ann-mark"][data-ann-type="pencil"]:focus-visible,
+[data-testid="ann-mark"][data-ann-type="trendline"]:focus-visible {
+  outline-offset: -2px;
+}
+
+/* Round 17 reduced motion: the global rule above already collapses
+   durations; spinners stop outright (a 0.01ms spin still flashes)
+   and the evaluation/notes flips cut instead of rotating. */
+@media (prefers-reduced-motion: reduce) {
+  .animate-spin { animation: none !important; }
+  .animate-expand { animation: none !important; }
 }

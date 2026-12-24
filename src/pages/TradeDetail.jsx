@@ -3,12 +3,13 @@ import { useLenis } from '../hooks/useLenis.js';
 import { useNavigate, useParams, useLocation } from 'react-router-dom';
 import { getTradeById, DAYS } from '../data/trades.js';
 import { resolveImg, getStoredImgAsync, reloadStoredImg, resolveMediumAsync, getImageMeta, formatBytes, preloadNeighbourImages, setStoredImg, fileToDataUrl, getNotes, setNotes, normalizeRichTextHtml, getTags, setTags, getTradeDate, setTradeDate, getAnnotations, setAnnotations, getRuleScores, setRuleScores, getParameters, setParameters, flushAllWeekDocs, flushWeekDoc, evictDetailImageUrls, getExtraWeeks, onWeekSaveStatus, isValidTradeDate } from '../data/storage.js';
-import { openMenuFromKeyboard } from '../components/useDialogTrap.js';
+import { openMenuFromKeyboard, useMenuPattern } from '../components/useDialogTrap.js';
 import { scoreParamMap, scoreVerdict } from '../data/rules.js';
 import ErrorBoundary from '../components/ErrorBoundary.jsx';
 import { validateDecodableImage, sanitizeAnnotations } from '../data/exportChart.js';
 import ChartLightbox from '../components/ChartLightbox.jsx';
 import ReadOnlyMarks from '../components/ReadOnlyMarks.jsx';
+import { sanitizeRichTextHtml } from '../data/sanitizeHtml.js';
 
 // The Quill editor (~200KB) loads only when the notes section is needed
 // (perf step 8) — see the mount logic in TradeDetail below. TradeDetail
@@ -19,82 +20,23 @@ const NotesEditor = lazy(() => import('./NotesEditor.jsx'));
 /* Placeholder shown while the editor is not yet mounted: the notes as
    read-only text (same bold look), or the hint when empty. Clicking or
    focusing it mounts the real editor — see onMount in TradeDetail. */
-// Stability round 4: stored notes HTML renders here before Quill
-// mounts — strip anything executable (imported backups are untrusted).
-// Round 8 (MED 17): allowlist, not denylist. The old denylist let a
-// remote <img src>, srcset, autoplay <audio>/<video> and file: links
-// through — an imported backup could phone home / autoplay / point at
-// local files the moment the day opened. Only the tags/attributes
-// Quill itself produces survive; everything else is unwrapped (its
-// text kept) or, for active/media containers, removed outright.
-// Images survive only as embedded data:/blob: URLs (how notes images
-// are stored) — never a remote or file: source.
-const NOTES_ALLOWED_TAGS = new Set([
-  'p', 'br', 'strong', 'b', 'em', 'i', 'u', 's', 'strike', 'sub', 'sup',
-  'blockquote', 'pre', 'code', 'ol', 'ul', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
-  'span', 'a', 'img',
-]);
-const NOTES_REMOVE_TAGS = new Set([
-  'script', 'style', 'iframe', 'object', 'embed', 'form', 'link', 'meta', 'base',
-  'audio', 'video', 'source', 'track', 'picture', 'canvas', 'svg', 'math',
-  'template', 'noscript', 'input', 'button', 'textarea', 'select', 'title',
-]);
-export const sanitizeNotesHtml = (html) => {
-  try {
-    const doc = new DOMParser().parseFromString(String(html ?? ''), 'text/html');
-    // Snapshot first: unwrapping/removing mutates the live tree.
-    [...doc.body.querySelectorAll('*')].forEach((el) => {
-      const tag = el.tagName.toLowerCase();
-      if (NOTES_REMOVE_TAGS.has(tag)) { el.remove(); return; }
-      if (!NOTES_ALLOWED_TAGS.has(tag)) {
-        el.replaceWith(...el.childNodes); // unwrap: keep the text
-        return;
-      }
-      [...el.attributes].forEach((attr) => {
-        const name = attr.name.toLowerCase();
-        const value = attr.value;
-        let keep = false;
-        if (name === 'class') {
-          // Only Quill's own classes (alignment / indent / size).
-          const tokens = value.split(/\s+/).filter((t) => /^ql-[a-z0-9-]+$/i.test(t));
-          if (tokens.length) { el.setAttribute('class', tokens.join(' ')); keep = true; }
-        } else if (tag === 'a' && name === 'href') {
-          keep = /^\s*(https?:|mailto:|#)/i.test(value);
-        } else if (tag === 'a' && name === 'title') {
-          keep = true;
-        } else if (tag === 'img' && name === 'src') {
-          keep = /^\s*(data:image\/|blob:)/i.test(value);
-        } else if (tag === 'img' && (name === 'alt' || name === 'width' || name === 'height')) {
-          keep = name === 'alt' || /^\d{1,5}$/.test(value.trim());
-        } else if (tag === 'li' && name === 'data-list') {
-          keep = /^(bullet|ordered|checked|unchecked)$/.test(value);
-        } else if (tag === 'ol' && name === 'start') {
-          keep = /^\d{1,6}$/.test(value.trim());
-        }
-        // srcset, style, on*, autoplay, file:/javascript: URLs and
-        // every other attribute never survive.
-        if (!keep) el.removeAttribute(attr.name);
-      });
-      // An <img> whose source was stripped is a broken-image box (or
-      // worse, a remote fetch in another renderer) — drop it.
-      if (tag === 'img' && !el.getAttribute('src')) el.remove();
-    });
-    return doc.body.innerHTML;
-  } catch {
-    return '';
-  }
-};
+// Round 16: sanitiser lives in src/data/sanitizeHtml.js and now guards
+// EVERY editor entry (placeholder, NotesEditor mount, remarks modal,
+// clipboard paste), not just this placeholder. Re-exported for the
+// round-8 spec.
+export { sanitizeNotesHtml } from '../data/sanitizeHtml.js';
 
 function NotesPlaceholder({ value, onMount }) {
   if (value) {
     return (
       <div
         data-testid="notes-editor-placeholder"
+        role="textbox" aria-label="Notes. Focus to edit" aria-multiline="true"
         tabIndex={0}
         onPointerDown={onMount}
         onFocus={onMount}
         className="flex-1 text-on-surface font-bold min-h-[200px] cursor-text px-3 py-2 [&_img]:max-w-full"
-        dangerouslySetInnerHTML={{ __html: sanitizeNotesHtml(value) }}
+        dangerouslySetInnerHTML={{ __html: sanitizeRichTextHtml(value) }}
       />
     );
   }
@@ -106,7 +48,7 @@ function NotesPlaceholder({ value, onMount }) {
       onFocus={onMount}
       className="flex-1 text-on-surface min-h-[200px] cursor-text px-3 py-2"
     >
-      <span className="text-on-surface-variant/50 font-normal">Type notes here… Drag &amp; drop or paste images anytime.</span>
+      <span className="text-on-surface-variant/70 font-normal">Type notes here… Drag &amp; drop or paste images anytime.</span>
     </div>
   );
 }
@@ -115,6 +57,24 @@ function NotesPlaceholder({ value, onMount }) {
 
 
 /* ─── Page ─── */
+
+
+/* Round 14: annotation preview state lives HERE, not in TradeDetail.
+   A drag/resize preview frame used to setAnnotationsState on the
+   whole detail page (chart, tags, notes editor tree re-rendered per
+   frame). The lightbox reads its own preview copy; persist still
+   goes through the parent so the inline marks + storage update. */
+function DetailLightbox({ annotations, onPersistAnnotations, ...rest }) {
+  const [preview, setPreview] = useState(null);
+  return (
+    <ChartLightbox
+      {...rest}
+      annotations={preview ?? annotations}
+      onAnnotationsPreview={setPreview}
+      onPersistAnnotations={(next) => { setPreview(null); return onPersistAnnotations(next); }}
+    />
+  );
+}
 
 export default function TradeDetail() {
   const navigate  = useNavigate();
@@ -159,9 +119,8 @@ export default function TradeDetail() {
 
   const fileInputRef = useRef(null);
   const quillRef     = useRef(null);
-  const editorRef    = useRef(null);
-  const savedRange   = useRef(null);
   const hLineInlineRef = useRef(null);
+  const crosshairRafRef = useRef(0);
   const vLineInlineRef = useRef(null);
 
   const [expanded, setExpanded] = useState(false);
@@ -314,6 +273,11 @@ export default function TradeDetail() {
   const [editTagValue, setEditTagValue] = useState('');
   const tagsRowRef = useRef(null);
   const tagMenuRef = useRef(null);
+  // Round 17 menu pattern (Escape/arrows/focus-return) for both
+  // right-click menus on this page.
+  useMenuPattern({
+    open: !!tagMenu, onClose: () => setTagMenu(null), anchorRef: null, menuRef: tagMenuRef,
+  });
   const editingTagRef = useRef(null); // commit guard: Enter then blur commits once
   const [tradeDate, setTradeDateState] = useState(() => getTradeDate(weekId, dayName));
   const [pickerValue, setPickerValue] = useState(() => getTradeDate(weekId, dayName));
@@ -637,7 +601,7 @@ export default function TradeDetail() {
   const [notesContent, setNotesContent] = useState('');
   useEffect(() => {
     if (trade) {
-      setNotesContent(getNotes(weekId, dayName) ?? trade.day?.notes ?? '');
+      setNotesContent(sanitizeRichTextHtml(getNotes(weekId, dayName) ?? trade.day?.notes ?? ''));
     }
   }, [weekId, dayName, trade]);
 
@@ -727,6 +691,9 @@ export default function TradeDetail() {
   const [editPoints, setEditPoints] = useState('1');
   const evalFaceRef = useRef(null);
   const ctxMenuRef = useRef(null);
+  const { closeAndReturn: closeParamMenuAndReturn } = useMenuPattern({
+    open: !!ctxMenu, onClose: () => setCtxMenu(null), anchorRef: null, menuRef: ctxMenuRef,
+  });
   const openParamMenu = useCallback((e, paramId) => {
     e.preventDefault();
     e.stopPropagation();
@@ -748,13 +715,8 @@ export default function TradeDetail() {
     const onDown = (e) => {
       if (ctxMenuRef.current && !ctxMenuRef.current.contains(e.target)) setCtxMenu(null);
     };
-    const onKey = (e) => { if (e.key === 'Escape') setCtxMenu(null); };
     document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('keydown', onKey);
-    };
+    return () => document.removeEventListener('mousedown', onDown);
   }, [ctxMenu]);
   const startEditParameter = (param) => {
     setCtxMenu(null);
@@ -891,13 +853,8 @@ export default function TradeDetail() {
     const onDown = (e) => {
       if (tagMenuRef.current && !tagMenuRef.current.contains(e.target)) setTagMenu(null);
     };
-    const onKey = (e) => { if (e.key === 'Escape') setTagMenu(null); };
     document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('keydown', onKey);
-    };
+    return () => document.removeEventListener('mousedown', onDown);
   }, [tagMenu]);
   const startEditTag = (tag) => {
     setTagMenu(null);
@@ -939,7 +896,7 @@ export default function TradeDetail() {
     return (
       <div className="min-h-screen flex items-center justify-center text-on-surface-variant">
         <div className="text-center">
-          <span className="material-symbols-outlined text-[48px] mb-4 block">search_off</span>
+          <span aria-hidden="true" className="material-symbols-outlined text-[48px] mb-4 block">search_off</span>
           <p className="font-headline-md text-headline-md">Trade not found</p>
           <button onClick={handleBack} className="mt-4 text-primary underline font-label-md">
             ← Back to journal
@@ -949,7 +906,7 @@ export default function TradeDetail() {
     );
   }
 
-  const { weekStart, weekEnd, day } = trade;
+  const { day } = trade;
 
   return (
     <div
@@ -960,12 +917,11 @@ export default function TradeDetail() {
 
       {/* ── Fullscreen lightbox (shared with the event grid) ── */}
       {expanded && (
-        <ChartLightbox
+        <DetailLightbox
           imgSrc={fullImg || mediumImg || chartImg}
           imgBlurred={!fullLoaded}
           annotations={annotations}
           onPersistAnnotations={persistAnnotations}
-          onAnnotationsPreview={setAnnotationsState}
           onClose={() => setExpanded(false)}
           getOriginalUrl={() => getStoredImgAsync(weekId, dayName)}
           downloadSuggestedName={`Snowball ${[trade?.weekStart, trade?.weekEnd, dayName].filter(Boolean).join(' ') || weekId}.png`.replace(/[\\/:*?"<>|]+/g, '-')}
@@ -981,7 +937,7 @@ export default function TradeDetail() {
         aria-label="Back to Journal" 
         className="detail-glass-btn fixed top-4 left-4 md:top-6 md:left-6 z-40 flex items-center gap-1.5 text-on-surface-variant/80 hover:text-primary transition-all bg-[#212121]/50 border border-[#262626]/50 px-3 py-1.5 rounded-full shadow-sm hover:bg-[#212121]/80 hover:shadow-md duration-200"
       >
-        <span className="material-symbols-outlined text-[16px]">arrow_back</span>
+        <span aria-hidden="true" className="material-symbols-outlined text-[16px]">arrow_back</span>
         <span className="text-[11px] font-medium tracking-wide uppercase">Back</span>
       </button>
 
@@ -1001,7 +957,7 @@ export default function TradeDetail() {
         style={{ fontVariationSettings: "'FILL' 0, 'wght' 700" }}
         className="detail-glass-btn fixed left-4 md:left-6 top-1/2 -translate-y-1/2 z-40 w-12 h-12 rounded-full bg-[#212121]/50 border border-[#262626]/50 text-white flex items-center justify-center shadow-sm hover:bg-[#212121]/80 hover:shadow-md disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-[#212121]/50 transition-all"
       >
-        <span className="material-symbols-outlined text-[26px]">chevron_left</span>
+        <span aria-hidden="true" className="material-symbols-outlined text-[26px]">chevron_left</span>
       </button>
       <button
         onClick={() => goToDay(nextDay)}
@@ -1012,7 +968,7 @@ export default function TradeDetail() {
         style={{ fontVariationSettings: "'FILL' 0, 'wght' 700" }}
         className="detail-glass-btn fixed right-4 md:right-6 top-1/2 -translate-y-1/2 z-40 w-12 h-12 rounded-full bg-[#212121]/50 border border-[#262626]/50 text-white flex items-center justify-center shadow-sm hover:bg-[#212121]/80 hover:shadow-md disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-[#212121]/50 transition-all"
       >
-        <span className="material-symbols-outlined text-[26px]">chevron_right</span>
+        <span aria-hidden="true" className="material-symbols-outlined text-[26px]">chevron_right</span>
       </button>
 
       {/* ── Document container ── */}
@@ -1026,8 +982,11 @@ export default function TradeDetail() {
           <div className="flex items-center justify-between flex-wrap gap-4">
             <div className="flex items-center gap-2 flex-wrap">
               <div className="glass-capsule flex items-center gap-2 px-3.5 py-1">
-              <div 
-                className="flex items-center gap-2 text-on-surface-variant relative cursor-pointer" 
+              <div
+                role="button" tabIndex={0}
+                aria-label={`Trade date ${displayDate}. Press Enter to change`}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.currentTarget.click(); } }}
+                className="flex items-center gap-2 text-on-surface-variant relative cursor-pointer"
                 onClick={() => {
                   if (!tradeDate) {
                     // LOW 42: local date, not UTC — toISOString() gave
@@ -1042,11 +1001,11 @@ export default function TradeDetail() {
               >
                 <span className="font-label-md text-label-md text-white font-bold flex items-center gap-2">
                   {displayDate}
-                  <span className="material-symbols-outlined text-[18px]">calendar_month</span>
+                  <span aria-hidden="true" className="material-symbols-outlined text-[18px]">calendar_month</span>
                 </span>
-                <input 
-                  type="date" 
-                  ref={dateInputRef} 
+                <input
+                  type="date" aria-label="Trade date" tabIndex={-1}
+                  ref={dateInputRef}
                   value={pickerValue}
                   onChange={handleDateChange}
                   className="absolute opacity-0 pointer-events-none w-0 h-0"
@@ -1056,7 +1015,7 @@ export default function TradeDetail() {
               <span className="font-label-md text-label-md text-white font-bold">{day.day}</span>
               </div>
               <div className="ml-2 w-16 text-left">
-                <span className={`text-[11px] font-label-md transition-opacity duration-300 ${saveStatus === 'Save failed' ? 'text-[#dc2626]' : saveStatus === 'Saving...' ? 'text-on-surface-variant' : 'text-primary'}`}>
+                <span aria-live="polite" className={`text-[11px] font-label-md transition-opacity duration-300 ${saveStatus === 'Save failed' ? 'text-[#dc2626]' : saveStatus === 'Saving...' ? 'text-on-surface-variant' : 'text-primary'}`}>
                   {saveStatus}
                 </span>
               </div>
@@ -1064,14 +1023,14 @@ export default function TradeDetail() {
             {/* Notes / Evaluation switch — same flip control as the front page */}
             <div className="flex items-center bg-black border border-black rounded-full p-0.5 shrink-0" data-testid="notes-view-toggle">
               <button
-                onClick={() => setNotesView('notes')}
+                onClick={() => setNotesView('notes')} aria-pressed={notesView === 'notes'}
                 data-testid="notes-view-notes-btn"
                 className={`text-[12px] font-bold rounded-full px-3 py-1.5 ${notesView === 'notes' ? 'bg-white text-black' : 'text-white/60'}`}
               >
                 Notes
               </button>
               <button
-                onClick={() => setNotesView('evaluation')}
+                onClick={() => setNotesView('evaluation')} aria-pressed={notesView === 'evaluation'}
                 data-testid="notes-view-evaluation-btn"
                 className={`text-[12px] font-bold rounded-full px-3 py-1.5 ${notesView === 'evaluation' ? 'bg-white text-black' : 'text-white/60'}`}
               >
@@ -1091,7 +1050,9 @@ export default function TradeDetail() {
               ref={inlineContainerRef}
               className="glass-cell w-full rounded-lg overflow-hidden border border-outline-variant aspect-[1916/1000] bg-surface-container-lowest relative cursor-crosshair group"
               data-testid="chart-image-container"
-              tabIndex={0}
+              tabIndex={0} role="button"
+              aria-label={`${day.day} chart. Press Enter for fullscreen`}
+              onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); handleChartDoubleClick(); } }}
               onDoubleClick={handleChartDoubleClick}
               // Bug 3: this container used to have no drop/paste handlers,
               // so dropping a file onto the existing chart navigated the
@@ -1103,18 +1064,24 @@ export default function TradeDetail() {
               onPaste={handleChartPaste}
               title="Double-click to expand · drag/drop or paste an image to replace"
               onMouseMove={(e) => {
-                const rect = e.currentTarget.getBoundingClientRect();
-                const x = e.clientX - rect.left;
-                const y = e.clientY - rect.top;
-                if (hLineInlineRef.current && vLineInlineRef.current) {
-                  hLineInlineRef.current.style.top = `${y}px`;
-                  vLineInlineRef.current.style.left = `${x}px`;
+                // Round 14 crosshair: transform only, one write per
+                // frame (was a layout read + top/left writes per event).
+                const el = e.currentTarget;
+                const cx = e.clientX;
+                const cy = e.clientY;
+                if (!crosshairRafRef.current) {
+                  crosshairRafRef.current = requestAnimationFrame(() => {
+                    crosshairRafRef.current = 0;
+                    const rect = el.getBoundingClientRect();
+                    if (hLineInlineRef.current) hLineInlineRef.current.style.transform = `translate3d(0, ${cy - rect.top}px, 0)`;
+                    if (vLineInlineRef.current) vLineInlineRef.current.style.transform = `translate3d(${cx - rect.left}px, 0, 0)`;
+                  });
                 }
               }}
             >
               {/* Inline Crosshair Lines */}
-              <div ref={hLineInlineRef} className="pointer-events-none absolute left-0 right-0 border-t border-dashed border-white/70 z-20 mix-blend-difference" style={{ top: '-10px' }} />
-              <div ref={vLineInlineRef} className="pointer-events-none absolute top-0 bottom-0 border-l border-dashed border-white/70 z-20 mix-blend-difference" style={{ left: '-10px' }} />
+              <div ref={hLineInlineRef} className="pointer-events-none absolute left-0 right-0 top-0 border-t border-dashed border-white/70 z-20 mix-blend-difference" style={{ transform: 'translate3d(0, -10px, 0)' }} />
+              <div ref={vLineInlineRef} className="pointer-events-none absolute top-0 bottom-0 left-0 border-l border-dashed border-white/70 z-20 mix-blend-difference" style={{ transform: 'translate3d(-10px, 0, 0)' }} />
 
               <img
                 ref={inlineImgRef}
@@ -1142,17 +1109,18 @@ export default function TradeDetail() {
               )}
               {chartDragging && (
                 <div className="absolute inset-0 z-30 pointer-events-none flex flex-col items-center justify-center gap-2 bg-black/60">
-                  <span className="material-symbols-outlined text-[48px] text-white">file_upload</span>
+                  <span aria-hidden="true" className="material-symbols-outlined text-[48px] text-white">file_upload</span>
                   <p className="font-body-md text-body-md text-white text-center">Drop to replace</p>
                 </div>
               )}
               <button
                 onDoubleClick={(e) => e.stopPropagation()}
                 onClick={(e) => { e.stopPropagation(); deleteChart(); }}
-                className="absolute top-2 right-2 flex items-center justify-center w-8 h-8 rounded-full bg-black/60 border border-white/20 text-white opacity-0 group-hover:opacity-100 hover:bg-red-900/80 transition-all z-10"
+                aria-label="Remove chart picture"
+                className="absolute top-2 right-2 flex items-center justify-center w-8 h-8 rounded-full bg-black/60 border border-white/20 text-white opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-red-900/80 transition-all z-10"
                 title="Remove image"
               >
-                <span className="material-symbols-outlined text-[18px]">delete</span>
+                <span aria-hidden="true" className="material-symbols-outlined text-[18px]">delete</span>
               </button>
             </div>
           ) : (
@@ -1163,7 +1131,9 @@ export default function TradeDetail() {
               onDragLeave={() => setChartDragging(false)}
               onDrop={handleChartDrop}
               onPaste={handleChartPaste}
-              tabIndex={0}
+              tabIndex={0} role="button"
+              aria-label="Upload chart. Press Enter to choose a picture, or paste one"
+              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleChartDoubleClick(); } }}
               data-testid="chart-dropzone"
               className={`w-full rounded-lg border-2 aspect-[1916/1000] transition-colors flex flex-col items-center justify-center cursor-pointer group focus:outline-none focus:border-primary/50 focus:bg-surface-container-high ${
                 chartDragging
@@ -1171,14 +1141,14 @@ export default function TradeDetail() {
                   : 'border-dashed border-outline-variant bg-surface-container-low hover:bg-surface-container-highest'
               }`}
             >
-              <span
+              <span aria-hidden="true"
                 className="material-symbols-outlined text-[48px] text-outline group-hover:text-primary-fixed-dim transition-colors mb-sm"
                 style={{ fontVariationSettings: "'FILL' 0" }}
               >
                 {chartDragging ? 'file_upload' : 'add_photo_alternate'}
               </span>
               <p className="font-body-md text-body-md text-on-surface-variant group-hover:text-primary transition-colors text-center px-4">
-                {chartDragging ? 'Drop to upload' : 'Double-click to upload · drag & drop · or click here & Ctrl+V'}
+                {chartDragging ? 'Drop to upload' : 'Double-click or Enter to upload · drag & drop · or click here & Ctrl+V'}
               </p>
             </div>
           )}
@@ -1202,7 +1172,7 @@ export default function TradeDetail() {
           {tags.map(tag => (editingTag && editingTag.tag === tag && editingTag.weekId === weekId && editingTag.dayName === dayName ? (
             <span key={tag} className="flex items-center gap-1 bg-[#000000] text-white font-bold border border-[#2962ff] px-2 py-0.5 rounded-md text-[12px]">
               <input
-                ref={focusEditTag}
+                ref={focusEditTag} aria-label={`Edit tag ${tag}`}
                 type="text"
                 data-testid="tag-edit-input"
                 value={editTagValue}
@@ -1220,12 +1190,12 @@ export default function TradeDetail() {
             <span key={tag} data-testid="tag-chip" tabIndex={0} role="button" aria-label={`Tag ${tag}. Shift+F10 to edit`} onContextMenu={(e) => openTagMenu(e, tag)} onKeyDown={(e) => { if (!openMenuFromKeyboard(e, (ev) => openTagMenu(ev, tag)) && e.key === 'Enter') { e.preventDefault(); startEditTag(tag); } }} className="glass-capsule flex items-center gap-1 text-white font-bold px-2.5 py-0.5 text-[12px]">
               {tag}
               <button onClick={() => removeTag(tag)} aria-label={`Remove tag ${tag}`} className="text-white/60 hover:text-white mt-0.5">
-                <span className="material-symbols-outlined text-[12px]">close</span>
+                <span aria-hidden="true" className="material-symbols-outlined text-[12px]">close</span>
               </button>
             </span>
           )))}
           <input
-            type="text"
+            type="text" aria-label="Add tag"
             placeholder="Add tag..."
             value={tagInput}
             onChange={(e) => setTagInput(e.target.value)}
@@ -1233,9 +1203,9 @@ export default function TradeDetail() {
             className="bg-transparent border-none p-0 text-[12px] text-white font-bold focus:outline-none focus:ring-0 placeholder-on-surface-variant w-24"
           />
           {tagMenu && tagMenu.weekId === weekId && tagMenu.dayName === dayName && (
-            <div ref={tagMenuRef} data-testid="tag-ctx-menu" className="absolute z-50 bg-black border border-[#262626] rounded-lg p-1.5 flex flex-col gap-1 shadow-lg" style={{ left: tagMenu.x, top: tagMenu.y }}>
+            <div ref={tagMenuRef} role="menu" aria-label="Tag options" data-testid="tag-ctx-menu" className="absolute z-50 bg-black border border-[#262626] rounded-lg p-1.5 flex flex-col gap-1 shadow-lg" style={{ left: tagMenu.x, top: tagMenu.y }}>
               <button
-                autoFocus
+                role="menuitem"
                 onClick={() => startEditTag(tagMenu.tag)}
                 data-testid="tag-ctx-edit"
                 className="text-[12px] font-bold text-white rounded-full px-3 py-1.5 border border-[#262626] hover:bg-[#2f2f2f] text-left"
@@ -1310,7 +1280,7 @@ export default function TradeDetail() {
               <div className="flex justify-end mb-2">
                 <button
                   onClick={() => setAddOpen((v) => !v)}
-                  data-testid="param-add-toggle-btn"
+                  data-testid="param-add-toggle-btn" aria-label="Add a parameter" aria-expanded={addOpen}
                   title="Add a parameter"
                   className="w-9 h-9 rounded-full bg-black border border-[#262626] text-white text-[20px] font-bold leading-none flex items-center justify-center hover:bg-[#1a1a1a]"
                 >
@@ -1324,7 +1294,7 @@ export default function TradeDetail() {
                     <span className="text-[11px] font-label-md text-white/50">
                       {ruleSummary.followed} followed · {ruleSummary.broke} broke · {ruleSummary.na} n/a
                     </span>
-                    <span
+                    <span aria-live="polite" aria-label={`Evaluation total ${ruleSummary.total}`}
                       data-testid="rule-check-total"
                       className={`text-[13px] font-bold rounded-full px-2.5 py-0.5 tabular-nums ${ruleVerdict === 'positive' ? 'bg-[#22c55e] text-black' : ruleVerdict === 'negative' ? 'bg-[#ef4444] text-white' : 'bg-[#2f2f2f] text-white'}`}
                     >
@@ -1344,8 +1314,8 @@ export default function TradeDetail() {
                             onChange={(e) => setEditName(e.target.value)}
                             onKeyDown={(e) => { if (e.key === 'Enter') saveEditParameter(); else if (e.key === 'Escape') cancelEditParameter(); }}
                             ref={focusEditName}
-                            data-testid="param-edit-name"
-                            className="flex-1 bg-black border border-[#262626] rounded-full px-3 py-1.5 text-[12px] font-bold text-white placeholder:text-white/40 focus:outline-none"
+                            data-testid="param-edit-name" aria-label="Parameter name"
+                            className="flex-1 bg-black border border-[#262626] rounded-full px-3 py-1.5 text-[12px] font-bold text-white placeholder:text-white/60 focus:outline-none"
                           />
                           <input
                             type="number"
@@ -1354,7 +1324,7 @@ export default function TradeDetail() {
                             value={editPoints}
                             onChange={(e) => setEditPoints(e.target.value)}
                             onKeyDown={(e) => { if (e.key === 'Enter') saveEditParameter(); else if (e.key === 'Escape') cancelEditParameter(); }}
-                            data-testid="param-edit-points"
+                            data-testid="param-edit-points" aria-label="Parameter points"
                             title="Points"
                             className="w-16 bg-black border border-[#262626] rounded-full px-2 py-1.5 text-[12px] font-bold text-white text-center focus:outline-none"
                           />
@@ -1380,25 +1350,25 @@ export default function TradeDetail() {
                               onChange={(e) => setPointsDraft((d) => ({ ...d, [param.id]: e.target.value }))}
                               onBlur={() => commitPoints(param.id)}
                               onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }}
-                              data-testid={`param-points-${param.id}`}
+                              data-testid={`param-points-${param.id}`} aria-label={`Points for ${param.label}`}
                               title="Points for this parameter"
                               className="w-12 bg-black border border-[#262626] rounded-full px-2 py-1 text-[11px] font-bold text-white text-center focus:outline-none"
                             />
                             <span className="text-[11px] text-white/50">pts</span>
                           </span>
-                          <button
+                          <button aria-pressed={v === 1} aria-label={`${param.label}: followed, plus ${param.points} points`}
                             onClick={() => setRuleScore(param.id, 1)}
                             className={`text-[11px] font-bold rounded-full px-2 py-1 border ${v === 1 ? 'bg-white text-black border-white' : 'bg-black text-white/60 border-[#262626]'}`}
                           >
                             Followed +{param.points}
                           </button>
-                          <button
+                          <button aria-pressed={v === -1} aria-label={`${param.label}: broke, minus ${param.points} points`}
                             onClick={() => setRuleScore(param.id, -1)}
                             className={`text-[11px] font-bold rounded-full px-2 py-1 border ${v === -1 ? 'bg-white text-black border-white' : 'bg-black text-white/60 border-[#262626]'}`}
                           >
                             Broke −{param.points}
                           </button>
-                          <button
+                          <button aria-pressed={v === 0} aria-label={`${param.label}: not applicable`}
                             onClick={() => setRuleScore(param.id, 0)}
                             className={`text-[11px] font-bold rounded-full px-2 py-1 border ${v === 0 ? 'bg-white text-black border-white' : 'bg-black text-white/60 border-[#262626]'}`}
                           >
@@ -1418,8 +1388,8 @@ export default function TradeDetail() {
                     value={newParamName}
                     onChange={(e) => setNewParamName(e.target.value)}
                     onKeyDown={(e) => { if (e.key === 'Enter') addCurrentParameter(); }}
-                    data-testid="param-add-name"
-                    className="flex-1 bg-black border border-[#262626] rounded-full px-3 py-1.5 text-[12px] font-bold text-white placeholder:text-white/40 focus:outline-none"
+                    data-testid="param-add-name" aria-label="New parameter name"
+                    className="flex-1 bg-black border border-[#262626] rounded-full px-3 py-1.5 text-[12px] font-bold text-white placeholder:text-white/60 focus:outline-none"
                   />
                   <input
                     type="number"
@@ -1427,7 +1397,7 @@ export default function TradeDetail() {
                     max={99}
                     value={newParamPoints}
                     onChange={(e) => setNewParamPoints(e.target.value)}
-                    data-testid="param-add-points"
+                    data-testid="param-add-points" aria-label="New parameter points"
                     title="Points"
                     className="w-16 bg-black border border-[#262626] rounded-full px-2 py-1.5 text-[12px] font-bold text-white text-center focus:outline-none"
                   />
@@ -1436,13 +1406,13 @@ export default function TradeDetail() {
                   <button onClick={addCurrentParameter} disabled={!newParamName.trim()} data-testid="param-add-btn" className="bg-white text-black text-[12px] font-bold rounded-full px-3 py-1.5 disabled:opacity-40 disabled:cursor-not-allowed">Add</button>
                 </div>
                 )}
-                <p className="text-[11px] text-white/40 mt-2">Right-click a parameter to edit or delete.</p>
+                <p className="text-[11px] text-white/60 mt-2">Right-click a parameter to edit or delete.</p>
               </div>
               {/* Right-click menu — Edit / Delete for one parameter */}
               {ctxMenu && (
-                <div ref={ctxMenuRef} data-testid="param-ctx-menu" className="absolute z-50 bg-black border border-[#262626] rounded-lg p-1.5 flex flex-col gap-1 shadow-lg" style={{ left: ctxMenu.x, top: ctxMenu.y }}>
+                <div ref={ctxMenuRef} role="menu" aria-label="Parameter options" data-testid="param-ctx-menu" className="absolute z-50 bg-black border border-[#262626] rounded-lg p-1.5 flex flex-col gap-1 shadow-lg" style={{ left: ctxMenu.x, top: ctxMenu.y }}>
                   <button
-                    autoFocus
+                    role="menuitem"
                     onClick={() => { const p = evalParams.find((q) => q.id === ctxMenu.paramId); if (p) startEditParameter(p); }}
                     data-testid="param-ctx-edit"
                     className="text-[12px] font-bold text-white rounded-full px-3 py-1.5 border border-[#262626] hover:bg-[#2f2f2f] text-left"
@@ -1450,7 +1420,8 @@ export default function TradeDetail() {
                     Edit
                   </button>
                   <button
-                    onClick={() => { deleteParameter(ctxMenu.paramId); setCtxMenu(null); }}
+                    role="menuitem"
+                    onClick={() => { deleteParameter(ctxMenu.paramId); closeParamMenuAndReturn(); }}
                     data-testid="param-ctx-delete"
                     className="text-[12px] font-bold text-white rounded-full px-3 py-1.5 border border-[#262626] hover:bg-[#2f2f2f] text-left"
                   >

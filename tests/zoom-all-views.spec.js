@@ -11,7 +11,7 @@ import { makeChartPng } from './helpers/chart-png.js';
 // table. Every view: cell size at 50% ≈ half of 100%, at 150% ≈ 1.5×.
 test.use({ viewport: { width: 1700, height: 950 } });
 
-const OUT = '/home/hatch/workspace/your_files';
+import { OUT } from './helpers/screenshots.js';
 
 async function cellWidth(page, selector) {
   return page.locator(selector).first().evaluate((el) => el.getBoundingClientRect().width);

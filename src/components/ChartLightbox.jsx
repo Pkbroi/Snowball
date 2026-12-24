@@ -1,8 +1,9 @@
-import { useRef, useState, useCallback, useEffect, useMemo } from 'react';
-import { AnnArrow, AnnPencil, AnnTrendline, PencilStroke } from './annIcons.jsx';
-import { pencilTopPoint, RESIZE_DIRS, RESIZE_HANDLE_POS, ANN_ARROW_STYLE } from './annMarks.js';
+import { memo, useRef, useState, useCallback, useEffect, useMemo } from 'react';
+import { AnnArrow, AnnPencil, AnnTrendline, PencilStroke, pencilPointsString } from './annIcons.jsx';
+import { pencilTopPoint, RESIZE_DIRS, RESIZE_HANDLE_POS, ANN_ARROW_STYLE, moveMark, markLabel } from './annMarks.js';
 import { exportChartPng, sanitizeAnnotations } from '../data/exportChart.js';
 import { useDialogTrap } from './useDialogTrap.js';
+import { trackDownload } from '../data/downloadFeedback.js';
 
 /* ── Fullscreen chart lightbox with the annotation toolkit ──
    Extracted from TradeDetail.jsx 2026-12-11 so the event grid's
@@ -12,6 +13,224 @@ import { useDialogTrap } from './useDialogTrap.js';
    mark type (line, trendline, pencil, arrows, comment). The parent
    owns the marks array and its persistence; mounting = opening (tool,
    selection and zoom start fresh each open). */
+
+/* Round 14 per-mark memo: a mark re-renders only when its own mark
+   object (identity-preserved by sanitizeAnnotations), selection,
+   menu, tool or focus changes. A drag preview / pan commit / typing
+   in one comment no longer re-renders every other mark — a 20k-point
+   pencil in particular is never re-joined or re-sanitised per frame. */
+const AnnMark = memo(function AnnMark({ a, selected, menuOpen, annTool, focus, h, tabIndex = -1, label }) {
+  // Round 17: marks are one roving Tab stop. Focus selects the
+  // mark; arrows move it, Delete removes it, PageUp/PageDown (or
+  // [ ]) switch marks — see markKeyDown in the parent. The delete
+  // x / resize handles stay pointer-only (tabIndex -1): the
+  // keyboard paths above cover them without extra tab stops.
+  const kb = {
+    tabIndex,
+    'data-ann-id': a.id,
+    role: a.type === 'comment' ? 'group' : 'button',
+    'aria-pressed': a.type === 'comment' ? undefined : selected,
+    'aria-label': label,
+    onFocus: (e) => { if (e.target === e.currentTarget) h.markFocus(a); },
+    onKeyDown: (e) => h.markKeyDown(e, a),
+  };
+  // The × button a right-clicked mark shows at its top-right corner
+  // (at a pencil stroke's topmost point). Black with a white ring so
+  // it reads on light and dark charts alike.
+  const deleteBtn = (positionClass, positionStyle) => (
+    menuOpen ? (
+      <button tabIndex={-1}
+        data-testid="ann-mark-delete"
+        aria-label="Delete this mark"
+        title="Delete this mark"
+        onPointerDown={(e) => e.stopPropagation()}
+        onClick={(e) => { e.stopPropagation(); h.deleteAnn(a.id); }}
+        className={`absolute z-10 pointer-events-auto flex items-center justify-center rounded-full bg-black text-white ring-1 ring-white shadow-md ${positionClass}`}
+        style={{ width: 'calc(20px * var(--lb-inv, 1))', height: 'calc(20px * var(--lb-inv, 1))', ...positionStyle }}
+      >
+        <span aria-hidden="true" className="material-symbols-outlined leading-none" style={{ fontSize: 'calc(14px * var(--lb-inv, 1))' }}>close</span>
+      </button>
+    ) : null
+  );
+  if (a.type === 'line') {
+    return (
+      <div key={a.id} data-testid="ann-mark" data-ann-type="line" {...kb}
+        className="absolute left-0 right-0 cursor-move touch-none"
+        style={{ top: `${a.y}%`, height: 'calc(12px * var(--lb-inv, 1))', transform: 'translateY(-50%)' }}
+        onPointerDown={(e) => { if (annTool === 'select') h.onAnnPointerDown(e, a); }}
+        onContextMenu={(e) => h.onAnnContextMenu(e, a)}
+        onPointerMove={h.onAnnPointerMove}
+        onPointerUp={h.onAnnPointerUp}
+                      onPointerCancel={h.onAnnPointerCancel}
+      >
+        <div className="absolute left-0 right-0 top-1/2 -translate-y-1/2 bg-white" style={{ height: 'calc(6px * var(--lb-inv, 1))', boxShadow: '0 1px 4px rgba(0,0,0,0.65)' }}>
+          <div className={`absolute left-0 right-0 top-1/2 -translate-y-1/2 ${selected ? 'bg-amber-400' : 'bg-black'}`} style={{ height: `calc(${selected ? 3 : 2}px * var(--lb-inv, 1))` }} />
+        </div>
+        {selected && (
+          <>
+            <div className="absolute left-0 top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-2.5 bg-amber-400 rounded-sm" />
+            <div className="absolute right-0 top-1/2 -translate-y-1/2 translate-x-1/2 w-2.5 h-2.5 bg-amber-400 rounded-sm" />
+          </>
+        )}
+        {deleteBtn('right-2 -top-3')}
+      </div>
+    );
+  }
+  if (a.type === 'trendline') {
+    // TradingView-style diagonal line: a blue segment with
+    // a wide invisible hit line so it is easy to grab and
+    // right-click. A plain click selects it (showing the
+    // endpoint dots); double-click and drag moves the whole
+    // line; dragging a dot stretches that end. The delete
+    // (×) rides on the higher endpoint.
+    const top = a.y1 <= a.y2 ? { x: a.x1, y: a.y1 } : { x: a.x2, y: a.y2 };
+    const dot = (end, x, y) => (
+      <div key={end} aria-hidden="true"
+        data-testid={`ann-trendline-dot-${end}`}
+        className="pointer-events-auto absolute rounded-full bg-white border-[#2962ff] shadow cursor-grab touch-none"
+        style={{ left: `${x}%`, top: `${y}%`, transform: 'translate(-50%, -50%)', width: 'calc(14px * var(--lb-inv, 1))', height: 'calc(14px * var(--lb-inv, 1))', borderWidth: 'calc(2px * var(--lb-inv, 1))' }}
+        onMouseDown={(e) => e.stopPropagation()}
+        onPointerDown={(e) => h.startTrendEndDrag(e, a, end)}
+        onPointerMove={h.onTrendEndPointerMove}
+        onPointerUp={h.onTrendEndPointerUp}
+        onPointerCancel={h.onTrendEndPointerUp}
+      />
+    );
+    return (
+      <div key={a.id} data-testid="ann-mark" data-ann-type="trendline" {...kb}
+        className="absolute inset-0 pointer-events-none"
+        onMouseDown={(e) => h.trendMouseDown(e, a)}
+        onPointerMove={(e) => h.trendPointerMove(e, a)}
+        onPointerUp={h.trendPointerUp}
+        onPointerCancel={h.trendPointerCancel}
+      >
+        <svg className="absolute inset-0 h-full w-full" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+          <line x1={a.x1} y1={a.y1} x2={a.x2} y2={a.y2} fill="none" stroke={selected ? '#fbbf24' : '#2962ff'} strokeWidth={selected ? 3 : 2.5} strokeLinecap="round" vectorEffect="non-scaling-stroke" style={{ pointerEvents: 'none', filter: 'drop-shadow(0 1px 3px rgba(0,0,0,0.65))' }} />
+          <line x1={a.x1} y1={a.y1} x2={a.x2} y2={a.y2} fill="none" stroke="rgba(0,0,0,0)" strokeWidth="18" strokeLinecap="round" vectorEffect="non-scaling-stroke"
+            style={{ pointerEvents: 'stroke', cursor: 'move' }}
+            onPointerDown={(e) => h.trendBodyPointerDown(e, a)}
+            onContextMenu={(e) => h.onAnnContextMenu(e, a)}
+          />
+        </svg>
+        {selected && (<>{dot('start', a.x1, a.y1)}{dot('end', a.x2, a.y2)}</>)}
+        {deleteBtn('', { left: `${top.x}%`, top: `${top.y}%`, transform: 'translate(-50%, -50%)' })}
+      </div>
+    );
+  }
+  if (a.type === 'comment') {
+    return (
+      <div key={a.id} data-testid="ann-mark" data-ann-type="comment" {...kb}
+        className="absolute rounded-full"
+        style={{ left: `${a.x}%`, top: `${a.y}%`, width: `calc(${a.w ?? 180}px * var(--lb-inv, 1))`, height: a.h ? `calc(${a.h}px * var(--lb-inv, 1))` : undefined }}
+        onPointerDown={(e) => h.commentPointerDown(e, a)}
+        onMouseDown={(e) => h.commentMouseDown(e, a)}
+        onPointerMove={(e) => h.commentPointerMove(e, a)}
+        onPointerUp={h.commentPointerUp}
+        onPointerCancel={h.commentPointerCancel}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          e.preventDefault();
+          if (annTool !== 'select') return;
+          h.placeCursorInComment(e);
+        }}
+        onContextMenu={(e) => h.onAnnContextMenu(e, a)}
+      >
+        {/* LOW 43: grow signature is the full text + box
+            size — text LENGTH alone went stale when a
+            same-length edit changed the line count. */}
+        <textarea
+          tabIndex={-1} aria-label="Comment text"
+          data-testid="ann-comment-text"
+          value={a.text ?? ''}
+          rows={2}
+          placeholder="Type a comment…"
+          ref={(el) => { if (!el) return; const sig = `${a.h ?? ''}|${a.w ?? ''}|${typeof a.text === 'string' ? a.text : ''}`; if (el.__growSig !== sig) { el.__growSig = sig; if (a.h) el.style.height = ''; else h.autoGrowComment(el); } if (focus) { el.focus(); h.clearFocus(); } }}
+          onChange={(e) => { h.updateAnnText(a.id, e.target.value, e.target); }}
+          onClick={(e) => e.stopPropagation()}
+          onKeyDown={(e) => { if (e.key === 'Escape') { e.currentTarget.closest('[data-testid="ann-mark"]')?.focus(); } e.stopPropagation(); }}
+          // One perimeter only, on the textarea's own border:
+          // blue while typing or selected, white when unselected.
+          // (The wrapper used to carry a second, white ring-2
+          // that hung 6px below the box — the textarea sits on
+          // the text baseline, so the wrapper is taller than
+          // it — reading as a shadow box behind the blue one.
+          // And the forms plugin's blue focus ring is killed
+          // with focus:[box-shadow:none], so focus adds no
+          // second outline either. The amber dotted border
+          // stays for the right-click resize state.)
+          style={{ fontSize: 'calc(13px * var(--lb-inv, 1))', padding: 'calc(8px * var(--lb-inv, 1))', ...(a.h ? {} : { minHeight: 'calc(48px * var(--lb-inv, 1))', maxHeight: 'calc(200px * var(--lb-inv, 1))' }) }}
+          className={`block w-full ${a.h ? 'h-full max-h-none min-h-0' : ''} overflow-y-auto resize-none rounded-full bg-black/85 ${menuOpen ? 'border-2 border-dotted border-amber-400 focus:border-amber-400' : selected ? 'border border-[#2962ff] focus:border-[#2962ff]' : 'border border-white/40 focus:border-[#2962ff]'} focus:[box-shadow:none] font-bold text-white outline-none placeholder:text-white/60 placeholder:font-bold`}
+        />
+        {deleteBtn('right-3 top-0 -translate-y-1/2')}
+        {menuOpen && (
+          <div data-testid="ann-comment-resize" className="pointer-events-none absolute inset-0 z-20">
+            {RESIZE_DIRS.map((dir) => (
+              <button tabIndex={-1}
+                key={dir}
+                data-testid={`ann-resize-${dir}`}
+                aria-label={`Resize comment ${dir}`}
+                onPointerDown={(e) => h.startResize(e, a, dir)}
+                onPointerMove={h.onResizePointerMove}
+                onPointerUp={h.onResizePointerUp}
+                onPointerCancel={h.onResizePointerUp}
+                style={{ width: 'calc(12px * var(--lb-inv, 1))', height: 'calc(12px * var(--lb-inv, 1))' }}
+                className={`pointer-events-auto absolute rounded-[2px] bg-white border border-black shadow ${RESIZE_HANDLE_POS[dir]}`}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+  if (a.type === 'pencil') {
+    const top = pencilTopPoint(a.points);
+    return (
+      <div key={a.id} data-testid="ann-mark" data-ann-type="pencil" {...kb}
+        className="absolute inset-0 pointer-events-none"
+      >
+        <PencilStroke points={a.points} selected={selected} />
+        {/* Wide invisible hit stroke so the line is easy to
+            grab, right-click and drag — the visible stroke
+            itself is only a few px wide. */}
+        <svg className="absolute inset-0 h-full w-full" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+          <polyline
+            points={pencilPointsString(a.points)}
+            fill="none" stroke="rgba(0,0,0,0)" strokeWidth="18"
+            strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke"
+            style={{ pointerEvents: 'stroke', cursor: 'move' }}
+            onPointerDown={(e) => { if (annTool === 'select') h.onAnnPointerDown(e, a); }}
+            onContextMenu={(e) => h.onAnnContextMenu(e, a)}
+            onPointerMove={h.onAnnPointerMove}
+            onPointerUp={h.onAnnPointerUp}
+                      onPointerCancel={h.onAnnPointerCancel}
+          />
+        </svg>
+        {/* Scan fix #14: top is null for an empty-points
+            stroke — no × button (nothing to delete at). */}
+        {top && deleteBtn('', { left: `${top[0]}%`, top: `${top[1]}%`, transform: 'translate(-50%, -50%)' })}
+      </div>
+    );
+  }
+  const style = ANN_ARROW_STYLE[a.type];
+  if (!style) return null;
+  const isUp = style.dir === 'up';
+  return (
+    <div key={a.id} data-testid="ann-mark" data-ann-type={a.type} {...kb}
+      className={`absolute cursor-move touch-none ${selected ? 'outline outline-2 outline-white rounded-sm' : ''}`}
+      style={{ left: `${a.x}%`, top: `${a.y}%`, transform: isUp ? 'translate(-50%, 0)' : 'translate(-50%, -100%)', filter: 'drop-shadow(0 1px 3px rgba(0,0,0,0.7))' }}
+      onPointerDown={(e) => { if (annTool === 'select') h.onAnnPointerDown(e, a); }}
+      onContextMenu={(e) => h.onAnnContextMenu(e, a)}
+      onPointerMove={h.onAnnPointerMove}
+      onPointerUp={h.onAnnPointerUp}
+                      onPointerCancel={h.onAnnPointerCancel}
+    >
+      <AnnArrow color={style.color} dir={style.dir} size={26} />
+      {deleteBtn('right-0 top-0 translate-x-1/2 -translate-y-1/2')}
+    </div>
+  );
+
+});
+
 export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations: rawAnnotations, onPersistAnnotations, onAnnotationsPreview, onClose, getOriginalUrl, downloadSuggestedName, showDownload = true, lenisRef }) {
   // MED 18 / LOW 37: never render/persist a malformed stored mark
   // (null, duplicate id, huge comment box, bad coords) — filter/clamp
@@ -20,16 +239,33 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
   const annotations = useMemo(() => sanitizeAnnotations(rawAnnotations), [rawAnnotations]);
   const hLineRef = useRef(null);
   const vLineRef = useRef(null);
+  const crosshairPosRef = useRef({ x: -10, y: -10 });
+  const crosshairRafRef = useRef(0);
   const onCloseRef = useRef(onClose);
   useEffect(() => { onCloseRef.current = onClose; });
 
-  // Lightbox pan/zoom: scale is a multiplier on the fit size (1 = fit),
-  // pan is in CSS pixels, both applied as one GPU transform so zooming
-  // never re-decodes or re-lays-out the image.
-  const [lbZoom, setLbZoom] = useState(1);
-  const [lbPan, setLbPan] = useState({ x: 0, y: 0 });
+  // Round 14 pan/zoom (HIGH 7): the picture + annotation overlay live
+  // in one "stage" sized to the fit rect; a gesture writes ONE
+  // transform to that stage via ref, coalesced to animation frames.
+  // No React state changes per pointer/wheel event (the old code
+  // re-rendered the whole lightbox twice per event: setLbZoom/Pan,
+  // then a ResizeObserver teardown + setPicRect), no layout reads
+  // (container size is cached by the one ResizeObserver), and the
+  // glass panels drop their backdrop blur while the chart moves
+  // under them (.lb-panning). State commits once, at gesture end
+  // (pointer up, or 160ms after the last wheel/pinch tick), which
+  // syncs the zoom label / picRect the rest of the component reads.
+  const [lbZoom, setLbZoom] = useState(1); // committed zoom (label)
+  const [, setLbPan] = useState({ x: 0, y: 0 }); // committed pan
+  const [fitRect, setFitRect] = useState(null); // picture rect at zoom 1
   const lbImgRef = useRef(null);
   const lbContainerRef = useRef(null);
+  const stageRef = useRef(null);
+  const zoomLabelRef = useRef(null);
+  const contSizeRef = useRef(null); // cached container size (no layout reads per move)
+  const picRectRef = useRef(null); // live displayed rect, gesture-fresh
+  const gestureRafRef = useRef(0);
+  const commitTimerRef = useRef(null);
   const dialogTrapRef = useDialogTrap();
   const setLbContainer = useCallback((el) => { lbContainerRef.current = el; dialogTrapRef.current = el; }, [dialogTrapRef]);
   const lbPointers = useRef(new Map());
@@ -39,48 +275,127 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
   const lbCloseTimer = useRef(null); // round 12: click-close waits out a double-click
   const lbZoomRef = useRef(1);
   const lbPanRef = useRef({ x: 0, y: 0 });
-  // Annotation actions (disarm / delete-selected / reset), assigned by the
-  // annotation state block below — the Escape handler above the state
-  // declarations calls through this ref so it never closes over stale
-  // tool/selection values.
   const annActionsRef = useRef({});
+
+  const measureContainer = useCallback(() => {
+    const cont = lbContainerRef.current;
+    if (!cont) return null;
+    // clientWidth/Height, not getBoundingClientRect: the open
+    // animation scales the container, and a rect measured mid-
+    // animation poisoned the cached size (1:1 zoom read 211%).
+    contSizeRef.current = { width: cont.clientWidth, height: cont.clientHeight };
+    return contSizeRef.current;
+  }, []);
 
   // Clamp pan so the zoomed image can't be dragged off-screen.
   const clampLbPan = useCallback((pan, zoom) => {
     const img = lbImgRef.current;
-    const cont = lbContainerRef.current;
-    if (!img || !cont || !img.naturalWidth) return pan;
-    const rect = cont.getBoundingClientRect();
-    const fit = Math.min(rect.width / img.naturalWidth, rect.height / img.naturalHeight);
-    const dispW = img.naturalWidth * fit * zoom;
-    const dispH = img.naturalHeight * fit * zoom;
-    const maxX = Math.max(0, (dispW - rect.width) / 2);
-    const maxY = Math.max(0, (dispH - rect.height) / 2);
+    const size = contSizeRef.current ?? measureContainer();
+    if (!img || !size || !img.naturalWidth) return pan;
+    const fit = Math.min(size.width / img.naturalWidth, size.height / img.naturalHeight);
+    const maxX = Math.max(0, (img.naturalWidth * fit * zoom - size.width) / 2);
+    const maxY = Math.max(0, (img.naturalHeight * fit * zoom - size.height) / 2);
     return { x: Math.max(-maxX, Math.min(maxX, pan.x)), y: Math.max(-maxY, Math.min(maxY, pan.y)) };
+  }, [measureContainer]);
+
+  // Displayed picture rect (viewport px) from refs only — pure math,
+  // safe to call per pointermove.
+  const computePicRect = useCallback(() => {
+    const img = lbImgRef.current;
+    const size = contSizeRef.current ?? measureContainer();
+    if (!img || !size || !img.naturalWidth) return null;
+    const fit = Math.min(size.width / img.naturalWidth, size.height / img.naturalHeight);
+    const w = img.naturalWidth * fit * lbZoomRef.current;
+    const h = img.naturalHeight * fit * lbZoomRef.current;
+    return {
+      left: (size.width - w) / 2 + lbPanRef.current.x,
+      top: (size.height - h) / 2 + lbPanRef.current.y,
+      width: w, height: h,
+    };
+  }, [measureContainer]);
+
+  const writeStage = useCallback((gesturing) => {
+    const stage = stageRef.current;
+    if (stage) {
+      stage.style.transform = `translate(${lbPanRef.current.x}px, ${lbPanRef.current.y}px) scale(${lbZoomRef.current})`;
+    }
+    if (zoomLabelRef.current) zoomLabelRef.current.textContent = `${Math.round(lbZoomRef.current * 100)}%`;
+    // Counter-scale for fixed-size marks (comment box, arrows, line
+    // thickness, handles): the stage transform would otherwise grow
+    // them with zoom; before round 14 they stayed constant px.
+    lbContainerRef.current?.style.setProperty('--lb-inv', String(1 / lbZoomRef.current));
+    lbContainerRef.current?.classList.toggle('lb-panning', !!gesturing);
   }, []);
 
-  const applyLbZoom = useCallback((zoom, pan, min = 1) => {
+  const commitLb = useCallback(() => {
+    if (commitTimerRef.current) { clearTimeout(commitTimerRef.current); commitTimerRef.current = null; }
+    if (gestureRafRef.current) { cancelAnimationFrame(gestureRafRef.current); gestureRafRef.current = 0; }
+    writeStage(false);
+    setLbZoom(lbZoomRef.current);
+    setLbPan({ ...lbPanRef.current });
+  }, [writeStage]);
+
+  const applyLbZoom = useCallback((zoom, pan, min = 1, commit = false) => {
     const z = Math.max(min, Math.min(8, zoom));
-    const p = clampLbPan(pan ?? lbPanRef.current, z);
     lbZoomRef.current = z;
-    lbPanRef.current = p;
-    setLbZoom(z);
-    setLbPan(p);
-  }, [clampLbPan]);
+    lbPanRef.current = clampLbPan(pan ?? lbPanRef.current, z);
+    picRectRef.current = computePicRect();
+    if (commit) { commitLb(); return; }
+    // Gesture tick: one transform write per frame at most, blur off,
+    // commit when the gesture goes idle.
+    if (!gestureRafRef.current) {
+      gestureRafRef.current = requestAnimationFrame(() => {
+        gestureRafRef.current = 0;
+        writeStage(true);
+      });
+    }
+    if (commitTimerRef.current) clearTimeout(commitTimerRef.current);
+    commitTimerRef.current = setTimeout(commitLb, 160);
+  }, [clampLbPan, computePicRect, commitLb, writeStage]);
+
+  // Fit rect + cached container size: measured on mount, on image
+  // load and on container resize ONLY — never per zoom frame (the
+  // old effect depended on lbZoom/lbPan and rebuilt its
+  // ResizeObserver every frame).
+  const updateFit = useCallback(() => {
+    const size = measureContainer();
+    const img = lbImgRef.current;
+    if (!size || !img?.naturalWidth) return;
+    const fit = Math.min(size.width / img.naturalWidth, size.height / img.naturalHeight);
+    const w = img.naturalWidth * fit;
+    const h = img.naturalHeight * fit;
+    setFitRect({ left: (size.width - w) / 2, top: (size.height - h) / 2, width: w, height: h });
+    lbPanRef.current = clampLbPan(lbPanRef.current, lbZoomRef.current);
+    picRectRef.current = computePicRect();
+    writeStage(false);
+  }, [measureContainer, clampLbPan, computePicRect, writeStage]);
+
+  useEffect(() => {
+    updateFit();
+    const cont = lbContainerRef.current;
+    const ro = cont && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateFit) : null;
+    ro?.observe(cont);
+    window.addEventListener('resize', updateFit);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', updateFit);
+      if (commitTimerRef.current) clearTimeout(commitTimerRef.current);
+      if (gestureRafRef.current) cancelAnimationFrame(gestureRafRef.current);
+    };
+  }, [updateFit, imgSrc]);
 
   const lbZoomToOneToOne = useCallback(() => {
     const img = lbImgRef.current;
-    const cont = lbContainerRef.current;
-    if (!img || !cont || !img.naturalWidth) return;
-    const rect = cont.getBoundingClientRect();
-    const fit = Math.min(rect.width / img.naturalWidth, rect.height / img.naturalHeight);
+    const size = contSizeRef.current ?? measureContainer();
+    if (!img || !size || !img.naturalWidth) return;
+    const fit = Math.min(size.width / img.naturalWidth, size.height / img.naturalHeight);
     // Scan fix #20: for a chart smaller than the viewport, fit > 1, so
     // 1/fit is below the usual zoom floor of 1 and the button used to
     // no-op. Pass 1/fit as the floor so 1:1 pixels are reachable.
-    applyLbZoom(1 / fit, { x: 0, y: 0 }, Math.min(1, 1 / fit));
-  }, [applyLbZoom]);
+    applyLbZoom(1 / fit, { x: 0, y: 0 }, Math.min(1, 1 / fit), true);
+  }, [applyLbZoom, measureContainer]);
 
-  const lbResetZoom = useCallback(() => applyLbZoom(1, { x: 0, y: 0 }), [applyLbZoom]);
+  const lbResetZoom = useCallback(() => applyLbZoom(1, { x: 0, y: 0 }, 1, true), [applyLbZoom]);
   // Round 12: a click on the backdrop/picture closes only after a
   // short wait, so the first click of a double-click zoom no longer
   // closes the lightbox (previously with no marks it always did).
@@ -142,6 +457,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
   const onLbPointerUp = (e) => {
     lbPointers.current.delete(e.pointerId);
     if (lbPointers.current.size < 2) lbLastPinch.current = 0;
+    if (lbPointers.current.size === 0) commitLb(); // gesture end: one state commit
   };
 
   // Lightbox: Escape closes, background scroll is locked, and Lenis is
@@ -161,8 +477,8 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
       }
       // Round 12 keyboard zoom (never while typing).
       if (ae?.tagName !== 'TEXTAREA' && ae?.tagName !== 'INPUT' && !ae?.isContentEditable) {
-        if (e.key === '+' || e.key === '=') applyLbZoom(lbZoomRef.current * 1.25);
-        else if (e.key === '-' || e.key === '_') applyLbZoom(lbZoomRef.current / 1.25);
+        if (e.key === '+' || e.key === '=') applyLbZoom(lbZoomRef.current * 1.25, undefined, 1, true);
+        else if (e.key === '-' || e.key === '_') applyLbZoom(lbZoomRef.current / 1.25, undefined, 1, true);
         else if (e.key === '0') lbResetZoom();
       }
     };
@@ -209,12 +525,18 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
   // Mark showing its right-click delete (×) button, if any.
   const [annMenuId, setAnnMenuId] = useState(null);
   const [focusAnnId, setFocusAnnId] = useState(null);
+  const [rovingAnnId, setRovingAnnId] = useState(null); // round 17 roving tab stop
+  const kbMoveTimerRef = useRef(null);
+  const kbMovePendingRef = useRef(null);
   const [clearArmed, setClearArmed] = useState(false);
-  const [picRect, setPicRect] = useState(null);
   const annDragRef = useRef(null);
   // The stroke currently being drawn with the pencil (live preview).
-  const [pencilDraft, setPencilDraft] = useState(null);
+  // Round 14: preview writes the polyline points attribute directly
+  // (incrementally appended string) — no state, no re-render, no
+  // re-joining the whole stroke per frame.
+  const [pencilDrawing, setPencilDrawing] = useState(false);
   const pencilDrawRef = useRef(null);
+  const draftLineRefs = useRef([]);
   // A double-click press on a comment box that may become a move-drag.
   const dblDragRef = useRef(null);
   // A resize drag on a comment box's dotted frame.
@@ -254,6 +576,16 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
   // clicks in the same gesture (the follow-up click lands <50ms later).
   const justPlacedRef = useRef(0);
 
+  useEffect(() => () => {
+    if (kbMoveTimerRef.current) clearTimeout(kbMoveTimerRef.current);
+    if (kbMovePendingRef.current) {
+      const next = kbMovePendingRef.current;
+      kbMovePendingRef.current = null;
+      onPersistAnnotations(next);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // Marks persist through the parent (detail page: per week+day;
   // event grid: inside the cell). Awaited by the parent — a mark
   // placed then a reload in the same instant must not lose it.
@@ -275,7 +607,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
   const downloadingRef = useRef(false);
   const [downloading, setDownloading] = useState(false);
   const downloadChart = useCallback(async () => {
-    if (!showDownload || !picRect || downloadingRef.current) return;
+    if (!showDownload || !picRectRef.current || downloadingRef.current) return;
     downloadingRef.current = true;
     setDownloading(true);
     const suggestedName = downloadSuggestedName;
@@ -308,7 +640,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
       await img.decode();
       // Fit width, not the zoomed width: mark sizes in the export must
       // not depend on the zoom level at download time.
-      return exportChartPng(img, annotations, picRect.width / lbZoomRef.current);
+      return exportChartPng(img, annotations, picRectRef.current.width / lbZoomRef.current);
     })();
     exportPromise.catch(() => {});
     try {
@@ -343,7 +675,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
         document.body.appendChild(a);
         a.click();
         a.remove();
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+        trackDownload(blobUrl, suggestedName); // round 16: revoke on download-done (60s fallback)
       }
     } catch (e) {
       // Any failure (picker refused, original could not be decoded,
@@ -355,44 +687,17 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
       downloadingRef.current = false;
       setDownloading(false);
     }
-  }, [showDownload, picRect, annotations, getOriginalUrl, downloadSuggestedName]);
-
-  // Displayed picture rect (viewport px): the lightbox image is
-  // object-contain in a full-viewport box, scaled by fit*zoom about the
-  // centre, then panned — same math as clampLbPan.
-  const computePicRect = useCallback(() => {
-    const img = lbImgRef.current;
-    const cont = lbContainerRef.current;
-    if (!img || !cont || !img.naturalWidth) return null;
-    const r = cont.getBoundingClientRect();
-    const fit = Math.min(r.width / img.naturalWidth, r.height / img.naturalHeight);
-    const w = img.naturalWidth * fit * lbZoomRef.current;
-    const h = img.naturalHeight * fit * lbZoomRef.current;
-    return {
-      left: (r.width - w) / 2 + lbPanRef.current.x,
-      top: (r.height - h) / 2 + lbPanRef.current.y,
-      width: w, height: h,
-    };
-  }, []);
-
-  useEffect(() => {
-    const update = () => setPicRect(computePicRect());
-    update();
-    const cont = lbContainerRef.current;
-    const ro = cont ? new ResizeObserver(update) : null;
-    ro?.observe(cont);
-    window.addEventListener('resize', update);
-    return () => { ro?.disconnect(); window.removeEventListener('resize', update); };
-  }, [computePicRect, lbZoom, lbPan, imgSrc]);
+  }, [showDownload, annotations, getOriginalUrl, downloadSuggestedName]);
 
   const pointToPct = useCallback((clientX, clientY) => {
-    const r = picRect;
+    // Live rect from refs: correct mid-gesture, no layout read.
+    const r = computePicRect() ?? picRectRef.current;
     if (!r || r.width <= 0 || r.height <= 0) return null;
     return {
       x: Math.max(0, Math.min(100, ((clientX - r.left) / r.width) * 100)),
       y: Math.max(0, Math.min(100, ((clientY - r.top) / r.height) * 100)),
     };
-  }, [picRect]);
+  }, [computePicRect]);
 
   const placeAnnotation = useCallback((e) => {
     if (annTool === 'pencil') return; // the pencil draws via its own pointer handlers
@@ -473,7 +778,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
   };
   const onTrendEndPointerMove = (e) => {
     const d = trendEndRef.current;
-    if (!d || d.pointerId !== e.pointerId || !picRect) return;
+    if (!d || d.pointerId !== e.pointerId || !picRectRef.current) return;
     const p = pointToPct(e.clientX, e.clientY);
     if (!p) return;
     const next = annotations.map((a) => {
@@ -497,8 +802,8 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
     const p = pointToPct(e.clientX, e.clientY);
     if (!p) return;
     const nid = `ann_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    pencilDrawRef.current = { id: nid, pointerId: e.pointerId, points: [[p.x, p.y]] };
-    setPencilDraft([[p.x, p.y]]);
+    pencilDrawRef.current = { id: nid, pointerId: e.pointerId, points: [[p.x, p.y]], str: `${p.x},${p.y}` };
+    setPencilDrawing(true);
     e.currentTarget.setPointerCapture?.(e.pointerId);
   };
   const movePencilDraw = (e) => {
@@ -509,7 +814,12 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
     const last = d.points[d.points.length - 1];
     if (last && Math.hypot(p.x - last[0], p.y - last[1]) < 0.15) return;
     d.points.push([p.x, p.y]);
-    schedulePreview(() => { if (pencilDrawRef.current) setPencilDraft([...pencilDrawRef.current.points]); });
+    d.str += ` ${p.x},${p.y}`;
+    schedulePreview(() => {
+      const cur = pencilDrawRef.current;
+      if (!cur) return;
+      for (const el of draftLineRefs.current) el?.setAttribute('points', cur.str);
+    });
   };
   const endPencilDraw = (e) => {
     const d = pencilDrawRef.current;
@@ -518,7 +828,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
     cancelPreview();
     // A tap with no drag is a dot, not an empty stroke.
     const pts = d.points.length < 2 ? [d.points[0], d.points[0]] : d.points;
-    setPencilDraft(null);
+    setPencilDrawing(false);
     justPlacedRef.current = Date.now();
     persistAnnotations([...annotations, { id: d.id, type: 'pencil', points: pts }]);
   };
@@ -551,57 +861,131 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
         // pencil stroke on screen (the draft and the in-progress ref
         // were never cleared here) — the next stroke then continued it.
         pencilDrawRef.current = null;
-        setPencilDraft(null);
+        setPencilDrawing(false);
         return true;
       },
       deleteSelected: () => { deleteSelectedAnn(); },
-      reset: () => { setAnnTool('select'); setSelectedAnnId(null); setAnnMenuId(null); setClearArmed(false); pencilDrawRef.current = null; setPencilDraft(null); },
+      reset: () => { setAnnTool('select'); setSelectedAnnId(null); setAnnMenuId(null); setClearArmed(false); pencilDrawRef.current = null; setPencilDrawing(false); },
     };
   }, [annTool, selectedAnnId, deleteSelectedAnn]);
 
   // Drag a mark in select mode (lines move vertically only).
+  // Round 14: the preview is a CSS transform on the mark element —
+  // the old code rebuilt the whole marks array per frame (a 20k-point
+  // pencil remapped + re-sanitised in the parent, twice) and
+  // re-rendered the lightbox + detail page behind it. The clamped
+  // delta is computed per move (pure math); the new marks array is
+  // built ONCE, on release.
+  const annDragRafRef = useRef(0);
+  const pencilBounds = (points) => {
+    let minX = 100, maxX = 0, minY = 100, maxY = 0;
+    for (const [x, y] of points ?? []) {
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    return { minX, maxX, minY, maxY };
+  };
+  const beginAnnDrag = (e, ann, extra = {}) => {
+    const el = e.currentTarget?.closest?.('[data-testid="ann-mark"]') ?? e.currentTarget;
+    annDragRef.current = {
+      id: ann.id, pointerId: e.pointerId,
+      startX: e.clientX, startY: e.clientY,
+      origX: ann.x, origY: ann.y, origPoints: ann.points ?? null,
+      bounds: ann.type === 'pencil' ? pencilBounds(ann.points) : null,
+      el, origTransform: el?.style?.transform ?? '',
+      moved: false, dxPct: 0, dyPct: 0, ...extra,
+    };
+    // Promote the mark to its own layer for the drag: transforming a
+    // 20k-point SVG without one repaints the stroke every frame.
+    if (el) el.style.willChange = 'transform';
+    lbContainerRef.current?.classList.add('lb-panning');
+    return annDragRef.current;
+  };
   const onAnnPointerDown = (e, ann) => {
     if (annTool !== 'select' || e.button !== 0) return;
     e.stopPropagation();
     setSelectedAnnId(ann.id);
     setAnnMenuId(null);
     setClearArmed(false);
-    annDragRef.current = {
-      id: ann.id, pointerId: e.pointerId,
-      startX: e.clientX, startY: e.clientY,
-      origX: ann.x, origY: ann.y, origPoints: ann.points ?? null, moved: false, latest: null,
-    };
+    beginAnnDrag(e, ann);
     e.currentTarget.setPointerCapture?.(e.pointerId);
   };
   const onAnnPointerMove = (e) => {
     const d = annDragRef.current;
-    if (!d || d.pointerId !== e.pointerId || !picRect) return;
-    const dxPct = ((e.clientX - d.startX) / picRect.width) * 100;
-    const dyPct = ((e.clientY - d.startY) / picRect.height) * 100;
+    const rect = picRectRef.current;
+    if (!d || d.pointerId !== e.pointerId || !rect) return;
+    const rawDx = ((e.clientX - d.startX) / rect.width) * 100;
+    const rawDy = ((e.clientY - d.startY) / rect.height) * 100;
     if (Math.abs(e.clientX - d.startX) + Math.abs(e.clientY - d.startY) > 2) d.moved = true;
+    const ann = annotations.find((a) => a.id === d.id);
+    if (!ann) return;
+    // Same clamping the stored coords always had, applied to the
+    // delta so the preview and the persisted mark agree exactly.
+    let dx = rawDx;
+    let dy = rawDy;
+    if (ann.type === 'line') {
+      dx = 0;
+      dy = Math.max(0, Math.min(100, d.origY + rawDy)) - d.origY;
+    } else if (ann.type === 'trendline') {
+      const ox1 = d.origX1 ?? ann.x1, oy1 = d.origY1 ?? ann.y1, ox2 = d.origX2 ?? ann.x2, oy2 = d.origY2 ?? ann.y2;
+      dx = Math.max(-Math.min(ox1, ox2), Math.min(rawDx, 100 - Math.max(ox1, ox2)));
+      dy = Math.max(-Math.min(oy1, oy2), Math.min(rawDy, 100 - Math.max(oy1, oy2)));
+    } else if (ann.type === 'pencil' && d.bounds) {
+      dx = Math.max(-d.bounds.minX, Math.min(rawDx, 100 - d.bounds.maxX));
+      dy = Math.max(-d.bounds.minY, Math.min(rawDy, 100 - d.bounds.maxY));
+    } else {
+      dx = Math.max(0, Math.min(100, d.origX + rawDx)) - d.origX;
+      dy = Math.max(0, Math.min(100, d.origY + rawDy)) - d.origY;
+    }
+    d.dxPct = dx;
+    d.dyPct = dy;
+    if (!annDragRafRef.current) {
+      annDragRafRef.current = requestAnimationFrame(() => {
+        annDragRafRef.current = 0;
+        const cur = annDragRef.current;
+        const r = picRectRef.current;
+        if (!cur?.el || !r) return;
+        // Overlay-local px: the stage transform scales them by zoom.
+        const px = (cur.dxPct / 100) * (r.width / lbZoomRef.current);
+        const py = (cur.dyPct / 100) * (r.height / lbZoomRef.current);
+        cur.el.style.transform = `${cur.origTransform} translate(${px}px, ${py}px)`;
+      });
+    }
+  };
+  const finishAnnDrag = (persist) => {
+    const d = annDragRef.current;
+    if (!d) return;
+    annDragRef.current = null;
+    if (annDragRafRef.current) { cancelAnimationFrame(annDragRafRef.current); annDragRafRef.current = 0; }
+    if (d.el) { d.el.style.transform = d.origTransform; d.el.style.willChange = ''; }
+    lbContainerRef.current?.classList.remove('lb-panning');
+    if (!persist || !d.moved) return;
     const clamp01 = (v) => Math.max(0, Math.min(100, v));
     const next = annotations.map((a) => {
       if (a.id !== d.id) return a;
-      if (a.type === 'line') return { ...a, y: clamp01(d.origY + dyPct) };
+      if (a.type === 'line') return { ...a, y: clamp01(d.origY + d.dyPct) };
       if (a.type === 'trendline') {
-        // Move the whole line: shift both endpoints by the same delta,
-        // clamped so neither endpoint leaves the chart.
         const ox1 = d.origX1 ?? a.x1, oy1 = d.origY1 ?? a.y1, ox2 = d.origX2 ?? a.x2, oy2 = d.origY2 ?? a.y2;
-        const dx = Math.max(-Math.min(ox1, ox2), Math.min(dxPct, 100 - Math.max(ox1, ox2)));
-        const dy = Math.max(-Math.min(oy1, oy2), Math.min(dyPct, 100 - Math.max(oy1, oy2)));
-        return { ...a, x1: ox1 + dx, y1: oy1 + dy, x2: ox2 + dx, y2: oy2 + dy };
+        return { ...a, x1: ox1 + d.dxPct, y1: oy1 + d.dyPct, x2: ox2 + d.dxPct, y2: oy2 + d.dyPct };
       }
-      if (a.type === 'pencil' && d.origPoints) return { ...a, points: d.origPoints.map(([px, py]) => [clamp01(px + dxPct), clamp01(py + dyPct)]) };
-      return { ...a, x: clamp01(d.origX + dxPct), y: clamp01(d.origY + dyPct) };
+      if (a.type === 'pencil' && d.origPoints) {
+        return { ...a, points: d.origPoints.map(([px, py]) => [clamp01(px + d.dxPct), clamp01(py + d.dyPct)]) };
+      }
+      return { ...a, x: clamp01(d.origX + d.dxPct), y: clamp01(d.origY + d.dyPct) };
     });
-    d.latest = next;
-    schedulePreview(() => onAnnotationsPreview?.(d.latest ?? next));
+    persistAnnotations(next);
   };
   const onAnnPointerUp = (e) => {
     const d = annDragRef.current;
     if (!d || d.pointerId !== e.pointerId) return;
-    annDragRef.current = null;
-    if (d.moved && d.latest) persistAnnotations(d.latest);
+    finishAnnDrag(true);
+  };
+  const onAnnPointerCancel = (e) => {
+    const d = annDragRef.current;
+    if (!d || d.pointerId !== e.pointerId) return;
+    finishAnnDrag(false);
   };
 
   // Typing in a comment box grows it downward to fit the text.
@@ -622,24 +1006,26 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
       taEl.style.height = 'auto';
       const need = taEl.scrollHeight;
       if (!ann.h) {
-        taEl.style.height = `${Math.min(need, 200)}px`;
-      } else if (need > ann.h) {
-        const topPx = (ann.y / 100) * (picRect?.height ?? 0);
-        const maxH = picRect ? Math.max(84, picRect.height - topPx) : 400;
-        nextH = Math.max(84, Math.min(need, maxH));
+        taEl.style.height = `${Math.min(need, 200 / lbZoomRef.current)}px`;
+      } else if (need * lbZoomRef.current > ann.h) {
+        // Stored h is displayed px (counter-scaled render); scrollHeight
+        // is overlay-local, so convert before comparing/storing.
+        const topPx = (ann.y / 100) * (picRectRef.current?.height ?? 0);
+        const maxH = picRectRef.current ? Math.max(84, picRectRef.current.height - topPx) : 400;
+        nextH = Math.max(84, Math.min(need * lbZoomRef.current, maxH));
         taEl.style.height = '';
       } else {
         taEl.style.height = '';
       }
     }
     persistAnnotations(annotations.map((a) => (a.id === id ? { ...a, text, ...(nextH != null ? { h: nextH } : {}) } : a)));
-  }, [annotations, persistAnnotations, picRect]);
+  }, [annotations, persistAnnotations]);
 
   // Grow a comment box to fit its text (up to 200px, then it scrolls).
   const autoGrowComment = (el) => {
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
+    el.style.height = `${Math.min(el.scrollHeight, 200 / lbZoomRef.current)}px`;
   };
 
   // Right-click a mark: select it and show its delete (×) button at its
@@ -699,7 +1085,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
     e.preventDefault();
     const boxEl = e.currentTarget.closest('[data-ann-type="comment"]');
     const origW = ann.w ?? 180;
-    const origH = ann.h ?? boxEl?.offsetHeight ?? 120;
+    const origH = ann.h ?? ((boxEl?.offsetHeight ?? 120) * lbZoomRef.current);
     resizeDragRef.current = {
       id: ann.id, pointerId: e.pointerId, dir,
       startX: e.clientX, startY: e.clientY,
@@ -709,9 +1095,12 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
   };
   const onResizePointerMove = (e) => {
     const d = resizeDragRef.current;
+    const picRect = picRectRef.current
+      ? { width: picRectRef.current.width / lbZoomRef.current, height: picRectRef.current.height / lbZoomRef.current }
+      : null;
     if (!d || d.pointerId !== e.pointerId || !picRect) return;
-    const dxPx = e.clientX - d.startX;
-    const dyPx = e.clientY - d.startY;
+    const dxPx = (e.clientX - d.startX) / lbZoomRef.current;
+    const dyPx = (e.clientY - d.startY) / lbZoomRef.current;
     const minW = 140, minH = 84;
     let w = d.origW, h = d.origH, x = d.origX, y = d.origY;
     if (d.dir.includes('e')) w = Math.max(minW, d.origW + dxPx);
@@ -751,30 +1140,165 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
     if (d.latest) persistAnnotations(d.latest);
   };
 
-  // The × button a right-clicked mark shows at its top-right corner
-  // (at a pencil stroke's topmost point). Black with a white ring so it
-  // reads on light and dark charts alike. positionStyle pins it for
-  // marks whose box is the whole overlay, like a pencil stroke.
-  const annDeleteBtn = (ann, positionClass, positionStyle) => (
-    annMenuId === ann.id ? (
-      <button
-        data-testid="ann-mark-delete"
-        aria-label="Delete this mark"
-        title="Delete this mark"
-        onPointerDown={(e) => e.stopPropagation()}
-        onClick={(e) => { e.stopPropagation(); deleteAnn(ann.id); }}
-        style={positionStyle}
-        className={`absolute z-10 pointer-events-auto flex h-5 w-5 items-center justify-center rounded-full bg-black text-white ring-1 ring-white shadow-md ${positionClass}`}
-      >
-        <span className="material-symbols-outlined text-[14px] leading-none">close</span>
-      </button>
-    ) : null
-  );
+
+  // Double-click-then-drag arming for trend lines / comment boxes
+  // (Chromium reports pointerdown detail as 0, so the count is read
+  // from mousedown): the second press arms a move that only starts
+  // once the pointer actually moves.
+  const trendMouseDown = (e, a) => {
+    e.stopPropagation();
+    if (annTool !== 'select' || e.button !== 0) return;
+    if (e.detail === 2) {
+      trendMoveRef.current = { id: a.id, startX: e.clientX, startY: e.clientY, origX1: a.x1, origY1: a.y1, origX2: a.x2, origY2: a.y2 };
+    }
+  };
+  const trendPointerMove = (e, a) => {
+    if (trendEndRef.current) return;
+    const m = trendMoveRef.current;
+    if (m && m.id === a.id && (e.buttons & 1)) {
+      if (Math.hypot(e.clientX - m.startX, e.clientY - m.startY) > 7) {
+        trendMoveRef.current = null;
+        beginAnnDrag(e, a, { startX: m.startX, startY: m.startY, origX1: m.origX1, origY1: m.origY1, origX2: m.origX2, origY2: m.origY2, moved: true });
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+        onAnnPointerMove(e);
+      }
+      return;
+    }
+    onAnnPointerMove(e);
+  };
+  const trendPointerUp = (e) => { trendMoveRef.current = null; onAnnPointerUp(e); };
+  const trendPointerCancel = (e) => { trendMoveRef.current = null; onAnnPointerCancel(e); };
+  const commentMouseDown = (e, a) => {
+    e.stopPropagation();
+    if (annTool !== 'select' || e.button !== 0) return;
+    if (e.detail === 2) {
+      dblDragRef.current = { id: a.id, startX: e.clientX, startY: e.clientY, origX: a.x, origY: a.y };
+    }
+  };
+  const commentPointerMove = (e, a) => {
+    const d = dblDragRef.current;
+    if (d && d.id === a.id && (e.buttons & 1)) {
+      if (Math.hypot(e.clientX - d.startX, e.clientY - d.startY) > 7) {
+        dblDragRef.current = null;
+        beginAnnDrag(e, a, { startX: d.startX, startY: d.startY, origX: d.origX, origY: d.origY, moved: true });
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+        onAnnPointerMove(e);
+      }
+      return;
+    }
+    onAnnPointerMove(e);
+  };
+  const commentPointerUp = (e) => { dblDragRef.current = null; onAnnPointerUp(e); };
+  const commentPointerCancel = (e) => { dblDragRef.current = null; onAnnPointerCancel(e); };
+  const commentPointerDown = (e, a) => {
+    // Bug 8: swallow only in select mode; with a draw tool armed let
+    // it bubble to the overlay so the mark is placed / stroke starts.
+    if (annTool === 'select') {
+      e.stopPropagation();
+      if (e.button === 0 && !e.target.closest('textarea')) onAnnPointerDown(e, a);
+    }
+  };
+  const trendBodyPointerDown = (e, a) => {
+    if (annTool !== 'select') return;
+    e.stopPropagation();
+    setSelectedAnnId(a.id);
+    setAnnMenuId(null);
+    setClearArmed(false);
+    // Capture so the double-click-drag's moves keep reaching this
+    // mark's container after the pointer leaves the thin line.
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+  };
+
+  /* Round 17 keyboard marks: focus selects; arrows move (Shift =
+     fine 0.1%, Alt = trendline second end / comment resize);
+     PageDown/PageUp and [ ] cycle; Enter edits a comment; Delete
+     removes and focus lands on the neighbouring mark. Moves
+     preview immediately and persist after 300ms idle (key repeat
+     must not write storage per press; unmount flushes). */
+  const focusMarkEl = (id) => {
+    requestAnimationFrame(() => {
+      lbContainerRef.current
+        ?.querySelector(`[data-testid="ann-mark"][data-ann-id="${CSS.escape(String(id))}"]`)
+        ?.focus();
+    });
+  };
+  const markFocus = (a) => {
+    setRovingAnnId(a.id);
+    setSelectedAnnId(a.id);
+    setClearArmed(false);
+  };
+  const markKeyDown = (e, a) => {
+    if (e.target !== e.currentTarget) return; // typing in comment
+    const idx = annotations.findIndex((m) => m.id === a.id);
+    const cycle = (dir) => {
+      const next = annotations[(idx + dir + annotations.length) % annotations.length];
+      if (next) { setRovingAnnId(next.id); setSelectedAnnId(next.id); focusMarkEl(next.id); }
+    };
+    if (e.key === 'PageDown' || e.key === ']') { e.preventDefault(); e.stopPropagation(); cycle(1); return; }
+    if (e.key === 'PageUp' || e.key === '[') { e.preventDefault(); e.stopPropagation(); cycle(-1); return; }
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault(); e.stopPropagation();
+      setSelectedAnnId(a.id);
+      if (a.type === 'comment') e.currentTarget.querySelector('textarea')?.focus();
+      return;
+    }
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      e.preventDefault(); e.stopPropagation();
+      const neighbour = annotations[idx + 1] ?? annotations[idx - 1] ?? null;
+      deleteAnn(a.id);
+      if (neighbour) { setRovingAnnId(neighbour.id); setSelectedAnnId(neighbour.id); focusMarkEl(neighbour.id); }
+      else lbContainerRef.current?.querySelector('[data-testid="lightbox-close-btn"]')?.focus();
+      return;
+    }
+    if (!e.key.startsWith('Arrow')) return;
+    e.preventDefault(); e.stopPropagation();
+    const step = e.shiftKey ? 0.1 : 1;
+    const dx = e.key === 'ArrowRight' ? step : e.key === 'ArrowLeft' ? -step : 0;
+    const dy = e.key === 'ArrowDown' ? step : e.key === 'ArrowUp' ? -step : 0;
+    const base = kbMovePendingRef.current ?? annotations;
+    const next = base.map((m) => (m.id === a.id
+      ? moveMark(m, dx, dy, { alt: e.altKey, altPx: e.shiftKey ? 1 : 10 })
+      : m));
+    kbMovePendingRef.current = next;
+    onAnnotationsPreview?.(next);
+    if (kbMoveTimerRef.current) clearTimeout(kbMoveTimerRef.current);
+    kbMoveTimerRef.current = setTimeout(() => {
+      kbMoveTimerRef.current = null;
+      const pending = kbMovePendingRef.current;
+      kbMovePendingRef.current = null;
+      if (pending) persistAnnotations(pending);
+    }, 300);
+  };
+
+  // Round 14 per-mark memo: one stable handler bundle for every mark.
+  // The delegates read the latest closures from a ref, so a mark
+  // re-renders only when ITS mark/selection/menu/tool/focus changes —
+  // not on every preview frame or pan commit.
+  const markHandlersRef = useRef({});
+  markHandlersRef.current = {
+    onAnnPointerDown, onAnnPointerMove, onAnnPointerUp, onAnnPointerCancel,
+    onAnnContextMenu, deleteAnn, startTrendEndDrag, onTrendEndPointerMove,
+    onTrendEndPointerUp, trendMouseDown, trendPointerMove, trendPointerUp,
+    trendPointerCancel, trendBodyPointerDown, commentMouseDown,
+    commentPointerMove, commentPointerUp, commentPointerCancel,
+    commentPointerDown, placeCursorInComment, updateAnnText,
+    autoGrowComment, startResize, onResizePointerMove, onResizePointerUp,
+    clearFocus: () => setFocusAnnId(null),
+    markFocus, markKeyDown,
+  };
+  const markHandlers = useMemo(() => {
+    const o = {};
+    for (const k of Object.keys(markHandlersRef.current)) {
+      o[k] = (...args) => markHandlersRef.current[k]?.(...args);
+    }
+    return o;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // One toolbar button: icon only, no text. Active tool inverts to white.
   const annToolBtn = (tool, label, content) => (
     <button
-      key={tool}
+      key={tool} tabIndex={annTool === tool ? 0 : -1}
       data-testid={`ann-tool-${tool}`}
       title={label}
       aria-label={label}
@@ -799,9 +1323,17 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
           className="fixed inset-0 z-50 bg-black/95 flex items-center justify-center animate-expand cursor-crosshair touch-none select-none"
           onClick={(e) => { if (e.target === e.currentTarget && !lbDragged.current) scheduleLbClose(); }}
           onMouseMove={(e) => {
-            if (hLineRef.current && vLineRef.current) {
-              hLineRef.current.style.top = `${e.clientY}px`;
-              vLineRef.current.style.left = `${e.clientX}px`;
+            // Round 14 crosshair: transform only, coalesced to one
+            // write per frame (was top/left layout writes per event
+            // on full-viewport mix-blend lines).
+            crosshairPosRef.current = { x: e.clientX, y: e.clientY };
+            if (!crosshairRafRef.current) {
+              crosshairRafRef.current = requestAnimationFrame(() => {
+                crosshairRafRef.current = 0;
+                const pos = crosshairPosRef.current;
+                if (hLineRef.current) hLineRef.current.style.transform = `translate3d(0, ${pos.y}px, 0)`;
+                if (vLineRef.current) vLineRef.current.style.transform = `translate3d(${pos.x}px, 0, 0)`;
+              });
             }
           }}
           onPointerDown={onLbPointerDown}
@@ -819,12 +1351,12 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
               || t?.dataset?.testid === 'ann-overlay';
             if (!onPicture) return;
             cancelLbClose();
-            if (lbZoomRef.current > 1) lbResetZoom(); else applyLbZoom(2);
+            if (lbZoomRef.current > 1) lbResetZoom(); else applyLbZoom(2, undefined, 1, true);
           }}
         >
           {/* Crosshair Lines */}
-          <div ref={hLineRef} className="pointer-events-none fixed left-0 right-0 border-t border-dashed border-white/70 z-40 mix-blend-difference" style={{ top: '-10px' }} />
-          <div ref={vLineRef} className="pointer-events-none fixed top-0 bottom-0 border-l border-dashed border-white/70 z-40 mix-blend-difference" style={{ left: '-10px' }} />
+          <div ref={hLineRef} className="lb-crosshair pointer-events-none fixed left-0 right-0 top-0 border-t border-dashed border-white/70 z-40 mix-blend-difference" style={{ transform: 'translate3d(0, -10px, 0)' }} />
+          <div ref={vLineRef} className="lb-crosshair pointer-events-none fixed top-0 bottom-0 left-0 border-l border-dashed border-white/70 z-40 mix-blend-difference" style={{ transform: 'translate3d(-10px, 0, 0)' }} />
 
           {showDownload && (
             <button
@@ -836,7 +1368,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
               aria-label="Download chart with markers"
               className="lb-glass-btn absolute top-4 right-16 flex items-center justify-center w-10 h-10 rounded-full transition-colors z-[60] cursor-default disabled:opacity-40"
             >
-              <span className="material-symbols-outlined">download</span>
+              <span aria-hidden="true" className="material-symbols-outlined">download</span>
             </button>
           )}
 
@@ -844,19 +1376,30 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
             onClick={onClose} aria-label="Close fullscreen chart" data-testid="lightbox-close-btn"
             className="lb-glass-btn absolute top-4 right-4 flex items-center justify-center w-10 h-10 rounded-full transition-colors z-[60] cursor-default"
           >
-            <span className="material-symbols-outlined">close</span>
+            <span aria-hidden="true" className="material-symbols-outlined">close</span>
           </button>
 
           {/* ── Annotation toolbar — icons only, floating on top of the zoomed chart ── */}
-          {picRect && (
+          {fitRect && (
             <div
+              role="toolbar" aria-label="Annotation tools"
               data-testid="ann-toolbar"
               className="lb-glass-panel absolute top-[6px] left-1/2 -translate-x-1/2 z-[70] flex flex-row items-center gap-1 rounded-full p-1.5"
               onClick={(e) => e.stopPropagation()}
               onPointerDown={(e) => e.stopPropagation()}
+              onKeyDown={(e) => {
+                // Round 17 toolbar roving: one Tab stop (the active
+                // tool), Left/Right walk the tools.
+                if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+                const btns = [...e.currentTarget.querySelectorAll('button:not([disabled])')];
+                const i = btns.indexOf(document.activeElement);
+                if (i < 0) return;
+                e.preventDefault();
+                btns[(i + (e.key === 'ArrowRight' ? 1 : -1) + btns.length) % btns.length]?.focus();
+              }}
             >
-              {annToolBtn('select', 'Select / move', <span className="material-symbols-outlined text-[20px]">near_me</span>)}
-              {annToolBtn('line', 'Horizontal line', <span className="material-symbols-outlined text-[20px]">horizontal_rule</span>)}
+              {annToolBtn('select', 'Select / move', <span aria-hidden="true" className="material-symbols-outlined text-[20px]">near_me</span>)}
+              {annToolBtn('line', 'Horizontal line', <span aria-hidden="true" className="material-symbols-outlined text-[20px]">horizontal_rule</span>)}
               {annToolBtn('trendline', 'Trend line — click twice to draw', <AnnTrendline size={20} />)}
               {annToolBtn('pencil', 'Pencil — draw freehand', <AnnPencil size={20} />)}
               <div className="h-6 border-l border-outline-variant/50" />
@@ -865,24 +1408,32 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
               {annToolBtn('arrow-red-up', 'Red up arrow — exit', <AnnArrow color="#ef4444" dir="up" size={20} />)}
               {annToolBtn('arrow-red-down', 'Red down arrow — exit', <AnnArrow color="#ef4444" dir="down" size={20} />)}
               {annToolBtn('arrow-yellow', 'Yellow marker arrow', <AnnArrow color="#eab308" dir="down" size={20} />)}
-              {annToolBtn('comment', 'Comment box', <span className="material-symbols-outlined text-[20px]">add_comment</span>)}
+              {annToolBtn('comment', 'Comment box', <span aria-hidden="true" className="material-symbols-outlined text-[20px]">add_comment</span>)}
               <div className="h-6 border-l border-outline-variant/50" />
-              <button data-testid="ann-delete" title="Delete selected mark" aria-label="Delete selected mark" disabled={!selectedAnnId} onClick={(e) => { e.stopPropagation(); deleteSelectedAnn(); }} className="lb-float-btn w-9 h-9 rounded-full flex items-center justify-center disabled:opacity-30 transition-colors">
-                <span className="material-symbols-outlined text-[20px]">delete</span>
+              <button tabIndex={-1} data-testid="ann-delete" title="Delete selected mark" aria-label="Delete selected mark" disabled={!selectedAnnId} onClick={(e) => { e.stopPropagation(); deleteSelectedAnn(); }} className="lb-float-btn w-9 h-9 rounded-full flex items-center justify-center disabled:opacity-30 transition-colors">
+                <span aria-hidden="true" className="material-symbols-outlined text-[20px]">delete</span>
               </button>
-              <button data-testid="ann-clear" title={clearArmed ? 'Tap again to clear all marks' : 'Clear all marks'} aria-label="Clear all marks" disabled={annotations.length === 0} onClick={(e) => { e.stopPropagation(); if (clearArmed) { annDragRef.current = null; resizeDragRef.current = null; trendEndRef.current = null; persistAnnotations([]); setSelectedAnnId(null); setAnnMenuId(null); setClearArmed(false); } else { setClearArmed(true); setTimeout(() => setClearArmed(false), 3000); } }} className={`lb-float-btn w-9 h-9 rounded-full flex items-center justify-center transition-colors disabled:opacity-30 ${clearArmed ? 'lb-glass-armed' : ''}`}>
-                <span className="material-symbols-outlined text-[20px]">delete_sweep</span>
+              <button tabIndex={-1} data-testid="ann-clear" aria-pressed={clearArmed} title={clearArmed ? 'Tap again to clear all marks' : 'Clear all marks'} aria-label="Clear all marks" disabled={annotations.length === 0} onClick={(e) => { e.stopPropagation(); if (clearArmed) { annDragRef.current = null; resizeDragRef.current = null; trendEndRef.current = null; persistAnnotations([]); setSelectedAnnId(null); setAnnMenuId(null); setClearArmed(false); } else { setClearArmed(true); setTimeout(() => setClearArmed(false), 3000); } }} className={`lb-float-btn w-9 h-9 rounded-full flex items-center justify-center transition-colors disabled:opacity-30 ${clearArmed ? 'lb-glass-armed' : ''}`}>
+                <span aria-hidden="true" className="material-symbols-outlined text-[20px]">delete_sweep</span>
               </button>
             </div>
           )}
-          {/* Full-res source, sized to FILL the viewport (not its natural
-              480px thumbnail size). w-full/h-full + object-contain scales
-              the image up to the viewport while preserving aspect ratio;
-              the old maxHeight/maxWidth-only sizing left a small image
-              centred at its natural size. While the full image is still
-              decoding, the thumbnail shows blurred as a placeholder.
-              Zoom/pan is a single GPU transform on this element — the
-              image is never re-decoded while zooming. */}
+          {/* Round 14 stage: picture + overlay in one box sized to
+              the fit rect; pan/zoom is ONE transform on this stage
+              (written via ref, see applyLbZoom) so marks stay glued
+              to the chart with no re-render and no re-layout. The
+              transform is deliberately NOT in the style prop — React
+              must never overwrite the gesture-written value. Before
+              the image decodes the stage fills the viewport and the
+              image object-contains as before. */}
+          <div
+            ref={stageRef}
+            data-testid="lightbox-stage"
+            className="absolute z-30"
+            style={fitRect
+              ? { left: fitRect.left, top: fitRect.top, width: fitRect.width, height: fitRect.height, transformOrigin: 'center center', willChange: 'transform' }
+              : { inset: 0, transformOrigin: 'center center' }}
+          >
           <img
             ref={lbImgRef}
             src={imgSrc}
@@ -892,16 +1443,15 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
             fetchPriority="high"
             draggable={false}
             onClick={(e) => e.stopPropagation()}
-            onLoad={() => setPicRect(computePicRect())}
-            style={{ transform: `translate(${lbPan.x}px, ${lbPan.y}px) scale(${lbZoom})`, transformOrigin: 'center center' }}
-            className={`relative z-30 pointer-events-none h-full w-full object-contain transition-opacity duration-200 ${imgBlurred ? 'opacity-60 blur-[2px]' : 'opacity-100'}`}
+            onLoad={updateFit}
+            className={`pointer-events-none h-full w-full object-contain transition-opacity duration-200 ${imgBlurred ? 'opacity-60 blur-[2px]' : 'opacity-100'}`}
           />
           {/* ── Annotation overlay — sized to the displayed picture so % coords track pan/zoom ── */}
-          {picRect && (
+          {fitRect && (
             <div
+              role="group" aria-label={annotations.length ? `Annotation marks, ${annotations.length}. Tab to a mark, arrow keys move it` : 'Annotation overlay'}
               data-testid="ann-overlay"
-              className="absolute z-40"
-              style={{ left: picRect.left, top: picRect.top, width: picRect.width, height: picRect.height }}
+              className="absolute inset-0 z-40"
               onPointerDown={(e) => {
                 if (annTool === 'pencil' && e.button === 0) {
                   // The pencil draws freehand: pointerdown starts the
@@ -943,257 +1493,26 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
                 if (annotations.length === 0) scheduleLbClose();
               }}
             >
-              {annotations.map((a) => {
-                const selected = a.id === selectedAnnId;
-                if (a.type === 'line') {
-                  return (
-                    <div key={a.id} data-testid="ann-mark" data-ann-type="line"
-                      className="absolute left-0 right-0 cursor-move touch-none"
-                      style={{ top: `${a.y}%`, height: 12, transform: 'translateY(-50%)' }}
-                      onPointerDown={(e) => { if (annTool === 'select') onAnnPointerDown(e, a); }}
-                      onContextMenu={(e) => onAnnContextMenu(e, a)}
-                      onPointerMove={onAnnPointerMove}
-                      onPointerUp={onAnnPointerUp}
-                    >
-                      <div className="absolute left-0 right-0 top-1/2 -translate-y-1/2 h-[6px] bg-white" style={{ boxShadow: '0 1px 4px rgba(0,0,0,0.65)' }}>
-                        <div className={`absolute left-0 right-0 top-1/2 -translate-y-1/2 ${selected ? 'h-[3px] bg-amber-400' : 'h-[2px] bg-black'}`} />
-                      </div>
-                      {selected && (
-                        <>
-                          <div className="absolute left-0 top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-2.5 bg-amber-400 rounded-sm" />
-                          <div className="absolute right-0 top-1/2 -translate-y-1/2 translate-x-1/2 w-2.5 h-2.5 bg-amber-400 rounded-sm" />
-                        </>
-                      )}
-                      {annDeleteBtn(a, 'right-2 -top-3')}
-                    </div>
-                  );
-                }
-                if (a.type === 'trendline') {
-                  // TradingView-style diagonal line: a blue segment with
-                  // a wide invisible hit line so it is easy to grab and
-                  // right-click. A plain click selects it (showing the
-                  // endpoint dots); double-click and drag moves the whole
-                  // line; dragging a dot stretches that end. The delete
-                  // (×) rides on the higher endpoint.
-                  const top = a.y1 <= a.y2 ? { x: a.x1, y: a.y1 } : { x: a.x2, y: a.y2 };
-                  const dot = (end, x, y) => (
-                    <div key={end}
-                      data-testid={`ann-trendline-dot-${end}`}
-                      className="pointer-events-auto absolute h-3.5 w-3.5 rounded-full bg-white border-2 border-[#2962ff] shadow cursor-grab touch-none"
-                      style={{ left: `${x}%`, top: `${y}%`, transform: 'translate(-50%, -50%)' }}
-                      onMouseDown={(e) => e.stopPropagation()}
-                      onPointerDown={(e) => startTrendEndDrag(e, a, end)}
-                      onPointerMove={onTrendEndPointerMove}
-                      onPointerUp={onTrendEndPointerUp}
-                      onPointerCancel={onTrendEndPointerUp}
-                    />
-                  );
-                  return (
-                    <div key={a.id} data-testid="ann-mark" data-ann-type="trendline"
-                      className="absolute inset-0 pointer-events-none"
-                      onMouseDown={(e) => {
-                        e.stopPropagation();
-                        if (annTool !== 'select' || e.button !== 0) return;
-                        if (e.detail === 2) {
-                          // Same double-click-then-drag as a comment box
-                          // (Chromium reports pointerdown detail as 0, so
-                          // the count is read from mousedown): the second
-                          // press arms a move that only starts once the
-                          // pointer actually moves.
-                          trendMoveRef.current = { id: a.id, startX: e.clientX, startY: e.clientY, origX1: a.x1, origY1: a.y1, origX2: a.x2, origY2: a.y2 };
-                        }
-                      }}
-                      onPointerMove={(e) => {
-                        if (trendEndRef.current) return;
-                        const m = trendMoveRef.current;
-                        if (m && m.id === a.id && (e.buttons & 1)) {
-                          if (Math.hypot(e.clientX - m.startX, e.clientY - m.startY) > 7) {
-                            // The double-click became a drag: move the line.
-                            trendMoveRef.current = null;
-                            annDragRef.current = { id: m.id, pointerId: e.pointerId, startX: m.startX, startY: m.startY, origX1: m.origX1, origY1: m.origY1, origX2: m.origX2, origY2: m.origY2, origPoints: null, moved: true, latest: null };
-                            e.currentTarget.setPointerCapture?.(e.pointerId);
-                            onAnnPointerMove(e);
-                          }
-                          return;
-                        }
-                        onAnnPointerMove(e);
-                      }}
-                      onPointerUp={(e) => { trendMoveRef.current = null; onAnnPointerUp(e); }}
-                      onPointerCancel={(e) => { trendMoveRef.current = null; onAnnPointerUp(e); }}
-                    >
-                      <svg className="absolute inset-0 h-full w-full" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-                        <line x1={a.x1} y1={a.y1} x2={a.x2} y2={a.y2} fill="none" stroke={selected ? '#fbbf24' : '#2962ff'} strokeWidth={selected ? 3 : 2.5} strokeLinecap="round" vectorEffect="non-scaling-stroke" style={{ pointerEvents: 'none', filter: 'drop-shadow(0 1px 3px rgba(0,0,0,0.65))' }} />
-                        <line x1={a.x1} y1={a.y1} x2={a.x2} y2={a.y2} fill="none" stroke="rgba(0,0,0,0)" strokeWidth="18" strokeLinecap="round" vectorEffect="non-scaling-stroke"
-                          style={{ pointerEvents: 'stroke', cursor: 'move' }}
-                          onPointerDown={(e) => {
-                            if (annTool !== 'select') return;
-                            e.stopPropagation();
-                            setSelectedAnnId(a.id);
-                            setAnnMenuId(null);
-                            setClearArmed(false);
-                            // Capture so the double-click-drag's moves keep
-                            // reaching this mark's container after the
-                            // pointer leaves the thin line — without it,
-                            // moves target the overlay and the move never
-                            // starts.
-                            e.currentTarget.setPointerCapture?.(e.pointerId);
-                          }}
-                          onContextMenu={(e) => onAnnContextMenu(e, a)}
-                        />
-                      </svg>
-                      {selected && (<>{dot('start', a.x1, a.y1)}{dot('end', a.x2, a.y2)}</>)}
-                      {annDeleteBtn(a, '', { left: `${top.x}%`, top: `${top.y}%`, transform: 'translate(-50%, -50%)' })}
-                    </div>
-                  );
-                }
-                if (a.type === 'comment') {
-                  return (
-                    <div key={a.id} data-testid="ann-mark" data-ann-type="comment"
-                      className="absolute rounded-full"
-                      style={{ left: `${a.x}%`, top: `${a.y}%`, width: a.w ?? 180, height: a.h ?? undefined }}
-                      onPointerDown={(e) => {
-                        // Bug 8: swallow the event only in select mode,
-                        // where the box itself handles the pointer
-                        // (drag-to-move, text editing). With a draw tool
-                        // armed, let it bubble to the overlay so the
-                        // mark is placed / the pencil stroke starts at
-                        // the click; the overlay preventDefaults, so the
-                        // textarea never steals focus for the tool.
-                        if (annTool === 'select') {
-                          e.stopPropagation();
-                          if (e.button === 0 && !e.target.closest('textarea')) onAnnPointerDown(e, a);
-                        }
-                      }}
-                      onMouseDown={(e) => {
-                        e.stopPropagation();
-                        if (annTool !== 'select' || e.button !== 0) return;
-                        if (e.detail === 2) {
-                          // Chromium reports pointerdown detail as 0, so the
-                          // click count is read from mousedown instead: the
-                          // second press of a double-click arms a move that
-                          // only starts once the pointer actually moves (see
-                          // onPointerMove); a still double-click places the
-                          // cursor instead (see onDoubleClick).
-                          dblDragRef.current = { id: a.id, startX: e.clientX, startY: e.clientY, origX: a.x, origY: a.y };
-                        }
-                      }}
-                      onPointerMove={(e) => {
-                        const d = dblDragRef.current;
-                        if (d && d.id === a.id && (e.buttons & 1)) {
-                          if (Math.hypot(e.clientX - d.startX, e.clientY - d.startY) > 7) {
-                            // The double-click became a drag: move the box.
-                            dblDragRef.current = null;
-                            annDragRef.current = { id: d.id, pointerId: e.pointerId, startX: d.startX, startY: d.startY, origX: d.origX, origY: d.origY, origPoints: null, moved: true, latest: null };
-                            e.currentTarget.setPointerCapture?.(e.pointerId);
-                            onAnnPointerMove(e);
-                          }
-                          return;
-                        }
-                        onAnnPointerMove(e);
-                      }}
-                      onPointerUp={(e) => {
-                        dblDragRef.current = null;
-                        onAnnPointerUp(e);
-                      }}
-                      onDoubleClick={(e) => {
-                        e.stopPropagation();
-                        e.preventDefault();
-                        if (annTool !== 'select') return;
-                        placeCursorInComment(e);
-                      }}
-                      onContextMenu={(e) => onAnnContextMenu(e, a)}
-                    >
-                      {/* LOW 43: grow signature is the full text + box
-                          size — text LENGTH alone went stale when a
-                          same-length edit changed the line count. */}
-                      <textarea
-                        data-testid="ann-comment-text"
-                        value={a.text ?? ''}
-                        rows={2}
-                        placeholder="Type a comment…"
-                        ref={(el) => { if (!el) return; const sig = `${a.h ?? ''}|${a.w ?? ''}|${typeof a.text === 'string' ? a.text : ''}`; if (el.__growSig !== sig) { el.__growSig = sig; if (a.h) el.style.height = ''; else autoGrowComment(el); } if (a.id === focusAnnId) { el.focus(); setFocusAnnId(null); } }}
-                        onChange={(e) => { updateAnnText(a.id, e.target.value, e.target); }}
-                        onClick={(e) => e.stopPropagation()}
-                        onKeyDown={(e) => { if (e.key === 'Escape') e.currentTarget.blur(); e.stopPropagation(); }}
-                        // One perimeter only, on the textarea's own border:
-                        // blue while typing or selected, white when unselected.
-                        // (The wrapper used to carry a second, white ring-2
-                        // that hung 6px below the box — the textarea sits on
-                        // the text baseline, so the wrapper is taller than
-                        // it — reading as a shadow box behind the blue one.
-                        // And the forms plugin's blue focus ring is killed
-                        // with focus:[box-shadow:none], so focus adds no
-                        // second outline either. The amber dotted border
-                        // stays for the right-click resize state.)
-                        className={`block w-full ${a.h ? 'h-full max-h-none min-h-0' : 'min-h-[48px] max-h-[200px]'} overflow-y-auto resize-none rounded-full bg-black/85 ${annMenuId === a.id ? 'border-2 border-dotted border-amber-400 focus:border-amber-400' : selected ? 'border border-[#2962ff] focus:border-[#2962ff]' : 'border border-white/40 focus:border-[#2962ff]'} focus:[box-shadow:none] p-2 text-[13px] font-bold text-white outline-none placeholder:text-white/40 placeholder:font-bold`}
-                      />
-                      {annDeleteBtn(a, 'right-3 top-0 -translate-y-1/2')}
-                      {annMenuId === a.id && (
-                        <div data-testid="ann-comment-resize" className="pointer-events-none absolute inset-0 z-20">
-                          {RESIZE_DIRS.map((dir) => (
-                            <button
-                              key={dir}
-                              data-testid={`ann-resize-${dir}`}
-                              aria-label={`Resize comment ${dir}`}
-                              onPointerDown={(e) => startResize(e, a, dir)}
-                              onPointerMove={onResizePointerMove}
-                              onPointerUp={onResizePointerUp}
-                              onPointerCancel={onResizePointerUp}
-                              className={`pointer-events-auto absolute h-3 w-3 rounded-[2px] bg-white border border-black shadow ${RESIZE_HANDLE_POS[dir]}`}
-                            />
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  );
-                }
-                if (a.type === 'pencil') {
-                  const top = pencilTopPoint(a.points);
-                  return (
-                    <div key={a.id} data-testid="ann-mark" data-ann-type="pencil"
-                      className="absolute inset-0 pointer-events-none"
-                    >
-                      <PencilStroke points={a.points} selected={selected} />
-                      {/* Wide invisible hit stroke so the line is easy to
-                          grab, right-click and drag — the visible stroke
-                          itself is only a few px wide. */}
-                      <svg className="absolute inset-0 h-full w-full" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-                        <polyline
-                          points={(Array.isArray(a.points) ? a.points : []).map(([x, y]) => `${x},${y}`).join(' ')}
-                          fill="none" stroke="rgba(0,0,0,0)" strokeWidth="18"
-                          strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke"
-                          style={{ pointerEvents: 'stroke', cursor: 'move' }}
-                          onPointerDown={(e) => { if (annTool === 'select') onAnnPointerDown(e, a); }}
-                          onContextMenu={(e) => onAnnContextMenu(e, a)}
-                          onPointerMove={onAnnPointerMove}
-                          onPointerUp={onAnnPointerUp}
-                        />
-                      </svg>
-                      {/* Scan fix #14: top is null for an empty-points
-                          stroke — no × button (nothing to delete at). */}
-                      {top && annDeleteBtn(a, '', { left: `${top[0]}%`, top: `${top[1]}%`, transform: 'translate(-50%, -50%)' })}
-                    </div>
-                  );
-                }
-                const style = ANN_ARROW_STYLE[a.type];
-                if (!style) return null;
-                const isUp = style.dir === 'up';
-                return (
-                  <div key={a.id} data-testid="ann-mark" data-ann-type={a.type}
-                    className={`absolute cursor-move touch-none ${selected ? 'outline outline-2 outline-white rounded-sm' : ''}`}
-                    style={{ left: `${a.x}%`, top: `${a.y}%`, transform: isUp ? 'translate(-50%, 0)' : 'translate(-50%, -100%)', filter: 'drop-shadow(0 1px 3px rgba(0,0,0,0.7))' }}
-                    onPointerDown={(e) => { if (annTool === 'select') onAnnPointerDown(e, a); }}
-                    onContextMenu={(e) => onAnnContextMenu(e, a)}
-                    onPointerMove={onAnnPointerMove}
-                    onPointerUp={onAnnPointerUp}
-                  >
-                    <AnnArrow color={style.color} dir={style.dir} size={26} />
-                    {annDeleteBtn(a, 'right-0 top-0 translate-x-1/2 -translate-y-1/2')}
-                  </div>
-                );
-              })}
+              {annotations.map((a, i) => (
+                <AnnMark
+                  key={a.id}
+                  a={a}
+                  selected={a.id === selectedAnnId}
+                  menuOpen={annMenuId === a.id}
+                  annTool={annTool}
+                  focus={focusAnnId === a.id}
+                  tabIndex={(rovingAnnId && annotations.some((m) => m.id === rovingAnnId) ? rovingAnnId : annotations[0]?.id) === a.id ? 0 : -1}
+                  label={markLabel(a, i, annotations.length)}
+                  h={markHandlers}
+                />
+              ))}
               {/* The stroke being drawn right now (live preview). */}
-              {pencilDraft && <PencilStroke points={pencilDraft} selected={false} />}
+              {pencilDrawing && (
+                <svg className="pointer-events-none absolute inset-0 h-full w-full" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+                  <polyline ref={(el) => { draftLineRefs.current[0] = el; if (el && pencilDrawRef.current) el.setAttribute('points', pencilDrawRef.current.str); }} fill="none" stroke="#ffffff" strokeWidth="8" strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+                  <polyline ref={(el) => { draftLineRefs.current[1] = el; if (el && pencilDrawRef.current) el.setAttribute('points', pencilDrawRef.current.str); }} fill="none" stroke="#000000" strokeWidth="4.5" strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+                </svg>
+              )}
               {/* The trend line being drawn right now: a dashed preview
                   from the pinned first point to the cursor, with a dot
                   on the pinned point. */}
@@ -1202,16 +1521,17 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
                   <svg data-testid="ann-trendline-draft" className="pointer-events-none absolute inset-0 h-full w-full" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
                     <line x1={trendDraft.x1} y1={trendDraft.y1} x2={trendDraft.x2} y2={trendDraft.y2} fill="none" stroke="#2962ff" strokeWidth="2.5" strokeDasharray="6 4" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
                   </svg>
-                  <div className="pointer-events-none absolute h-3 w-3 rounded-full bg-white border-2 border-[#2962ff]" style={{ left: `${trendDraft.x1}%`, top: `${trendDraft.y1}%`, transform: 'translate(-50%, -50%)' }} />
+                  <div className="pointer-events-none absolute rounded-full bg-white border-[#2962ff]" style={{ left: `${trendDraft.x1}%`, top: `${trendDraft.y1}%`, transform: 'translate(-50%, -50%)', width: 'calc(12px * var(--lb-inv, 1))', height: 'calc(12px * var(--lb-inv, 1))', borderWidth: 'calc(2px * var(--lb-inv, 1))' }} />
                 </>
               )}
             </div>
           )}
+          </div>
           {/* Zoom controls */}
           <div className="lb-glass-panel absolute bottom-4 left-1/2 -translate-x-1/2 z-[60] flex items-center gap-1 rounded-full px-2 py-1" data-testid="lightbox-zoom-controls">
-            <button onClick={(e) => { e.stopPropagation(); applyLbZoom(lbZoomRef.current / 1.25); }} data-testid="lightbox-zoom-out" aria-label="Zoom out" className="lb-glass-btn w-8 h-8 rounded-full flex items-center justify-center"><span className="material-symbols-outlined text-[18px]">zoom_out</span></button>
-            <button onClick={(e) => { e.stopPropagation(); lbResetZoom(); }} data-testid="lightbox-zoom-fit" aria-label="Fit to screen" className="lb-glass-btn px-2 h-8 rounded-full text-[12px] font-label-md"><span data-testid="lightbox-zoom-label">{Math.round(lbZoom * 100)}%</span></button>
-            <button onClick={(e) => { e.stopPropagation(); applyLbZoom(lbZoomRef.current * 1.25); }} data-testid="lightbox-zoom-in" aria-label="Zoom in" className="lb-glass-btn w-8 h-8 rounded-full flex items-center justify-center"><span className="material-symbols-outlined text-[18px]">zoom_in</span></button>
+            <button onClick={(e) => { e.stopPropagation(); applyLbZoom(lbZoomRef.current / 1.25, undefined, 1, true); }} data-testid="lightbox-zoom-out" aria-label="Zoom out" className="lb-glass-btn w-8 h-8 rounded-full flex items-center justify-center"><span aria-hidden="true" className="material-symbols-outlined text-[18px]">zoom_out</span></button>
+            <button onClick={(e) => { e.stopPropagation(); lbResetZoom(); }} data-testid="lightbox-zoom-fit" aria-label="Fit to screen" className="lb-glass-btn px-2 h-8 rounded-full text-[12px] font-label-md"><span ref={zoomLabelRef} aria-live="polite" data-testid="lightbox-zoom-label">{Math.round(lbZoom * 100)}%</span></button>
+            <button onClick={(e) => { e.stopPropagation(); applyLbZoom(lbZoomRef.current * 1.25, undefined, 1, true); }} data-testid="lightbox-zoom-in" aria-label="Zoom in" className="lb-glass-btn w-8 h-8 rounded-full flex items-center justify-center"><span aria-hidden="true" className="material-symbols-outlined text-[18px]">zoom_in</span></button>
             <button onClick={(e) => { e.stopPropagation(); lbZoomToOneToOne(); }} data-testid="lightbox-zoom-1-1" aria-label="Show at 1:1 pixels" title="1:1 pixels" className="lb-glass-btn px-2 h-8 rounded-full text-[12px] font-label-md">1:1</button>
           </div>
         </div>

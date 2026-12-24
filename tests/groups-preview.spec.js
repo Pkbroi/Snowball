@@ -7,7 +7,7 @@ import { makeChartPng } from './helpers/chart-png.js';
 // ~/workspace/your_files/ for the user to approve before any push.
 test.use({ viewport: { width: 1700, height: 950 } });
 
-const OUT = '/home/hatch/workspace/your_files';
+import { OUT } from './helpers/screenshots.js';
 
 async function weekIdsOnPage(page) {
   return page.locator('[data-testid^="week-row-"]').evaluateAll(
@@ -133,7 +133,7 @@ test.describe('Chart groups preview', () => {
   test('in All years, the search runs across years', async ({ page }) => {
     test.setTimeout(180000);
     await seed(page);
-    const view = await selectAllYears(page);
+    await selectAllYears(page);
     await page.getByTestId('search-input').fill('tag=(gapup+loss)');
     // Same as the single-year grid: matching week rows stay, matching
     // cells get the blue perimeter (3 days across the two years).

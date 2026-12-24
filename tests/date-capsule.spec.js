@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import './helpers/screenshots.js';
 import { makeChartPng } from './helpers/chart-png.js';
 test.use({ viewport: { width: 1700, height: 950 } });
 test('date capsule shows only on dated cells', async ({ page }) => {
@@ -24,5 +25,5 @@ test('date capsule shows only on dated cells', async ({ page }) => {
   await expect(caps).toHaveCount(10);
   await expect(caps.first()).toHaveText('Dec 1');
   await expect(caps.nth(1)).toHaveText('Dec 2');
-  await page.screenshot({ path: '/home/hatch/workspace/your_files/date-capsule-after.png' });
+  await page.screenshot({ path: `test-results/screenshots/date-capsule-after.png` });
 });

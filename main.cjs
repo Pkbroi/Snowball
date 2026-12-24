@@ -1,82 +1,187 @@
-const { app, BrowserWindow, dialog, powerSaveBlocker, shell } = require('electron');
+const { app, BrowserWindow, dialog, Menu, powerSaveBlocker, screen, session, shell } = require('electron');
 const fs = require('fs');
 const path = require('path');
+const {
+  MIN_WIDTH, MIN_HEIGHT, isAppUrl, externalHttpsUrl, menuTemplate,
+  isBlockedShortcut, resolveWindowState, crashDecision,
+} = require('./main-helpers.cjs');
 
 const isDev = !app.isPackaged;
+// Round 16 test hook (dev only): SNOWBALL_LOAD_DIST=1 loads the built
+// dist/ over file:// with packaged menu/shortcut/nav behaviour, so
+// the launch spec can verify the packaged CSP + shell without
+// building an exe. Plain Chromium cannot load file:// module
+// scripts (CORS); Electron can (file-protocol privileges).
+const loadDist = isDev && process.env.SNOWBALL_LOAD_DIST === '1';
+const packagedLike = !isDev || loadDist;
 
 if (isDev) {
-  app.setPath('userData', path.join(app.getPath('appData'), 'trading-journal-dev-v2'));
+  // Test/dev override (round 16 launch spec): isolated userData per
+  // run so window-state persistence can be exercised without touching
+  // the real dev profile. Packaged builds ignore it.
+  const override = process.env.SNOWBALL_USER_DATA;
+  app.setPath('userData', override
+    ? path.resolve(override)
+    : path.join(app.getPath('appData'), 'trading-journal-dev-v2'));
 }
 
-// ── Windows GPU & rendering flags (safe subset) ────────────────────────────
-app.commandLine.appendSwitch('disable-frame-rate-limit');
-app.commandLine.appendSwitch('enable-gpu-rasterization');
-app.commandLine.appendSwitch('enable-zero-copy');
-app.commandLine.appendSwitch('ignore-gpu-blocklist');
+// ── GPU crash loop guard (round 16) ─────────────────────────────────────
+// After a repeat GPU crash inside 10 minutes the user is offered a
+// restart with hardware acceleration off; that choice is a flag file
+// read here, before ready (the only point disableHardwareAcceleration
+// works).
+const userDataFile = (name) => path.join(app.getPath('userData'), name);
+const gpuOffFlag = () => userDataFile('disable-gpu.flag');
+let gpuDisabled = false;
+try { gpuDisabled = fs.existsSync(gpuOffFlag()); } catch { /* fresh profile */ }
+if (gpuDisabled) {
+  app.disableHardwareAcceleration();
+} else {
+  // ── Windows GPU & rendering flags (safe subset) ──────────────────────
+  app.commandLine.appendSwitch('disable-frame-rate-limit');
+  app.commandLine.appendSwitch('enable-gpu-rasterization');
+  app.commandLine.appendSwitch('enable-zero-copy');
+  app.commandLine.appendSwitch('ignore-gpu-blocklist');
+}
+
+function readJsonFile(file) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+}
+function writeJsonFile(file, value) {
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(value));
+    fs.renameSync(tmp, file);
+  } catch { /* state persistence is best-effort, never fatal */ }
+}
+
+function noteCrash(kind) {
+  const file = userDataFile('crash-record.json');
+  const decision = crashDecision(readJsonFile(file), Date.now());
+  writeJsonFile(file, { kind, count: decision.count, at: decision.at });
+  return decision;
+}
+function clearCrashRecord() {
+  try { fs.unlinkSync(userDataFile('crash-record.json')); } catch { /* none */ }
+}
+
+/* Permission deny-all (round 16): the journal needs no camera, mic,
+   geolocation, notifications, MIDI, USB/serial/HID or display
+   capture — anything asking is stored content or a bug. */
+function denyAllPermissions() {
+  const ses = session.defaultSession;
+  ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+  ses.setPermissionCheckHandler(() => false);
+  if (typeof ses.setDevicePermissionHandler === 'function') {
+    ses.setDevicePermissionHandler(() => false);
+  }
+  if (typeof ses.setDisplayMediaRequestHandler === 'function') {
+    ses.setDisplayMediaRequestHandler((_request, callback) => callback({}));
+  }
+}
+
+/* Download feedback (round 16): keep Electron's Save As dialog, but
+   report the outcome through the preload bridge so Settings can show
+   the saved path and blob URLs revoke on done, not on a timer. */
+function wireDownloadFeedback() {
+  session.defaultSession.on('will-download', (_event, item, webContents) => {
+    item.once('done', (_e, state) => {
+      if (webContents.isDestroyed()) return;
+      webContents.send('snowball:download-done', {
+        filename: item.getFilename(),
+        path: state === 'completed' ? item.getSavePath() : '',
+        state,
+      });
+    });
+  });
+}
 
 function createWindow() {
+  // Window state (round 16): size/position/maximized survive restart,
+  // validated against the displays that exist NOW.
+  const stateFile = userDataFile('window-state.json');
+  const state = resolveWindowState(readJsonFile(stateFile), screen.getAllDisplays());
   const mainWindow = new BrowserWindow({
-    width: 1280,
-    height: 800,
-    minWidth: 1024,
-    minHeight: 768,
+    x: state.x,
+    y: state.y,
+    width: state.width,
+    height: state.height,
+    minWidth: MIN_WIDTH,
+    minHeight: MIN_HEIGHT,
     icon: path.join(__dirname, 'dist', 'icon.png'),
     backgroundColor: '#000000',
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
+      // Explicit sandbox (round 16); preload exposes only the
+      // download-done subscription (preload.cjs).
+      sandbox: true,
       webSecurity: true,
+      allowRunningInsecureContent: false,
+      preload: path.join(__dirname, 'preload.cjs'),
     },
     autoHideMenuBar: true,
   });
+  if (state.maximized) mainWindow.maximize();
 
-  // No title text in the title bar: the window keeps its min/max/close
-  // buttons, but the left side of the title bar stays empty. The page
-  // title ("Snowball — Trading Journal") would otherwise overwrite the
-  // empty title on load, so block that update.
+  let saveTimer = null;
+  const saveWindowState = () => {
+    if (mainWindow.isDestroyed()) return;
+    const bounds = mainWindow.isMaximized() ? mainWindow.getNormalBounds() : mainWindow.getBounds();
+    writeJsonFile(stateFile, { ...bounds, maximized: mainWindow.isMaximized() });
+  };
+  const queueSaveWindowState = () => {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(saveWindowState, 500);
+  };
+  mainWindow.on('resize', queueSaveWindowState);
+  mainWindow.on('move', queueSaveWindowState);
+  mainWindow.on('maximize', queueSaveWindowState);
+  mainWindow.on('unmaximize', queueSaveWindowState);
+  mainWindow.on('close', () => { clearTimeout(saveTimer); saveWindowState(); });
+
+  const cleanRunTimer = setTimeout(clearCrashRecord, 60000);
+  mainWindow.on('closed', () => clearTimeout(cleanRunTimer));
+
+  // No title text in the title bar (buttons stay, left side empty);
+  // block the page title overwriting the empty title on load.
   mainWindow.setTitle('');
   mainWindow.webContents.on('page-title-updated', (event) => {
     event.preventDefault();
   });
 
-  // Navigation guard (stability round 4): notes are rich text and can
-  // hold links — clicking one must never navigate the app window away
-  // (no back button, journal gone until restart). External links open
-  // in the system browser; in-app navigation stays on the app itself.
-  // Round 8 (MED 24): exact path match. The old suffix check accepted
-  // ANY */dist/index.html on disk — a notes link to some other local
-  // file ending in dist/index.html would navigate the app window to
-  // it. Only this install's own dist/index.html is the app.
-  const appIndexPath = path.join(__dirname, 'dist', 'index.html');
-  const isAppUrl = (url) => {
-    try {
-      const u = new URL(url);
-      if (isDev) return u.origin === 'http://localhost:5173';
-      if (u.protocol !== 'file:') return false;
-      let p = decodeURIComponent(u.pathname);
-      // Windows file URLs carry a leading slash before the drive
-      // letter (/C:/...) and forward slashes throughout.
-      if (/^\/[a-zA-Z]:\//.test(p)) p = p.slice(1);
-      const norm = (s) => {
-        const t = s.replace(/\\/g, '/').replace(/\/+$/, '');
-        return process.platform === 'win32' || process.platform === 'darwin' ? t.toLowerCase() : t;
-      };
-      return norm(p) === norm(appIndexPath);
-    } catch { return false; }
-  };
-  mainWindow.webContents.on('will-navigate', (event, url) => {
-    if (isAppUrl(url)) return;
-    event.preventDefault();
-    if (/^https?:\/\//.test(url)) shell.openExternal(url);
-  });
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\//.test(url)) shell.openExternal(url);
-    return { action: 'deny' };
+  // Page zoom locked (round 16): pinch/Ctrl+wheel reach the app's own
+  // grid zoom, not Chromium page zoom.
+  mainWindow.webContents.setVisualZoomLevelLimits(1, 1).catch(() => {});
+
+  // Reload/devtools chords do nothing packaged (edit-only menu removed
+  // their accelerators; this is the second wall). Ctrl+=/-/N pass.
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    if (isBlockedShortcut(input, !packagedLike)) event.preventDefault();
   });
 
-  // Prevent display sleep while journal is open — but not while it
-  // is minimised/hidden (LOW 45): a minimised journal must not keep
-  // the display awake all night.
+  // Navigation guard (round 4): notes links must never navigate the
+  // app window away. Round 8: exact dist/index.html path match only.
+  // Round 16: external opens are parsed URLs, https only, no embedded
+  // credentials (http:/mailto:/file:/javascript: dropped).
+  const appIndexPath = path.join(__dirname, 'dist', 'index.html');
+  const guardNavigation = (event, url) => {
+    if (isAppUrl(url, { isDev: !packagedLike, appIndexPath })) return;
+    event.preventDefault();
+    const external = externalHttpsUrl(url);
+    if (external) shell.openExternal(external);
+  };
+  mainWindow.webContents.on('will-navigate', guardNavigation);
+  mainWindow.webContents.on('will-redirect', guardNavigation);
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    const external = externalHttpsUrl(url);
+    if (external) shell.openExternal(external);
+    return { action: 'deny' };
+  });
+  mainWindow.webContents.on('will-attach-webview', (event) => event.preventDefault());
+
+  // Prevent display sleep while open, not while minimised/hidden.
   let blocker = null;
   const startBlocker = () => {
     if (blocker == null || !powerSaveBlocker.isStarted(blocker)) {
@@ -94,19 +199,22 @@ function createWindow() {
   mainWindow.on('show', startBlocker);
   mainWindow.on('closed', stopBlocker);
 
-  // LOW 41: a crashed renderer used to leave a dead black window with
-  // no way back but killing the app. Offer a reload (the journal data
-  // is in IndexedDB, so a reload loses nothing already saved).
+  // LOW 41: crashed renderer offers Reload (data is in IndexedDB).
+  // Round 16 loop guard: repeat crashes default to Close.
   mainWindow.webContents.on('render-process-gone', (_e, details) => {
     if (details?.reason === 'clean-exit') return;
     console.error(`Renderer process gone (${details?.reason ?? 'unknown'})`);
     if (mainWindow.isDestroyed()) return;
+    const decision = noteCrash('renderer');
+    const looping = decision.count >= 3;
     dialog.showMessageBox(mainWindow, {
       type: 'error',
       title: 'Snowball crashed',
-      message: 'The Snowball window crashed. Your saved journal data is safe.',
+      message: looping
+        ? 'The Snowball window keeps crashing. Your saved journal data is safe. Please close and reopen the app.'
+        : 'The Snowball window crashed. Your saved journal data is safe.',
       buttons: ['Reload', 'Close'],
-      defaultId: 0,
+      defaultId: looping ? 1 : 0,
       cancelId: 1,
     }).then(({ response }) => {
       if (mainWindow.isDestroyed()) return;
@@ -115,15 +223,12 @@ function createWindow() {
     }).catch(() => {});
   });
 
-  if (isDev) {
+  if (isDev && !loadDist) {
     mainWindow.loadURL('http://localhost:5173');
-    mainWindow.webContents.openDevTools();
+    if (!process.env.SNOWBALL_USER_DATA) mainWindow.webContents.openDevTools();
   } else {
     // NEVER show a bare black window again: the v2 exe shipped without
-    // dist/ (the build output had been deleted before electron-builder
-    // ran, and electron-builder does not run the Vite build itself), so
-    // loadFile silently failed and the app sat on a black screen with no
-    // error anywhere. If the renderer is missing, say so plainly.
+    // dist/ and loadFile silently failed. Say so plainly instead.
     const indexPath = path.join(__dirname, 'dist', 'index.html');
     if (!fs.existsSync(indexPath)) {
       const msg = `Snowball could not start: the app files are missing from this install (dist/index.html not found at ${indexPath}). Please reinstall the app.`;
@@ -133,11 +238,7 @@ function createWindow() {
       return;
     }
     mainWindow.loadFile(indexPath);
-    // Same safety net for any later load failure (corrupt install, etc.)
-    // LOW 41: only a MAIN-frame failure is fatal. A subframe failure or
-    // an aborted load (ERR_ABORTED, -3 — e.g. a navigation the guard
-    // above stopped) used to pop the "failed to start" dialog over a
-    // perfectly working journal.
+    // Only a MAIN-frame failure is fatal (not subframe / ERR_ABORTED).
     mainWindow.webContents.on('did-fail-load', (_e, code, desc, _url, isMainFrame) => {
       if (!isMainFrame || code === -3) return;
       console.error(`Failed to load app (${code}): ${desc}`);
@@ -146,10 +247,41 @@ function createWindow() {
   }
 }
 
-// Single instance: launching the exe again must focus the running
-// window, not open a second process on the same database — two
-// renderers hold separate in-memory caches and debounced saves, so
-// edits in one could be overwritten by a stale save from the other.
+/* GPU crash (round 16): first crash offers a restart; a repeat offers
+   restarting with hardware acceleration disabled (persisted flag). */
+app.on('child-process-gone', (_e, details) => {
+  if (details?.type !== 'GPU' || details?.reason === 'clean-exit') return;
+  console.error(`GPU process gone (${details?.reason ?? 'unknown'})`);
+  const win = BrowserWindow.getAllWindows()[0];
+  if (!win || win.isDestroyed()) return;
+  const decision = noteCrash('gpu');
+  const suggestOff = decision.suggestDisableGpu && !gpuDisabled;
+  dialog.showMessageBox(win, {
+    type: 'error',
+    title: 'Graphics crashed',
+    message: suggestOff
+      ? 'The graphics process keeps crashing, which is usually a display-driver problem. Restarting without GPU acceleration should stop it. Your saved journal data is safe.'
+      : 'The graphics process crashed. Your saved journal data is safe. Restart Snowball if the window looks wrong.',
+    buttons: suggestOff
+      ? ['Restart without GPU acceleration', 'Continue']
+      : ['Restart Snowball', 'Continue'],
+    defaultId: 0,
+    cancelId: 1,
+  }).then(({ response }) => {
+    if (response !== 0) return;
+    if (suggestOff) {
+      try {
+        fs.mkdirSync(app.getPath('userData'), { recursive: true });
+        fs.writeFileSync(gpuOffFlag(), 'disabled after repeated GPU crashes\n');
+      } catch { /* relaunch still helps */ }
+    }
+    app.relaunch();
+    app.quit();
+  }).catch(() => {});
+});
+
+// Single instance: focus the running window, never a second process
+// on the same database (separate caches/debounced saves would clash).
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
@@ -163,6 +295,11 @@ if (!app.requestSingleInstanceLock()) {
 }
 
 app.whenReady().then(() => {
+  // Edit-roles-only menu (round 16): no reload/zoom/devtools
+  // accelerators fighting the app's own zoom.
+  Menu.setApplicationMenu(Menu.buildFromTemplate(menuTemplate(!packagedLike)));
+  denyAllPermissions();
+  wireDownloadFeedback();
   if (BrowserWindow.getAllWindows().length === 0 && app.hasSingleInstanceLock()) createWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();

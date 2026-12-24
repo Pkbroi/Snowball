@@ -19,7 +19,7 @@
 let kbEpoch = 0;
 
 export function handleKbNav(e, { enterAction = 'dblclick' } = {}) {
-  const keys = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', 'Enter'];
+  const keys = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', 'Enter', ' '];
   if (!keys.includes(e.key) || e.ctrlKey || e.metaKey || e.altKey) return false;
   const t = e.target;
   if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return false;
@@ -29,9 +29,14 @@ export function handleKbNav(e, { enterAction = 'dblclick' } = {}) {
   e.preventDefault();
   // Every handled press supersedes any retry still in flight.
   const epoch = ++kbEpoch;
-  if (e.key === 'Enter') {
-    if (enterAction === 'dblclick') sessionStorage.setItem('sb_kb_focus', current.dataset.testid || '');
-    current.dispatchEvent(new MouseEvent(enterAction, { bubbles: true }));
+  if (e.key === 'Enter' || e.key === ' ') {
+    // Round 17: Enter/Space is the keyboard alternative to the
+    // double-click that opens a cell. A cell can override the
+    // dispatched event (event-grid picture cells open fullscreen
+    // on Enter, text/empty cells start editing on click).
+    const action = current.dataset.kbEnter || enterAction;
+    if (action === 'dblclick') sessionStorage.setItem('sb_kb_focus', current.dataset.testid || '');
+    current.dispatchEvent(new MouseEvent(action, { bubbles: true }));
     return true;
   }
   const scope = current.closest('[data-kb-scope]') || document;
@@ -74,7 +79,72 @@ export function handleKbNav(e, { enterAction = 'dblclick' } = {}) {
   return moveToRow(target, nearestCols(col, totalCols), dir, ctx);
 }
 
-function focusCell(cell) { cell.focus(); cell.scrollIntoView({ block: 'nearest' }); }
+function focusCell(cell) {
+  setRovingCell(cell);
+  cell.focus();
+  cell.scrollIntoView({ block: 'nearest' });
+}
+
+/* Round 17 roving tabindex for grids: one Tab stop per grid, arrows
+   move inside it (the old every-cell tabIndex=0 made Tab walk the
+   whole mounted window). React renders cells tabIndex=0 and never
+   rewrites the attribute while the prop is unchanged, so the roving
+   state is kept in the DOM: the roving cell carries data-kb-roving
+   and tabIndex 0, every other mounted cell is demoted to -1.
+   Virtualised lists mount fresh cells (tabIndex 0) as they scroll,
+   so a coalesced MutationObserver re-demotes newcomers and, if the
+   roving cell unmounted, promotes the first mounted cell so Tab can
+   always re-enter the grid. */
+function setRovingCell(cell) {
+  const scope = cell.closest('[data-kb-scope]') || document;
+  for (const el of scope.querySelectorAll('[data-kb-cell]')) {
+    if (el === cell) { el.tabIndex = 0; el.dataset.kbRoving = '1'; }
+    else { el.tabIndex = -1; delete el.dataset.kbRoving; }
+  }
+}
+
+let rovingInstalled = false;
+export function installRovingGrids() {
+  if (rovingInstalled || typeof document === 'undefined') return;
+  rovingInstalled = true;
+  document.addEventListener('focusin', (e) => {
+    const cell = e.target?.closest?.('[data-kb-cell]');
+    if (cell) setRovingCell(cell);
+  });
+  let queued = false;
+  const reconcile = () => {
+    queued = false;
+    for (const scope of document.querySelectorAll('[data-kb-scope]')) {
+      const cells = scope.querySelectorAll('[data-kb-cell]');
+      if (!cells.length) continue;
+      const roving = scope.querySelector('[data-kb-cell][data-kb-roving]');
+      if (roving) {
+        for (const el of cells) if (el !== roving && el.tabIndex !== -1) el.tabIndex = -1;
+      } else if (!scope.querySelector('[data-kb-cell][tabindex="0"]')) {
+        cells[0].tabIndex = 0;
+        cells[0].dataset.kbRoving = '1';
+      } else {
+        // First entry (nothing roving yet): keep the first tabbable
+        // cell as the grid's Tab stop, demote the rest.
+        let kept = false;
+        for (const el of cells) {
+          if (!kept && el.tabIndex === 0) { kept = true; el.dataset.kbRoving = '1'; }
+          else el.tabIndex = -1;
+        }
+      }
+    }
+  };
+  const schedule = window.requestAnimationFrame
+    ? window.requestAnimationFrame.bind(window)
+    : (cb) => setTimeout(cb, 0);
+  const queue = () => {
+    if (queued) return;
+    queued = true;
+    schedule(reconcile);
+  };
+  new MutationObserver(queue).observe(document.body, { childList: true, subtree: true });
+  queue();
+}
 
 // Column preference for vertical moves: same weekday first, then
 // nearest present cell either side.

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { getTags, setTags, initStorage, formatDatabase } from './storage';
+import { getTags, setTags, initStorage } from './storage';
 import { clear } from 'idb-keyval';
 
 describe('Storage utility (Tags)', () => {

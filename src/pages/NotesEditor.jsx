@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import ReactQuill, { Quill } from 'react-quill-new';
 import 'react-quill-new/dist/quill.snow.css';
+import { sanitizeRichTextHtml, richTextClipboardMatchers } from '../data/sanitizeHtml.js';
 
 /* ─── Notes editor (lazy) ────────────────────────────────────────────────
    The Quill bundle (~200KB) is loaded only when the notes section is
@@ -161,7 +162,7 @@ function ImageResizeHandler({ quillRef }) {
         cursor:pointer; pointer-events:all; z-index:10000;
         box-shadow:0 1px 4px rgba(0,0,0,.6); padding:0;
       `;
-      delBtn.innerHTML = '<span class="material-symbols-outlined" style="font-size:14px;line-height:1">close</span>';
+      delBtn.innerHTML = '<span aria-hidden="true" class="material-symbols-outlined" style="font-size:14px;line-height:1">close</span>';
       delBtn.addEventListener('mousedown', (e) => { e.preventDefault(); e.stopPropagation(); });
       delBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); deleteActiveImg(); });
       overlay.appendChild(delBtn);
@@ -311,6 +312,15 @@ function ImageResizeHandler({ quillRef }) {
    handler and the section's paste fallback read it); `autoFocus` focuses
    the editor on mount when the user clicked the placeholder to open it,
    so the click that mounts the editor also puts the cursor inside. */
+/* Module-level constant (round 16): react-quill deep-compares the
+   modules prop and recreates the editor when it changes — a fresh
+   object carrying matcher FUNCTIONS every render is never deep-equal,
+   so the editor remounted per parent render and paste/typing broke. */
+const NOTES_MODULES = {
+  toolbar: false,
+  clipboard: { matchers: richTextClipboardMatchers(Quill.import('delta')) },
+};
+
 export default function NotesEditor({ quillRef, value, onChange, autoFocus }) {
   useEffect(() => {
     const attach = () => {
@@ -338,11 +348,11 @@ export default function NotesEditor({ quillRef, value, onChange, autoFocus }) {
       <ReactQuill
         ref={quillRef}
         theme="snow"
-        defaultValue={value}
+        defaultValue={sanitizeRichTextHtml(value)}
         onChange={onChange}
         placeholder="Type notes here… Drag & drop or paste images anytime."
         className="flex-1 text-on-surface"
-        modules={{ toolbar: false }}
+        modules={NOTES_MODULES}
       />
       <ImageResizeHandler quillRef={quillRef} />
     </>

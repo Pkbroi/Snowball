@@ -94,9 +94,9 @@ test('detail page scores survive a reload', async ({ page }) => {
   // Friday is unscored in the seed.
   await openEvaluation(page, w1, 'Friday');
   await expect(page.getByTestId('rule-check-total')).toHaveText('0');
-  await page.getByTestId('param-setup').getByRole('button', { name: 'Followed +1' }).click();
+  await page.getByTestId('param-setup').getByRole('button', { name: /followed, plus 1 points/ }).click();
   await expect(page.getByTestId('rule-check-total')).toHaveText('+1');
-  await page.getByTestId('param-risk').getByRole('button', { name: 'Broke −1' }).click();
+  await page.getByTestId('param-risk').getByRole('button', { name: /broke, minus 1 points/ }).click();
   await expect(page.getByTestId('rule-check-total')).toHaveText('0');
 
   await page.getByRole('button', { name: 'BACK' }).click();
@@ -127,7 +127,7 @@ test('parameters are global, default to N/A, and can be edited and deleted', asy
   await expect(page.getByTestId('eval-panel')).toBeVisible({ timeout: 10000 });
   const tuesdayRow = page.locator('[data-testid^="param-row-"]', { hasText: 'No FOMO trade' });
   await expect(tuesdayRow).toBeVisible({ timeout: 5000 });
-  await expect(tuesdayRow.getByRole('button', { name: 'N/A' })).toHaveClass(/bg-white/);
+  await expect(tuesdayRow.getByRole('button', { name: /not applicable/ })).toHaveClass(/bg-white/);
 
   // Edit it through the right-click menu: rename + re-weight.
   const box = await tuesdayRow.boundingBox();
@@ -142,7 +142,7 @@ test('parameters are global, default to N/A, and can be edited and deleted', asy
   await page.getByTestId('param-edit-save').click();
   const renamedRow = page.locator('[data-testid^="param-row-"]', { hasText: 'No FOMO' });
   await expect(renamedRow).toBeVisible({ timeout: 5000 });
-  await expect(renamedRow.getByRole('button', { name: 'Followed +3' })).toBeVisible();
+  await expect(renamedRow.getByRole('button', { name: /followed, plus 3 points/ })).toBeVisible();
 
   // Delete it through the right-click menu: gone from the panel and the grid.
   const box2 = await renamedRow.boundingBox();

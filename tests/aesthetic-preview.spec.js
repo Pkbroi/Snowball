@@ -8,7 +8,7 @@ import { makeChartPng } from './helpers/chart-png.js';
 // to ~/workspace/your_files/ for the user to approve before any push.
 test.use({ viewport: { width: 1280, height: 800 } });
 
-const OUT = '/home/hatch/workspace/your_files';
+import { OUT } from './helpers/screenshots.js';
 
 async function openLightboxWithChart(page, testInfo) {
   const fixture = path.join(testInfo.outputDir, 'chart-2560x1440.png');

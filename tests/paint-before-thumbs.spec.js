@@ -35,6 +35,9 @@ test.describe('Paint before thumbnails (perf step 6)', () => {
       const s = await import('/src/data/storage.js');
       await s.importDatabase(json);
     }, backup);
+    // The real import flow reloads the app; without it React's trade
+    // list never picks up the imported extra weeks (round 15 harness fix).
+    await page.reload();
 
     // The journal paints from metadata alone — the old blocking
     // "Preparing images…" progress never appears.

@@ -7,7 +7,7 @@ import { makeChartPng } from './helpers/chart-png.js';
 // with the day's scores and its own dataset's parameter set.
 test.use({ viewport: { width: 1700, height: 950 } });
 
-const OUT = '/home/hatch/workspace/your_files';
+import { OUT } from './helpers/screenshots.js';
 
 async function weekIdsOnPage(page) {
   return page.locator('[data-testid^="week-row-"]').evaluateAll(

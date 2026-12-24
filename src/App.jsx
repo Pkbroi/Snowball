@@ -91,9 +91,9 @@ export default function App() {
 
   if (loading) {
     return (
-      <div className="flex h-screen w-full items-center justify-center bg-black">
+      <div className="flex h-screen w-full items-center justify-center bg-black" role="status" aria-label="Loading journal">
         <div className="flex flex-col items-center gap-5 text-on-surface-variant" style={{ width: 260 }}>
-          <span className="material-symbols-outlined text-[36px] animate-spin text-primary">progress_activity</span>
+          <span aria-hidden="true" className="material-symbols-outlined text-[36px] animate-spin text-primary">progress_activity</span>
           <span className="font-label-md text-on-surface">Loading journal…</span>
         </div>
       </div>
@@ -102,9 +102,9 @@ export default function App() {
 
   return (
     <Suspense fallback={
-      <div className="flex h-screen w-full items-center justify-center bg-black">
+      <div className="flex h-screen w-full items-center justify-center bg-black" role="status" aria-label="Loading">
         <div className="flex flex-col items-center gap-4 text-on-surface-variant">
-          <span className="material-symbols-outlined text-[32px] animate-spin">progress_activity</span>
+          <span aria-hidden="true" className="material-symbols-outlined text-[32px] animate-spin">progress_activity</span>
           <span className="font-label-md">Loading...</span>
         </div>
       </div>

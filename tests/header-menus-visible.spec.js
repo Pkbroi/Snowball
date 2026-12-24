@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import './helpers/screenshots.js';
 
 // Regression (2026-12-24): round-12 header overflow-x-auto clipped
 // absolutely-positioned dropdowns to the 48px header — index and
@@ -38,7 +39,7 @@ test('header dropdowns render visibly below the header', async ({ page }) => {
   // Index menu
   await page.getByTestId('dataset-menu-btn').click();
   await expectMenuInViewport(page, 'dataset-menu');
-  await page.screenshot({ path: '/home/hatch/workspace/your_files/header-menus-visible.png' });
+  await page.screenshot({ path: `test-results/screenshots/header-menus-visible.png` });
   await page.getByTestId('dataset-menu-backdrop').click({ position: { x: 20, y: 400 } });
   await expect(page.getByTestId('dataset-menu')).toHaveCount(0);
 

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import './helpers/screenshots.js';
 
 // Matching-cells search (2026-12-22): search shows only matching
 // cells, each under its weekday column, empty gaps elsewhere —
@@ -69,7 +70,7 @@ test('journal search: matching cells only, weekday gaps, arrows skip, clear rest
   const wed = await page.getByTestId('day-cell-week-m-0-Wednesday').boundingBox();
   expect(wed.x).toBeGreaterThan(tue.x + tue.width - 2);
 
-  await page.screenshot({ path: '/home/hatch/workspace/your_files/search-journal-matching-cells-after.png' });
+  await page.screenshot({ path: `test-results/screenshots/search-journal-matching-cells-after.png` });
 
   // Arrows skip gaps: Mon -> Wed (over Tue gap), Wed -> next row Tue
   // (wrap over Mon gap), Down from Wed -> nearest present below (Tue).
@@ -118,5 +119,5 @@ test('groups: matching cells in weekday slots with spacers', async ({ page }) =>
   const wed = await page.getByTestId('group-cell-nifty-50_2026-week-m-0-Wednesday').boundingBox();
   expect(wed.x).toBeGreaterThan(tue.x + tue.width - 2);
   expect(Math.abs(wed.y - tue.y)).toBeLessThan(2);
-  await page.screenshot({ path: '/home/hatch/workspace/your_files/search-groups-matching-cells-after.png' });
+  await page.screenshot({ path: `test-results/screenshots/search-groups-matching-cells-after.png` });
 });

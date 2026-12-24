@@ -53,12 +53,32 @@ const ANN_TYPES = new Set([
  *  marks pass through with their values intact (coordinates already
  *  in 0–100 are untouched); a duplicate id is renamed, not dropped,
  *  so no mark is lost. */
+// Round 14: identity cache. A drag preview rebuilds the marks array
+// per frame with only the dragged mark replaced; re-sanitising every
+// untouched mark each frame copied a 20k-point pencil twice per frame
+// (here + the preview parent). Marks are treated as immutable
+// everywhere (every edit maps to a new object), so a raw object that
+// was sanitised once sanitises to the SAME object again — which also
+// lets the lightbox memoise per mark. WeakMap: no retention leak.
+const sanitizeCache = new WeakMap();
+
 export function sanitizeAnnotations(input) {
   if (!Array.isArray(input)) return [];
   const seen = new Set();
   const out = [];
   input.forEach((raw, index) => {
     if (!raw || typeof raw !== 'object' || !ANN_TYPES.has(raw.type)) return;
+    const cached = sanitizeCache.get(raw);
+    if (cached !== undefined) {
+      if (!cached) return; // sanitised away last time (bad coords)
+      if (!seen.has(cached.id)) {
+        seen.add(cached.id);
+        out.push(cached);
+        return;
+      }
+      // Same object twice in one array: fall through so the duplicate
+      // id rename below still applies (and is not cached over).
+    }
     let id = (typeof raw.id === 'string' && raw.id) || Number.isFinite(raw.id)
       ? String(raw.id)
       : `ann-sanitized-${index}`;
@@ -68,25 +88,29 @@ export function sanitizeAnnotations(input) {
       id = `${id}-${n}`;
     }
     seen.add(id);
+    const before = out.length;
+    // Only cache under the mark's own id: a generated/renamed id
+    // depends on position/duplicates, not on the object itself.
+    const cacheable = (typeof raw.id === 'string' && raw.id === id) || (Number.isFinite(raw.id) && String(raw.id) === id);
     if (raw.type === 'line') {
       const y = clampPct(raw.y);
-      if (y == null) return;
+      if (y == null) { if (cacheable) sanitizeCache.set(raw, null); return; }
       out.push({ id, type: 'line', x: clampPct(raw.x) ?? 50, y });
     } else if (raw.type === 'trendline') {
       const [x1, y1, x2, y2] = [clampPct(raw.x1), clampPct(raw.y1), clampPct(raw.x2), clampPct(raw.y2)];
-      if ([x1, y1, x2, y2].some((v) => v == null)) return;
+      if ([x1, y1, x2, y2].some((v) => v == null)) { if (cacheable) sanitizeCache.set(raw, null); return; }
       out.push({ id, type: 'trendline', x1, y1, x2, y2 });
     } else if (raw.type === 'pencil') {
       const points = (Array.isArray(raw.points) ? raw.points : [])
         .filter((pt) => Array.isArray(pt) && Number.isFinite(pt[0]) && Number.isFinite(pt[1]))
         .slice(0, 20000)
         .map(([px, py]) => [clampPct(px), clampPct(py)]);
-      if (!points.length) return;
+      if (!points.length) { if (cacheable) sanitizeCache.set(raw, null); return; }
       out.push({ id, type: 'pencil', points });
     } else if (raw.type === 'comment') {
       const x = clampPct(raw.x);
       const y = clampPct(raw.y);
-      if (x == null || y == null) return;
+      if (x == null || y == null) { if (cacheable) sanitizeCache.set(raw, null); return; }
       const ann = { id, type: 'comment', x, y, text: typeof raw.text === 'string' ? raw.text : '' };
       const w = clampBox(raw.w, 40, 4000);
       const h = clampBox(raw.h, 24, 4000);
@@ -96,12 +120,30 @@ export function sanitizeAnnotations(input) {
     } else {
       const x = clampPct(raw.x);
       const y = clampPct(raw.y);
-      if (x == null || y == null) return;
+      if (x == null || y == null) { if (cacheable) sanitizeCache.set(raw, null); return; }
       out.push({ id, type: raw.type, x, y });
+    }
+    if (cacheable && out.length > before) {
+      sanitizeCache.set(raw, out[out.length - 1]);
+      // A sanitised mark re-sanitised (persist path) is itself.
+      sanitizeCache.set(out[out.length - 1], out[out.length - 1]);
     }
   });
   return out;
 }
+
+/* Round 16 image dimension cap: a tiny file can declare enormous
+   dimensions (a 20000x20000 PNG compresses to almost nothing and
+   expands to >1GB decoded). Charts are screenshots — 16384px a side
+   / 100MP total is far beyond any real one, and anything past it is
+   rejected at intake instead of OOM-ing the renderer on display. */
+export const MAX_IMAGE_DIMENSION = 16384;
+export const MAX_IMAGE_PIXELS = 100_000_000;
+export const isImageSizeAllowed = (width, height) =>
+  Number.isFinite(width) && Number.isFinite(height)
+  && width > 0 && height > 0
+  && width <= MAX_IMAGE_DIMENSION && height <= MAX_IMAGE_DIMENSION
+  && width * height <= MAX_IMAGE_PIXELS;
 
 /** Decode-validate an image BEFORE anything is mutated (HIGH 1).
  *  A MIME type alone proves nothing: a corrupt PNG, a TIFF or a HEIC
@@ -136,10 +178,13 @@ export async function validateDecodableImage(input) {
       // A pathological file must not hang the upload forever.
       const timer = setTimeout(() => done(false), 60000);
       img.onload = () => {
+        // Dimension cap first (round 16): natural size is known at
+        // load, before decode() forces the full pixel expansion.
+        if (!isImageSizeAllowed(img.naturalWidth, img.naturalHeight)) { done(false); return; }
         // onload can fire for a truncated file that only partially
         // decoded; decode() is the stricter check.
         if (typeof img.decode === 'function') img.decode().then(() => done(true)).catch(() => done(false));
-        else done(img.naturalWidth > 0 || img.naturalHeight > 0);
+        else done(true);
       };
       img.onerror = () => done(false);
       img.src = url;

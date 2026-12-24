@@ -26,7 +26,7 @@ export default class ErrorBoundary extends Component {
         <div className="w-full rounded-xl border border-[#dc2626] bg-[#212121] px-4 py-3 flex flex-col gap-2">
           <span className="text-[14px] font-bold text-white">Something went wrong</span>
           <span className="text-[12px] text-white/60">{message}</span>
-          <span className="text-[11px] text-white/40 break-all">{detail}</span>
+          <span className="text-[11px] text-white/60 break-all">{detail}</span>
           <button
             type="button"
             onClick={() => window.location.reload()}

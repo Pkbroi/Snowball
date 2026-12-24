@@ -7,6 +7,10 @@ import { test, expect } from '@playwright/test';
 // returns null, and no thumb is persisted. A corrupt image still
 // stores its original losslessly and shows via the full-image
 // fallback; the thumb is derived again on the next startup backfill.
+// Round 15 note: since round 9 HIGH1 the upload path decode-validates
+// BEFORE storing, so a corrupt upload is rejected outright (nothing
+// stored) — the first test pins that current behaviour; the backfill
+// test still covers a corrupt image already in IndexedDB.
 
 async function dispatchDrop(page, selector, file) {
   await page.evaluate(async ({ selector, name, type, b64 }) => {
@@ -27,15 +31,15 @@ const firstCell = '[data-testid^="day-cell-"]';
 const garbageB64 = Buffer.from('this is not an image at all, just text pretending to be a png').toString('base64');
 
 test.describe('Derivative failure (bug 6)', () => {
-  test('a corrupt upload stores the original but no thumb', async ({ page }) => {
+  test('a corrupt upload is rejected and stores nothing (round 9 HIGH1)', async ({ page }) => {
     await page.goto('/');
     await page.getByTestId('add-week-btn').click();
     const testid = await page.locator(firstCell).first().getAttribute('data-testid');
     const weekId = testid.replace('day-cell-', '').replace('-Monday', '');
+    page.on('dialog', (d) => d.accept());
     await dispatchDrop(page, firstCell, { name: 'chart.png', type: 'image/png', b64: garbageB64 });
-    // The cell image appearing means setStoredImg resolved — the
-    // thumb attempt (awaited in the fallback path) is finished.
-    await expect(page.locator(firstCell).first().locator('img')).toHaveCount(1, { timeout: 10000 });
+    await page.waitForTimeout(1500); // decode-validation rejects before storing
+    await expect(page.locator(firstCell).first().locator('img')).toHaveCount(0);
 
     const thumbState = await page.evaluate(async (wid) => {
       const s = await import('/src/data/storage.js');
@@ -45,13 +49,13 @@ test.describe('Derivative failure (bug 6)', () => {
     // backfill will retry the derivation.
     expect(thumbState.known).toBe(false);
     expect(thumbState.blob).toBe(false);
-    // The original itself is stored losslessly, as always.
+    // Nothing was stored: the corrupt file never overwrote the cell.
     const stored = await page.evaluate(async (wid) => {
       const s = await import('/src/data/storage.js');
       const url = await s.getStoredImgAsync(wid, 'Monday');
       return !!url;
     }, weekId);
-    expect(stored).toBe(true);
+    expect(stored).toBe(false);
   });
 
   test('startup backfill does not persist the original as a thumb', async ({ page }) => {

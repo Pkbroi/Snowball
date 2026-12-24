@@ -1,9 +1,10 @@
 import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
-import { getEventCellImage, getEventCellOriginalUrl, getEventGrid, saveEventGrid, scheduleEventGridSave, revokeEventCellImages, setEventCellImage, deleteEventCellImage, deleteEventColumn, deleteEventRow, onEventSaveStatus, getFailedEventSaves } from '../data/storage.js';
+import { getEventCellImage, getEventCellOriginalUrl, getEventGrid, saveEventGrid, scheduleEventGridSave, revokeEventCellImages, releaseEventCellImage, setEventCellImage, deleteEventCellImage, deleteEventColumn, deleteEventRow, onEventSaveStatus, getFailedEventSaves } from '../data/storage.js';
 import { validateDecodableImage, sanitizeAnnotations } from '../data/exportChart.js';
 import ChartLightbox from '../components/ChartLightbox.jsx';
 import ReadOnlyMarks from '../components/ReadOnlyMarks.jsx';
-import { openMenuFromKeyboard } from '../components/useDialogTrap.js';
+import { openMenuFromKeyboard, useMenuPattern } from '../components/useDialogTrap.js';
+import { prefixSums, gridWindow, axisSegments, EVENT_CELL_BUDGET } from './eventWindow.js';
 
 /* ── Event grid ──
    The freeform grid for one event: plain boxes, no names, no day
@@ -151,13 +152,34 @@ const EventCell = memo(function EventCell({
       data-testid={`event-cell-${rowId}-${colId}`}
       data-cell-key={key}
       data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex}
-      tabIndex={0}
+      data-kb-enter={cell?.t === 'image' ? 'dblclick' : 'click'}
+      tabIndex={0} role="button"
+      aria-label={cell?.t === 'image'
+        ? `Row ${rowIndex + 1} column ${colIndex + 1}, picture${ann?.length ? ` with ${ann.length} mark${ann.length === 1 ? '' : 's'}` : ''}. Press Enter for fullscreen, Delete to remove, Shift+F10 for row and column options`
+        : cell?.t === 'text'
+          ? `Row ${rowIndex + 1} column ${colIndex + 1}: ${cell.v}. Press Enter to edit, Shift+F10 for row and column options`
+          : `Row ${rowIndex + 1} column ${colIndex + 1}, empty. Press Enter to type, Shift+F10 for row and column options`}
       className={`relative shrink-0 border border-[#262626] bg-black overflow-hidden outline-none ${matches ? 'ring-2 ring-[#2962ff] z-10' : ''} ${isDragOver ? 'ring-2 ring-[#2962ff] z-10' : ''} ${isSelected ? 'ring-2 ring-[#2962ff] z-10' : ''}`}
       style={{ width: colW }}
       onClick={(e) => handlers.cellClick(e, rowId, colId, cell)}
       onDoubleClick={() => handlers.cellDoubleClick(rowId, colId, cell)}
       onContextMenu={(e) => handlers.cellContextMenu(e, rowId, colId)}
-      onKeyDown={(e) => openMenuFromKeyboard(e, (ev) => handlers.cellContextMenu(ev, rowId, colId))}
+      onKeyDown={(e) => {
+        if (openMenuFromKeyboard(e, (ev) => handlers.cellContextMenu(ev, rowId, colId))) return;
+        // Round 17: keyboard alternatives for the selected-picture
+        // x (Delete) and the pointer-only resize handles (Alt+arrows).
+        if ((e.key === 'Delete' || e.key === 'Backspace') && isSelected && cell?.t === 'image') {
+          e.preventDefault(); handlers.deletePicture(rowId, colId); return;
+        }
+        if (e.altKey && !locked && e.key.startsWith('Arrow')) {
+          e.preventDefault();
+          const step = e.shiftKey ? 1 : 10;
+          if (e.key === 'ArrowRight') handlers.resizeBy('col', colId, step);
+          else if (e.key === 'ArrowLeft') handlers.resizeBy('col', colId, -step);
+          else if (e.key === 'ArrowDown') handlers.resizeBy('row', rowId, step);
+          else if (e.key === 'ArrowUp') handlers.resizeBy('row', rowId, -step);
+        }
+      }}
       onDragOver={(e) => handlers.cellDragOver(e, key)}
       onDragLeave={() => handlers.cellDragLeave(key)}
       onDrop={(e) => handlers.cellDrop(e, rowId, colId)}
@@ -165,7 +187,7 @@ const EventCell = memo(function EventCell({
     >
       {isEditing ? (
         <textarea
-          autoFocus
+          autoFocus aria-label={`Edit row ${rowIndex + 1} column ${colIndex + 1}`}
           data-testid={`event-cell-input-${rowId}-${colId}`}
           value={cell?.t === 'text' && typeof cell.v === 'string' ? cell.v : ''}
           onChange={(e) => handlers.editText(rowId, colId, e.target.value)}
@@ -231,19 +253,19 @@ const EventCell = memo(function EventCell({
             className="absolute z-30 w-[24px] h-[24px] rounded-full bg-black border border-white text-white leading-none flex items-center justify-center shadow-[0_1px_4px_rgba(0,0,0,0.8)] hover:bg-[#dc2626]"
             style={{ left: (colW + picW) / 2 - 28, top: (rowH - picH) / 2 + 4 }}
           >
-            <span className="material-symbols-outlined text-[16px]">delete</span>
+            <span aria-hidden="true" className="material-symbols-outlined text-[16px]">delete</span>
           </button>
         );
       })()}
       {/* Column/row resize handles — off while locked. */}
       {!locked && (
         <>
-          <div
+          <div aria-hidden="true"
             className="absolute top-0 right-0 w-[6px] h-full cursor-col-resize z-20 hover:bg-white/20"
             onPointerDown={(e) => handlers.startResize(e, 'col', colId)}
             onClick={(e) => e.stopPropagation()}
           />
-          <div
+          <div aria-hidden="true"
             className="absolute bottom-0 left-0 h-[6px] w-full cursor-row-resize z-20 hover:bg-white/20"
             onPointerDown={(e) => handlers.startResize(e, 'row', rowId)}
             onClick={(e) => e.stopPropagation()}
@@ -265,10 +287,15 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   const [lightboxCell, setLightboxCell] = useState(null); // { rowId, colId } — picture open fullscreen
   const [saveFailed, setSaveFailed] = useState(false);
   const [visibleKeys, setVisibleKeys] = useState(() => new Set()); // cells near the viewport (MED 19 lazy fetch)
-  // Round 11 row virtualisation: only a window of rows mounts when
-  // the grid is tall; spacers keep total height/scrollbar honest.
-  // kbNav already scrolls + retries for unmounted target rows.
-  const [rowWindow, setRowWindow] = useState({ start: 0, end: 80 });
+  // Round 14 2D windowing (HIGH 6): only a window of rows AND
+  // columns mounts, under a mounted-cell budget; spacers keep total
+  // height/width and the scrollbars honest. Editing/menu/selected/
+  // lightbox cells mount as non-contiguous keep segments (the old
+  // row window expanded contiguously, mounting everything between
+  // the viewport and a selected picture). kbNav scrolls + retries
+  // for unmounted target cells, which then enter the window.
+  const [win, setWin] = useState({ rows: { start: 0, end: 80 }, cols: { start: 0, end: 50 } });
+  const [previewAnn, setPreviewAnn] = useState(null); // { rowId, colId, ann } lightbox drag preview, local only
   const gridBodyRef = useRef(null);
   const [lightboxOriginal, setLightboxOriginal] = useState(null);
   const gridRef = useRef(null);
@@ -276,8 +303,17 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   const resizeCleanupRef = useRef(null); // L7: active resize-drag listener cleanup
   const menuRef = useRef(null);
   menuRef.current = menu;
+  const evMenuRef = useRef(null);
+  // Round 17 menu pattern for the cell context menu.
+  const { closeAndReturn: closeEvMenuAndReturn } = useMenuPattern({
+    open: !!menu, onClose: () => setMenu(null), anchorRef: null, menuRef: evMenuRef,
+  });
   const editingRef = useRef(null);
   editingRef.current = editing;
+  const selectedRef = useRef(null);
+  selectedRef.current = selected;
+  const lightboxCellRef = useRef(null);
+  lightboxCellRef.current = lightboxCell;
   const zoomRef = useRef(zoom);
   zoomRef.current = zoom;
   const eventIdRef = useRef(event.id);
@@ -311,6 +347,18 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     return saveEventGrid(event.id, next);
   }, [applyGrid, event.id]);
 
+  // Prefix sums + id->index maps for windowing. Rebuilt only when
+  // row heights / column widths / structure change — a text
+  // keystroke keeps the same sizes array identity via the deps.
+  const rowSizes = useMemo(() => (grid ? grid.rows.map((r) => r.h) : []), [grid?.rows]);
+  const colSizes = useMemo(() => (grid ? grid.cols.map((c) => c.w) : []), [grid?.cols]);
+  const rowPrefix = useMemo(() => prefixSums(rowSizes), [rowSizes]);
+  const colPrefix = useMemo(() => prefixSums(colSizes), [colSizes]);
+  const rowIndexById = useMemo(() => new Map((grid?.rows ?? []).map((r, i) => [r.id, i])), [grid?.rows]);
+  const colIndexById = useMemo(() => new Map((grid?.cols ?? []).map((c, i) => [c.id, i])), [grid?.cols]);
+  const prefixRef = useRef({ rowPrefix, colPrefix });
+  prefixRef.current = { rowPrefix, colPrefix };
+
   useImperativeHandle(ref, () => ({
     addRow() {
       const g = gridRef.current;
@@ -332,6 +380,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     setMenu(null);
     setSelected(null);
     setLightboxCell(null);
+    setPreviewAnn(null);
     setImgUrls({});
     setImgNatural({});
     setVisibleKeys(new Set());
@@ -403,21 +452,25 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
 
   // Load the stored picture for every visible image cell that has
   // none yet. MED 20: missing Blobs are negative-cached and in-flight
-  // loads are tracked, so typing / grid changes never re-fetch them.
+  // loads are tracked. Round 14: iterate the VISIBLE keys (mounted
+  // window), not rows x cols — this effect re-runs per keystroke and
+  // per loaded picture, and used to scan the whole grid each time.
   useEffect(() => {
     if (!grid) return;
     const eventId = event.id;
     const needed = [];
-    for (const row of grid.rows) {
-      for (const col of grid.cols) {
-        const key = `${row.id}|${col.id}`;
-        if (row.cells[col.id]?.t !== 'image') continue;
-        if (imgUrls[key] || missingKeysRef.current.has(key) || loadingKeysRef.current.has(key)) continue;
-        const wanted = visibleKeys.has(key)
-          || (lightboxCell?.rowId === row.id && lightboxCell?.colId === col.id);
-        if (wanted) needed.push([row.id, col.id, key]);
-      }
+    const consider = (rowId, colId) => {
+      const key = `${rowId}|${colId}`;
+      if (imgUrls[key] || missingKeysRef.current.has(key) || loadingKeysRef.current.has(key)) return;
+      const row = grid.rows[rowIndexById.get(rowId) ?? -1];
+      if (row?.cells[colId]?.t !== 'image') return;
+      needed.push([rowId, colId, key]);
+    };
+    for (const key of visibleKeys) {
+      const sep = key.lastIndexOf('|');
+      if (sep > 0) consider(key.slice(0, sep), key.slice(sep + 1));
     }
+    if (lightboxCell) consider(lightboxCell.rowId, lightboxCell.colId);
     if (!needed.length) return;
     needed.forEach(async ([rowId, colId, key]) => {
       loadingKeysRef.current.add(key);
@@ -440,64 +493,112 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         loadingKeysRef.current.delete(key);
       }
     });
-    // imgUrls is read for the missing check; including it re-runs the
-    // scan once per loaded picture, which is exactly when the next
-    // batch may become needed.
-  }, [grid, event.id, visibleKeys, lightboxCell, imgUrls]);
+  }, [grid, event.id, visibleKeys, lightboxCell, imgUrls, rowIndexById]);
 
-  // Round 11: compute the mounted row window from scroll position.
+  // Round 14: compute the mounted 2D window from scroll position
+  // (binary search over prefix sums, rAF-coalesced). Small grids
+  // mount whole. Keep cells are handled at render as segments, so
+  // they never expand this window.
+  const computeWindowRef = useRef(null);
   useEffect(() => {
-    if (!grid || grid.rows.length <= 80) { setRowWindow({ start: 0, end: grid?.rows.length ?? 0 }); return undefined; }
     let raf = 0;
     const compute = () => {
       raf = 0;
+      const g = gridRef.current;
       const el = gridBodyRef.current;
-      if (!el) return;
+      if (!g || !el) return;
+      if (g.rows.length * g.cols.length <= EVENT_CELL_BUDGET) {
+        setWin((prev) => (prev.rows.start === 0 && prev.rows.end === g.rows.length
+          && prev.cols.start === 0 && prev.cols.end === g.cols.length
+          ? prev
+          : { rows: { start: 0, end: g.rows.length }, cols: { start: 0, end: g.cols.length } }));
+        return;
+      }
       const rect = el.getBoundingClientRect();
       const z = zoomRef.current || 1;
-      const viewTop = Math.max(0, -rect.top) / z;
-      const viewBottom = viewTop + window.innerHeight / z;
-      let acc = 0; let start = 0; let end = grid.rows.length;
-      for (let i = 0; i < grid.rows.length; i++) {
-        const h = grid.rows[i].h;
-        if (acc + h < viewTop - 600) start = i + 1;
-        if (acc > viewBottom + 600) { end = i; break; }
-        acc += h;
-      }
-      // Always mount rows being edited / menu'd / selected / open.
-      const keep = [editingRef.current?.rowId, menuRef.current?.rowId, selected?.rowId, lightboxCell?.rowId];
-      for (const id of keep) {
-        const i = grid.rows.findIndex((r) => r.id === id);
-        if (i >= 0) { start = Math.min(start, i); end = Math.max(end, i + 1); }
-      }
-      setRowWindow((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
+      const view = {
+        top: Math.max(0, -rect.top) / z,
+        left: Math.max(0, -rect.left) / z,
+      };
+      view.bottom = view.top + window.innerHeight / z;
+      view.right = view.left + window.innerWidth / z;
+      const { rows, cols } = gridWindow(prefixRef.current.rowPrefix, prefixRef.current.colPrefix, view);
+      setWin((prev) => (prev.rows.start === rows.start && prev.rows.end === rows.end
+        && prev.cols.start === cols.start && prev.cols.end === cols.end
+        ? prev
+        : { rows, cols }));
     };
-    const onScroll = () => { if (!raf) raf = requestAnimationFrame(compute); };
+    computeWindowRef.current = () => { if (!raf) raf = requestAnimationFrame(compute); };
+    const onScroll = () => computeWindowRef.current();
     compute();
     document.addEventListener('scroll', onScroll, true);
     window.addEventListener('resize', onScroll);
-    return () => { document.removeEventListener('scroll', onScroll, true); window.removeEventListener('resize', onScroll); if (raf) cancelAnimationFrame(raf); };
-  }, [grid, selected, lightboxCell]);
+    return () => {
+      document.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('resize', onScroll);
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, []);
+  // Recompute when the grid structure/sizes or zoom change (the
+  // scroll listener covers movement; this covers resize drags,
+  // add/delete row/column, event switch, zoom steps).
+  useEffect(() => { computeWindowRef.current?.(); }, [rowPrefix, colPrefix, zoom]);
 
-  // Round 11: prune picture URL/natural state for cells that are no
-  // longer image cells (maps only grew before).
+  // Round 14 thumb eviction + prune, O(visited thumbs) not
+  // O(rows x cols): drop URL/natural/visible state for cells that
+  // are no longer image cells, and release thumbs far outside the
+  // mounted window (visited pictures used to stay resident all
+  // session). Keep cells and a generous margin stay instant.
   useEffect(() => {
     if (!grid) return;
-    const live = new Set();
-    for (const row of grid.rows) for (const col of grid.cols) {
-      if (row.cells[col.id]?.t === 'image') live.add(`${row.id}|${col.id}`);
+    const keepKeys = new Set();
+    for (const c of [editing, menu, selected, lightboxCell]) {
+      if (c) keepKeys.add(`${c.rowId}|${c.colId}`);
     }
+    const rowLo = win.rows.start - 40;
+    const rowHi = win.rows.end + 40;
+    const colLo = win.cols.start - 40;
+    const colHi = win.cols.end + 40;
+    const dead = [];
+    const urlCount = Object.keys(imgUrls).length;
+    for (const key of Object.keys(imgUrls)) {
+      if (keepKeys.has(key)) continue;
+      const sep = key.lastIndexOf('|');
+      const rowId = key.slice(0, sep);
+      const colId = key.slice(sep + 1);
+      const row = grid.rows[rowIndexById.get(rowId) ?? -1];
+      if (row?.cells[colId]?.t !== 'image') { dead.push(key); continue; }
+      if (urlCount > 200) {
+        const ri = rowIndexById.get(rowId) ?? -1;
+        const ci = colIndexById.get(colId) ?? -1;
+        if (ri < rowLo || ri >= rowHi || ci < colLo || ci >= colHi) dead.push(key);
+      }
+    }
+    if (!dead.length) return;
+    const deadSet = new Set(dead);
+    dead.forEach((key) => {
+      const sep = key.lastIndexOf('|');
+      releaseEventCellImage(event.id, key.slice(0, sep), key.slice(sep + 1));
+      missingKeysRef.current.delete(key);
+    });
     setImgUrls((prev) => {
-      const dead = Object.keys(prev).filter((k) => !live.has(k));
-      if (!dead.length) return prev;
-      const next = { ...prev }; dead.forEach((k) => delete next[k]); return next;
+      const next = { ...prev };
+      dead.forEach((k) => delete next[k]);
+      return next;
     });
     setImgNatural((prev) => {
-      const dead = Object.keys(prev).filter((k) => !live.has(k));
-      if (!dead.length) return prev;
-      const next = { ...prev }; dead.forEach((k) => delete next[k]); return next;
+      if (!dead.some((k) => k in prev)) return prev;
+      const next = { ...prev };
+      dead.forEach((k) => delete next[k]);
+      return next;
     });
-  }, [grid]);
+    setVisibleKeys((prev) => {
+      if (!dead.some((k) => prev.has(k))) return prev;
+      const next = new Set(prev);
+      deadSet.forEach((k) => next.delete(k));
+      return next;
+    });
+  }, [grid, win, imgUrls, editing, menu, selected, lightboxCell, rowIndexById, colIndexById, event.id]);
 
   // Round 11: fullscreen shows the ORIGINAL; grid shows the thumb.
   useEffect(() => {
@@ -518,7 +619,9 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     if (!menu && !selected) return;
     const fn = (e) => {
       if (e.key !== 'Escape') return;
-      setMenu(null);
+      // Menu open: the menu pattern owns Escape (close + focus
+      // return) and stops it reaching here; selection survives.
+      if (menu) return;
       setSelected(null);
     };
     document.addEventListener('keydown', fn);
@@ -804,15 +907,16 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       ? (g.cols.find((c) => c.id === id)?.w ?? 180)
       : (g.rows.find((r) => r.id === id)?.h ?? 120);
     let moved = false;
-    const onMove = (ev) => {
-      if (ev.pointerId !== pointerId) return;
-      if (gridRef.current?.locked) return; // locked mid-drag: stop resizing
-      const d = ((kind === 'col' ? ev.clientX : ev.clientY) - startPos) / (zoomRef.current || 1);
-      if (Math.abs(d) > 1) moved = true;
-      const size = Math.max(
-        kind === 'col' ? MIN_COL_W : MIN_ROW_H,
-        Math.min(kind === 'col' ? MAX_COL_W : MAX_ROW_H, Math.round(startSize + d)),
-      );
+    // Round 14 rAF resize: pointermove can fire far faster than
+    // frames; applying each one re-rendered the mounted window and
+    // rebuilt prefix sums per event. Coalesce to one apply/frame.
+    let pendingSize = null;
+    let resizeRaf = 0;
+    const applySize = () => {
+      resizeRaf = 0;
+      if (pendingSize == null) return;
+      const size = pendingSize;
+      pendingSize = null;
       setGrid((prev) => {
         if (!prev) return prev;
         const next = kind === 'col'
@@ -822,9 +926,22 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         return next;
       });
     };
+    const onMove = (ev) => {
+      if (ev.pointerId !== pointerId) return;
+      if (gridRef.current?.locked) return; // locked mid-drag: stop resizing
+      const d = ((kind === 'col' ? ev.clientX : ev.clientY) - startPos) / (zoomRef.current || 1);
+      if (Math.abs(d) > 1) moved = true;
+      pendingSize = Math.max(
+        kind === 'col' ? MIN_COL_W : MIN_ROW_H,
+        Math.min(kind === 'col' ? MAX_COL_W : MAX_ROW_H, Math.round(startSize + d)),
+      );
+      if (!resizeRaf) resizeRaf = requestAnimationFrame(applySize);
+    };
     const finish = (ev) => {
       if (ev && ev.pointerId !== pointerId) return;
       removeListeners();
+      if (resizeRaf) { cancelAnimationFrame(resizeRaf); resizeRaf = 0; }
+      applySize(); // land the final size before saving
       if (moved && gridRef.current) saveEventGrid(event.id, gridRef.current);
     };
     const removeListeners = () => {
@@ -887,6 +1004,16 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       applyGrid(next);
       scheduleEventGridSave(event.id, next);
     },
+    resizeBy: (kind, id, delta) => {
+      const g = gridRef.current;
+      if (!g || g.locked) return;
+      const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+      const next = kind === 'col'
+        ? { ...g, cols: g.cols.map((c) => (c.id === id ? { ...c, w: clamp(c.w + delta, MIN_COL_W, MAX_COL_W) } : c)) }
+        : { ...g, rows: g.rows.map((r) => (r.id === id ? { ...r, h: clamp(r.h + delta, MIN_ROW_H, MAX_ROW_H) } : r)) };
+      applyGrid(next);
+      saveEventGrid(event.id, next);
+    },
     finishEditing: () => {
       setEditing(null);
       if (gridRef.current) saveEventGrid(event.id, gridRef.current);
@@ -900,6 +1027,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
 
   return (
     <div
+      role="region" aria-label={`Event grid ${event.name}`}
       data-testid="event-grid"
       className="bg-[#212121] border border-[#262626] rounded-xl shadow-sm flex flex-col"
       data-kb-scope
@@ -932,51 +1060,87 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
           onClick={toggleLock}
           className={`flex items-center justify-center w-9 h-9 rounded-full border transition-colors ${locked ? 'bg-white text-black border-white' : 'bg-black text-white border-[#262626] hover:bg-[#2f2f2f]'}`}
         >
-          <span className="material-symbols-outlined text-[20px]">{locked ? 'lock' : 'lock_open'}</span>
+          <span aria-hidden="true" className="material-symbols-outlined text-[20px]">{locked ? 'lock' : 'lock_open'}</span>
         </button>
         {saveFailed && (
-          <span data-testid="event-save-failed" className="text-[#ef4444] text-[12px] font-bold">Save failed</span>
+          <span role="alert" data-testid="event-save-failed" className="text-[#ef4444] text-[12px] font-bold">Save failed</span>
         )}
       </div>
       {grid === null ? (
-        <div className="py-16 text-center text-on-surface-variant font-label-md text-label-md">Loading event…</div>
+        <div role="status" className="py-16 text-center text-on-surface-variant font-label-md text-label-md">Loading event…</div>
       ) : (
         <div className="p-[calc(16px*var(--tz))]">
-          <div ref={gridBodyRef} style={{ zoom: zoom || 1 }} className="inline-block" data-testid="event-grid-body" data-mounted-rows={Math.min(rowWindow.end, grid.rows.length) - rowWindow.start}>
-            {rowWindow.start > 0 && (
-              <div aria-hidden="true" style={{ height: grid.rows.slice(0, rowWindow.start).reduce((a, r) => a + r.h, 0) }} />
-            )}
-            {grid.rows.slice(rowWindow.start, rowWindow.end).map((row, i) => { const rowIndex = rowWindow.start + i; return (
-              <div key={row.id} data-testid={`event-row-${row.id}`} className="flex relative" style={{ height: row.h }}>
-                {grid.cols.map((col, colIndex) => {
-                  const cell = row.cells[col.id];
-                  const key = `${row.id}|${col.id}`;
-                  return (
-                    <EventCell
-                      key={col.id}
-                      rowId={row.id}
-                      colId={col.id}
-                      rowIndex={rowIndex}
-                      colIndex={colIndex}
-                      colW={col.w}
-                      rowH={row.h}
-                      cell={cell}
-                      url={imgUrls[key]}
-                      natural={imgNatural[key]}
-                      isEditing={editing?.rowId === row.id && editing?.colId === col.id}
-                      isSelected={selected?.rowId === row.id && selected?.colId === col.id}
-                      isDragOver={dragOver === key}
-                      matches={q !== '' && cell?.t === 'text' && typeof cell.v === 'string' && cell.v.toLowerCase().includes(q)}
-                      locked={locked}
-                      handlers={handlers}
-                    />
+          <div ref={gridBodyRef} style={{ zoom: zoom || 1, width: colPrefix[grid.cols.length] }} className="inline-block" data-testid="event-grid-body"
+            data-mounted-rows={win.rows.end - win.rows.start}
+            data-mounted-cols={win.cols.end - win.cols.start}
+            data-mounted-cells={(win.rows.end - win.rows.start) * (win.cols.end - win.cols.start)}>
+            {(() => {
+              // Keep cells (editing/menu/selected/lightbox) mount as
+              // non-contiguous segments; spacers preserve geometry.
+              const keepCells = [editing, menu, selected, lightboxCell].filter(Boolean);
+              const keepRowIdx = keepCells.map((c) => rowIndexById.get(c.rowId));
+              const rowSegs = axisSegments(win.rows, keepRowIdx, grid.rows.length);
+              const out = [];
+              let cursor = 0;
+              for (const [segStart, segEnd] of rowSegs) {
+                if (segStart > cursor) {
+                  out.push(<div key={`rsp-${cursor}`} aria-hidden="true" style={{ height: rowPrefix[segStart] - rowPrefix[cursor] }} />);
+                }
+                for (let rowIndex = segStart; rowIndex < segEnd; rowIndex++) {
+                  const row = grid.rows[rowIndex];
+                  const keepColIdx = keepCells
+                    .filter((c) => c.rowId === row.id)
+                    .map((c) => colIndexById.get(c.colId));
+                  const colSegs = axisSegments(win.cols, keepColIdx, grid.cols.length);
+                  const rowOut = [];
+                  let colCursor = 0;
+                  for (const [cs, ce] of colSegs) {
+                    if (cs > colCursor) {
+                      rowOut.push(<div key={`csp-${colCursor}`} aria-hidden="true" className="shrink-0" style={{ width: colPrefix[cs] - colPrefix[colCursor] }} />);
+                    }
+                    for (let colIndex = cs; colIndex < ce; colIndex++) {
+                      const col = grid.cols[colIndex];
+                      const cell = row.cells[col.id];
+                      const key = `${row.id}|${col.id}`;
+                      rowOut.push(
+                        <EventCell
+                          key={col.id}
+                          rowId={row.id}
+                          colId={col.id}
+                          rowIndex={rowIndex}
+                          colIndex={colIndex}
+                          colW={col.w}
+                          rowH={row.h}
+                          cell={cell}
+                          url={imgUrls[key]}
+                          natural={imgNatural[key]}
+                          isEditing={editing?.rowId === row.id && editing?.colId === col.id}
+                          isSelected={selected?.rowId === row.id && selected?.colId === col.id}
+                          isDragOver={dragOver === key}
+                          matches={q !== '' && cell?.t === 'text' && typeof cell.v === 'string' && cell.v.toLowerCase().includes(q)}
+                          locked={locked}
+                          handlers={handlers}
+                        />,
+                      );
+                    }
+                    colCursor = ce;
+                  }
+                  if (colCursor < grid.cols.length) {
+                    rowOut.push(<div key="csp-end" aria-hidden="true" className="shrink-0" style={{ width: colPrefix[grid.cols.length] - colPrefix[colCursor] }} />);
+                  }
+                  out.push(
+                    <div key={row.id} data-testid={`event-row-${row.id}`} className="flex relative" style={{ height: row.h }}>
+                      {rowOut}
+                    </div>,
                   );
-                })}
-              </div>
-            ); })}
-            {rowWindow.end < grid.rows.length && (
-              <div aria-hidden="true" style={{ height: grid.rows.slice(rowWindow.end).reduce((a, r) => a + r.h, 0) }} />
-            )}
+                }
+                cursor = segEnd;
+              }
+              if (cursor < grid.rows.length) {
+                out.push(<div key="rsp-end" aria-hidden="true" style={{ height: rowPrefix[grid.rows.length] - rowPrefix[cursor] }} />);
+              }
+              return out;
+            })()}
           </div>
         </div>
       )}
@@ -989,16 +1153,17 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         <>
           <div className="fixed inset-0 z-40" onClick={() => setMenu(null)} onContextMenu={(e) => { e.preventDefault(); setMenu(null); }} onWheel={() => setMenu(null)} />
           <div
+            ref={evMenuRef} role="menu" aria-label="Row and column options"
             data-testid="ev-ctx-menu"
             className="fixed z-50 rounded-lg border border-[#262626] bg-black px-1.5 py-1 shadow-2xl"
             style={{ left: menu.x, top: menu.y }}
           >
             <button
-              autoFocus
+              role="menuitem"
               data-testid="ev-ctx-add-left"
               disabled={locked}
               title={locked ? 'Locked — unlock to adjust rows/columns' : undefined}
-              onClick={() => addColumn('left')}
+              onClick={() => { addColumn('left'); closeEvMenuAndReturn(); }}
               className="flex w-full items-center rounded-full border border-[#262626] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
               style={{ fontSize: '14px' }}
             >
@@ -1006,10 +1171,10 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
             </button>
             <div className="mx-2 h-px bg-[#262626]" />
             <button
-              data-testid="ev-ctx-add-right"
+              role="menuitem" data-testid="ev-ctx-add-right"
               disabled={locked}
               title={locked ? 'Locked — unlock to adjust rows/columns' : undefined}
-              onClick={() => addColumn('right')}
+              onClick={() => { addColumn('right'); closeEvMenuAndReturn(); }}
               className="flex w-full items-center rounded-full border border-[#262626] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
               style={{ fontSize: '14px' }}
             >
@@ -1017,10 +1182,10 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
             </button>
             <div className="mx-2 h-px bg-[#262626]" />
             <button
-              data-testid="ev-ctx-del-col"
+              role="menuitem" data-testid="ev-ctx-del-col"
               disabled={locked || (grid?.cols.length ?? 0) <= 1}
               title={locked ? 'Locked — unlock to adjust rows/columns' : (grid?.cols.length ?? 0) <= 1 ? 'Cannot delete the last column' : undefined}
-              onClick={() => deleteColumn()}
+              onClick={() => { deleteColumn(); closeEvMenuAndReturn(); }}
               className="flex w-full items-center rounded-full border border-[#262626] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
               style={{ fontSize: '14px' }}
             >
@@ -1028,10 +1193,10 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
             </button>
             <div className="mx-2 h-px bg-[#262626]" />
             <button
-              data-testid="ev-ctx-del-row"
+              role="menuitem" data-testid="ev-ctx-del-row"
               disabled={locked || (grid?.rows.length ?? 0) <= 1}
               title={locked ? 'Locked — unlock to adjust rows/columns' : (grid?.rows.length ?? 0) <= 1 ? 'Cannot delete the last row' : undefined}
-              onClick={() => deleteRow()}
+              onClick={() => { deleteRow(); closeEvMenuAndReturn(); }}
               className="flex w-full items-center rounded-full border border-[#262626] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
               style={{ fontSize: '14px' }}
             >
@@ -1051,10 +1216,10 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         return (
           <ChartLightbox
             imgSrc={lightboxOriginal || url}
-            annotations={cell.ann ?? []}
-            onPersistAnnotations={(ann) => persistCellAnnotations(rowId, colId, ann)}
-            onAnnotationsPreview={(ann) => { const g = gridRef.current; if (g) applyGrid(setCellIn(g, rowId, colId, { t: 'image', ann: sanitizeAnnotations(ann) })); }}
-            onClose={() => { setLightboxCell(null); if (gridRef.current) saveEventGrid(event.id, gridRef.current); }}
+            annotations={(previewAnn?.rowId === rowId && previewAnn?.colId === colId ? previewAnn.ann : cell.ann) ?? []}
+            onPersistAnnotations={(ann) => { setPreviewAnn(null); persistCellAnnotations(rowId, colId, ann); }}
+            onAnnotationsPreview={(ann) => setPreviewAnn({ rowId, colId, ann: sanitizeAnnotations(ann) })}
+            onClose={() => { setPreviewAnn(null); setLightboxCell(null); if (gridRef.current) saveEventGrid(event.id, gridRef.current); }}
             getOriginalUrl={async () => lightboxOriginal || getEventCellOriginalUrl(event.id, rowId, colId)}
             downloadSuggestedName={`Snowball ${event.name}.png`.replace(/[\\/:*?"<>|]+/g, '-')}
           />

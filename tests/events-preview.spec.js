@@ -10,7 +10,7 @@ import { makeChartPng } from './helpers/chart-png.js';
 // the user to approve before any push.
 test.use({ viewport: { width: 1700, height: 950 } });
 
-const OUT = '/home/hatch/workspace/your_files';
+import { OUT } from './helpers/screenshots.js';
 
 async function seed(page) {
   await page.goto('/');

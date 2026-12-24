@@ -28,13 +28,12 @@ describe('Key scans on startup (round-2 improvement 3)', () => {
     globalThis.__idbKeysCalls = 0;
   });
 
-  it('initStorage scans the keys twice in total, not three', async () => {
+  it('initStorage scans the keys once in total (round 15 M8)', async () => {
     await initStorage();
-    // One scan is the main metadata load; the second is the background
-    // thumbnail load, kicked off synchronously by initStorage — so by
-    // the time initStorage resolves, both scans have been issued. Before
-    // this change the week-doc migration ran its own scan on every
-    // startup as well, for three in total.
-    expect(globalThis.__idbKeysCalls).toBe(2);
+    // One scan total: the metadata load's key list is handed to the
+    // background thumbnail load (round 15). Before that the thumbnail
+    // load scanned again (two), and before round-2 improvement 3 the
+    // week-doc migration ran its own scan as well (three).
+    expect(globalThis.__idbKeysCalls).toBe(1);
   });
 });

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import './helpers/screenshots.js';
 import { makeChartPng } from './helpers/chart-png.js';
 
 // Round 12 keyboard-only walkthrough + UI correctness.
@@ -49,7 +50,7 @@ test('capsule below badge, invalid date hidden, footer + rem count, sticky heade
   const box = await page.getByTestId('weekday-header').boundingBox();
   const cont = await page.getByTestId('main-scroll-container').boundingBox();
   expect(Math.abs(box.y - cont.y)).toBeLessThan(3);
-  await page.screenshot({ path: '/home/hatch/workspace/your_files/round-12-wide.png' });
+  await page.screenshot({ path: `test-results/screenshots/round-12-wide.png` });
 });
 
 test('keyboard: week menu, remarks dialog trap/return, lightbox dblclick zoom + keyboard zoom', async ({ page }) => {
@@ -101,5 +102,5 @@ test('narrow header does not clip controls', async ({ page }) => {
   await seed(page);
   await expect(page.getByTestId('settings-btn')).toBeVisible();
   await expect(page.getByTestId('search-input')).toBeVisible();
-  await page.screenshot({ path: '/home/hatch/workspace/your_files/round-12-narrow.png' });
+  await page.screenshot({ path: `test-results/screenshots/round-12-narrow.png` });
 });

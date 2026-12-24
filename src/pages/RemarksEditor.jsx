@@ -1,4 +1,5 @@
-import ReactQuill from 'react-quill-new';
+import ReactQuill, { Quill } from 'react-quill-new';
+import { richTextClipboardMatchers } from '../data/sanitizeHtml.js';
 import 'react-quill-new/dist/quill.snow.css';
 
 /* ─── Remarks editor (lazy) ──────────────────────────────────────────────
@@ -9,6 +10,19 @@ import 'react-quill-new/dist/quill.snow.css';
    initial load. It loads only when the user actually opens a remarks
    modal. ─────────────────────────────────────────────────────────────── */
 
+/* Module-level constant: see NotesEditor — a fresh modules object
+   with matcher functions makes react-quill recreate the editor. */
+const REMARKS_MODULES = {
+  clipboard: { matchers: richTextClipboardMatchers(Quill.import('delta')) },
+  toolbar: [
+    [{ header: [1, 2, 3, false] }],
+    ['bold', 'italic', 'underline', 'strike'],
+    [{ list: 'ordered' }, { list: 'bullet' }],
+    ['link', 'image'],
+    ['clean'],
+  ],
+};
+
 export default function RemarksEditor({ value, onChange }) {
   return (
     <ReactQuill
@@ -17,15 +31,7 @@ export default function RemarksEditor({ value, onChange }) {
       onChange={onChange}
       placeholder="Start writing… (formatting toolbar available)"
       className="h-full min-h-[350px] text-on-surface"
-      modules={{
-        toolbar: [
-          [{ header: [1, 2, 3, false] }],
-          ['bold', 'italic', 'underline', 'strike'],
-          [{ list: 'ordered' }, { list: 'bullet' }],
-          ['link', 'image'],
-          ['clean'],
-        ],
-      }}
+      modules={REMARKS_MODULES}
     />
   );
 }

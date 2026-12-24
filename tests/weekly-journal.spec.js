@@ -42,8 +42,9 @@ test.describe('Weekly Journal', () => {
       const cs = getComputedStyle(el);
       return { bg: cs.backgroundColor, weight: cs.fontWeight, color: cs.color };
     });
-    expect(style.bg).toBe('rgb(0, 0, 0)');
-    expect(style.weight).toBe('700');
+    // Matte-black header controls are #050505 (2026-12-24, screenshot-approved).
+    expect(style.bg).toBe('rgb(5, 5, 5)');
+    expect(style.weight).toBe('900'); // thick white text, same change
     expect(style.color).toBe('rgb(255, 255, 255)');
   });
 
@@ -94,7 +95,6 @@ test.describe('Weekly Journal', () => {
     // Count initial rows (just counting how many week rows there are)
     // The initial rows are rendered from localStorage/default state.
     // Let's check how many elements match the pattern week-row-
-    const initialRows = await page.locator('[data-testid^="week-row-"]').count();
 
     // Click the add week button
     await page.getByTestId('add-week-btn').click();

@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { AnnArrow, PencilStroke } from './annIcons.jsx';
 import { ANN_ARROW_STYLE } from './annMarks.js';
 
@@ -8,8 +9,9 @@ import { ANN_ARROW_STYLE } from './annMarks.js';
    wrapping box to the displayed picture rect; marks are in % coords.
    Not interactive: open the fullscreen chart to move, edit or delete
    a mark. Extracted from TradeDetail.jsx 2026-12-11. */
-export default function ReadOnlyMarks({ annotations, testId = 'inline-ann-mark' }) {
-  return (Array.isArray(annotations) ? annotations : []).map((a) => {
+// Round 14: per-mark memo — a preview frame that moves one mark no
+// longer re-renders every read-only mark behind the lightbox.
+const ReadOnlyMark = memo(function ReadOnlyMark({ a, testId }) {
     if (a.type === 'line') {
       return (
         <div key={a.id} data-testid={testId} data-ann-type="line"
@@ -64,5 +66,10 @@ export default function ReadOnlyMarks({ annotations, testId = 'inline-ann-mark' 
         <AnnArrow color={style.color} dir={style.dir} size={26} />
       </div>
     );
-  });
+});
+
+export default function ReadOnlyMarks({ annotations, testId = 'inline-ann-mark' }) {
+  return (Array.isArray(annotations) ? annotations : []).map((a) => (
+    <ReadOnlyMark key={a.id} a={a} testId={testId} />
+  ));
 }

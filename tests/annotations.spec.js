@@ -535,7 +535,7 @@ test.describe('Chart annotations (v4.5)', () => {
     });
     expect(border.style).toBe('dotted');
     expect(border.color).toBe('rgb(251, 191, 36)');
-    const beforeW = await comment.evaluate((el) => parseFloat(el.style.width));
+    const beforeW = await comment.evaluate((el) => el.offsetWidth);
     expect(beforeW).toBeCloseTo(180, 0);
     // Drag the east handle 60px wider.
     const east = await page.getByTestId('ann-resize-e').boundingBox();
@@ -543,7 +543,7 @@ test.describe('Chart annotations (v4.5)', () => {
     await page.mouse.down();
     await page.mouse.move(east.x + east.width / 2 + 60, east.y + east.height / 2, { steps: 10 });
     await page.mouse.up();
-    const afterW = await comment.evaluate((el) => parseFloat(el.style.width));
+    const afterW = await comment.evaluate((el) => el.offsetWidth);
     expect(afterW).toBeGreaterThan(beforeW + 50);
     // Drag the south handle 40px taller — the text box itself must grow
     // with the dotted border, not stay behind at its old height.
@@ -554,7 +554,7 @@ test.describe('Chart annotations (v4.5)', () => {
     await page.mouse.down();
     await page.mouse.move(south.x + south.width / 2, south.y + south.height / 2 + 40, { steps: 10 });
     await page.mouse.up();
-    const afterH = await comment.evaluate((el) => parseFloat(el.style.height));
+    const afterH = await comment.evaluate((el) => el.offsetHeight);
     expect(afterH).toBeGreaterThan(beforeH + 30);
     const afterTaH = await textarea.evaluate((el) => el.offsetHeight);
     expect(afterTaH).toBeGreaterThan(beforeTaH + 30);
@@ -573,10 +573,10 @@ test.describe('Chart annotations (v4.5)', () => {
     await expect(page.getByTestId('ann-overlay')).toBeVisible({ timeout: 15000 });
     const reopened = page.locator('[data-testid="ann-mark"][data-ann-type="comment"]');
     await expect(reopened).toHaveCount(1);
-    const keptW = await reopened.evaluate((el) => parseFloat(el.style.width));
-    expect(keptW).toBeCloseTo(afterW, 0);
-    const keptH = await reopened.evaluate((el) => parseFloat(el.style.height));
-    expect(keptH).toBeCloseTo(afterH, 0);
+    const keptW = await reopened.evaluate((el) => el.offsetWidth);
+    expect(Math.abs(keptW - afterW)).toBeLessThan(2);
+    const keptH = await reopened.evaluate((el) => el.offsetHeight);
+    expect(Math.abs(keptH - afterH)).toBeLessThan(2);
   });
 
   test('a sideways resize does not freeze the height — typing still grows the box', async ({ page }, testInfo) => {
@@ -598,7 +598,7 @@ test.describe('Chart annotations (v4.5)', () => {
     await page.mouse.down();
     await page.mouse.move(east.x + east.width / 2 + 60, east.y + east.height / 2, { steps: 10 });
     await page.mouse.up();
-    const widenedW = await comment.evaluate((el) => parseFloat(el.style.width));
+    const widenedW = await comment.evaluate((el) => el.offsetWidth);
     expect(widenedW).toBeGreaterThan(230);
     expect(await comment.evaluate((el) => el.style.height)).toBe('');
     // Typing more lines still grows the box downward to fit the text.

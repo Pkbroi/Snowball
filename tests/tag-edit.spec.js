@@ -5,7 +5,7 @@ import { test, expect } from '@playwright/test';
 // the text removes the tag, renaming onto an existing tag merges.
 
 test.use({ viewport: { width: 1700, height: 950 } });
-const OUT = '/home/hatch/workspace/your_files';
+import { OUT } from './helpers/screenshots.js';
 
 async function openDayWithTags(page, tagsToAdd) {
   await page.goto('/');
