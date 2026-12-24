@@ -786,7 +786,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
         setAnnMenuId(null);
         setClearArmed(false);
       }}
-      className={`lb-glass-btn w-9 h-9 rounded-full flex items-center justify-center transition-colors ${annTool === tool ? 'lb-glass-active' : ''}`}
+      className={`lb-float-btn w-9 h-9 rounded-full flex items-center justify-center transition-colors ${annTool === tool ? 'lb-glass-active' : ''}`}
     >
       {content}
     </button>
@@ -851,7 +851,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
           {picRect && (
             <div
               data-testid="ann-toolbar"
-              className="lb-glass-panel absolute top-4 left-1/2 -translate-x-1/2 z-[70] flex flex-row items-center gap-1 rounded-full p-1.5"
+              className="lb-glass-panel absolute top-[6px] left-1/2 -translate-x-1/2 z-[70] flex flex-row items-center gap-1 rounded-full p-1.5"
               onClick={(e) => e.stopPropagation()}
               onPointerDown={(e) => e.stopPropagation()}
             >
@@ -867,10 +867,10 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
               {annToolBtn('arrow-yellow', 'Yellow marker arrow', <AnnArrow color="#eab308" dir="down" size={20} />)}
               {annToolBtn('comment', 'Comment box', <span className="material-symbols-outlined text-[20px]">add_comment</span>)}
               <div className="h-6 border-l border-outline-variant/50" />
-              <button data-testid="ann-delete" title="Delete selected mark" aria-label="Delete selected mark" disabled={!selectedAnnId} onClick={(e) => { e.stopPropagation(); deleteSelectedAnn(); }} className="lb-glass-btn w-9 h-9 rounded-full flex items-center justify-center disabled:opacity-30 transition-colors">
+              <button data-testid="ann-delete" title="Delete selected mark" aria-label="Delete selected mark" disabled={!selectedAnnId} onClick={(e) => { e.stopPropagation(); deleteSelectedAnn(); }} className="lb-float-btn w-9 h-9 rounded-full flex items-center justify-center disabled:opacity-30 transition-colors">
                 <span className="material-symbols-outlined text-[20px]">delete</span>
               </button>
-              <button data-testid="ann-clear" title={clearArmed ? 'Tap again to clear all marks' : 'Clear all marks'} aria-label="Clear all marks" disabled={annotations.length === 0} onClick={(e) => { e.stopPropagation(); if (clearArmed) { annDragRef.current = null; resizeDragRef.current = null; trendEndRef.current = null; persistAnnotations([]); setSelectedAnnId(null); setAnnMenuId(null); setClearArmed(false); } else { setClearArmed(true); setTimeout(() => setClearArmed(false), 3000); } }} className={`lb-glass-btn w-9 h-9 rounded-full flex items-center justify-center transition-colors disabled:opacity-30 ${clearArmed ? 'lb-glass-armed' : ''}`}>
+              <button data-testid="ann-clear" title={clearArmed ? 'Tap again to clear all marks' : 'Clear all marks'} aria-label="Clear all marks" disabled={annotations.length === 0} onClick={(e) => { e.stopPropagation(); if (clearArmed) { annDragRef.current = null; resizeDragRef.current = null; trendEndRef.current = null; persistAnnotations([]); setSelectedAnnId(null); setAnnMenuId(null); setClearArmed(false); } else { setClearArmed(true); setTimeout(() => setClearArmed(false), 3000); } }} className={`lb-float-btn w-9 h-9 rounded-full flex items-center justify-center transition-colors disabled:opacity-30 ${clearArmed ? 'lb-glass-armed' : ''}`}>
                 <span className="material-symbols-outlined text-[20px]">delete_sweep</span>
               </button>
             </div>

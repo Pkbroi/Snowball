@@ -1676,3 +1676,11 @@ Not pushed, no exe (per instruction).
   in round 11; full-copy memory remains).
 Never claim all 73 fixed: the four rounds closed their plans;
 the deferred/partial items above remain open by name.
+
+## Matte buttons + panel glass (2026-12-24, screenshot-approved)
+First/detail buttons deep matte black #050505, thick white text
+(900), light perimeter flare only; active toggle solid white.
+Header buttons shrunk to fit text, consistent row padding, fixed px.
+Fullscreen top panel: panel-only liquid glass, symbols floating,
+active tool white circle, panel at chart top margin (top 6px);
+download/close/zoom unchanged. vitest 201/201, targeted 29/29.

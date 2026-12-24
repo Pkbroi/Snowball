@@ -195,17 +195,38 @@ img { -webkit-user-drag: none; user-drag: none; }
   backdrop-filter: blur(14px) saturate(1.4);
   -webkit-backdrop-filter: blur(14px) saturate(1.4);
 }
-.glass-header button, .glass-header input {
-  /* Round 11: the header itself is the ONE blurred layer; blurring
-     every descendant button/input (menus included) multiplied the
-     compositor cost for a near-invisible effect. Slightly deeper
-     fill keeps the same look over the blurred header. */
-  background: rgba(20,20,20,.72) !important;
-  border: 1px solid rgba(255,255,255,.25) !important;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.4), 0 4px 14px rgba(0,0,0,.55) !important;
+/* Matte buttons (2026-12-24, screenshot-approved): deep matte black,
+   thick white text, liquid-glass flare lightly around the perimeter
+   only. Header buttons shrunk to fit their text (fixed px, consistent
+   height/padding in the row; no screen/zoom scaling). */
+.glass-header { gap: 8px !important; }
+.glass-header button, .glass-header input,
+[data-testid="detail-header"] button, .detail-glass-btn {
+  background: #050505 !important;
+  color: #ffffff !important;
+  font-weight: 900 !important;
+  letter-spacing: .01em !important;
+  border: 1px solid rgba(255,255,255,.14) !important;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.16), inset 0 -1px 0 rgba(255,255,255,.05), 0 2px 8px rgba(0,0,0,.5) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
-.glass-header button.bg-white, .glass-header .glass-solid {
+.glass-header button *, [data-testid="detail-header"] button *, .detail-glass-btn * {
+  color: #ffffff !important;
+  font-weight: 900 !important;
+}
+.glass-header button:not(.w-full) {
+  padding-left: 8px !important;
+  padding-right: 8px !important;
+  min-width: 0 !important;
+  width: auto !important;
+}
+.glass-header button.bg-white, .glass-header .glass-solid,
+[data-testid="detail-header"] button.bg-white {
   background: #ffffff !important;
+  color: #000000 !important;
+}
+.glass-header button.bg-white *, [data-testid="detail-header"] button.bg-white * {
   color: #000000 !important;
 }
 .glass-capsule {
@@ -223,21 +244,6 @@ img { -webkit-user-drag: none; user-drag: none; }
   background: transparent !important; border: none !important;
   box-shadow: none !important; backdrop-filter: none !important;
 }
-[data-testid="detail-header"] button {
-  background: rgba(20,20,20,.72) !important;
-  border: 1px solid rgba(255,255,255,.25) !important;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.4), 0 4px 14px rgba(0,0,0,.55) !important;
-}
-.detail-glass-btn {
-  /* Fixed floating buttons over scrolling content: the few places
-     a real backdrop blur is visible, so it stays here only. */
-  background: rgba(20,20,20,.55) !important;
-  backdrop-filter: blur(10px) saturate(1.5);
-  -webkit-backdrop-filter: blur(10px) saturate(1.5);
-  border: 1px solid rgba(255,255,255,.25) !important;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.4), 0 4px 14px rgba(0,0,0,.55) !important;
-}
-[data-testid="detail-header"] button.bg-white { background: #ffffff !important; color: #000000 !important; }
 
 /* Fullscreen chart liquid glass (round 11, screenshot-approved
    prototype): toolbar/zoom panels are deep-black glass capsules,
@@ -271,6 +277,27 @@ img { -webkit-user-drag: none; user-drag: none; }
   background: rgba(127,29,29,.9) !important;
   color: #fecaca !important;
 }
+/* Top toolbar (2026-12-24, screenshot-approved): panel only is liquid
+   glass; tool symbols float on it with no button circles. Active tool
+   keeps its solid white circle; clear-armed stays red. */
+.lb-float-btn {
+  background: transparent !important;
+  color: #ffffff !important;
+  border: none !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border-radius: 999px !important;
+}
+.lb-float-btn:hover { background: rgba(255,255,255,.10) !important; }
+.lb-float-btn.lb-glass-active {
+  background: #ffffff !important;
+  color: #000000 !important;
+}
+.lb-float-btn.lb-glass-armed {
+  background: rgba(127,29,29,.9) !important;
+  color: #fecaca !important;
+}
 
 /* Round 12 a11y: visible keyboard focus over glass. The glass
    box-shadows (!important) used to swallow focus rings entirely. */
@@ -279,7 +306,7 @@ textarea:focus-visible, a:focus-visible, [tabindex]:focus-visible {
   outline: 2px solid #ffffff !important;
   outline-offset: 2px;
 }
-.glass-header button:focus-visible, .lb-glass-btn:focus-visible,
+.glass-header button:focus-visible, .lb-glass-btn:focus-visible, .lb-float-btn:focus-visible,
 .glass-capsule:focus-visible, .detail-glass-btn:focus-visible {
   outline: 2px solid #ffffff !important;
   outline-offset: 2px;
