@@ -203,7 +203,11 @@ export async function validateImageBlob(blob) {
  *  (validated on import), so an ann_/notes_ key whose week id
  *  contains '__thumb_' is never mistaken for a derived tier. */
 export const isDerivedKey = (k) => typeof k === 'string'
-  && /^sb_ds_[^_]+(?:_[^_]+)*?__(thumb|med)_.+$/.test(k);
+  && (/^sb_ds_[^_]+(?:_[^_]+)*?__(thumb|med)_.+$/.test(k)
+    // Round 11: event pictures gained a thumbnail tier
+    // (sb_ev_<id>__thumb_<row>_<col>); derived, excluded/promoted
+    // exactly like dataset tiers.
+    || /^sb_ev_[^_]+(?:_[^_]+)*?__thumb_.+$/.test(k));
 export const isImageKey = (k) => typeof k === 'string'
   && (/^sb_ds_[^_]+(?:_[^_]+)*?__img_.+$/.test(k)
     || /^sb_ev_[^_]+(?:_[^_]+)*?__img_.+$/.test(k));
@@ -425,7 +429,7 @@ export const parseBackup = async (
     for (const [k] of normalised) {
       if (!k.startsWith('sb_ev_')) continue;
       const rest = k.slice('sb_ev_'.length);
-      const imgAt = rest.indexOf('__img_');
+      const imgAt = rest.search(/__(img|thumb)_/);
       const id = imgAt === -1 ? rest : rest.slice(0, imgAt);
       if (!eventIds.has(id)) {
         throw new Error(`Invalid backup: it contains data for event "${id}", which is not in the events list. Nothing was changed.`);
@@ -478,7 +482,7 @@ export const parseBackup = async (
   // cell. Reject before the wipe.
   const presentAllImg = new Set(imageEntries.map(([k]) => k));
   for (const [k, v] of otherEntries) {
-    if (!k.startsWith('sb_ev_') || k.includes('__img_')) continue;
+    if (!k.startsWith('sb_ev_') || k.includes('__img_') || k.includes('__thumb_')) continue;
     const rows = v && typeof v === 'object' && Array.isArray(v.rows) ? v.rows : [];
     for (const row of rows) {
       const cells = row && typeof row === 'object' && row.cells && typeof row.cells === 'object' ? row.cells : {};

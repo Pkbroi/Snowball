@@ -196,9 +196,11 @@ img { -webkit-user-drag: none; user-drag: none; }
   -webkit-backdrop-filter: blur(14px) saturate(1.4);
 }
 .glass-header button, .glass-header input {
-  background: rgba(20,20,20,.55) !important;
-  backdrop-filter: blur(10px) saturate(1.5);
-  -webkit-backdrop-filter: blur(10px) saturate(1.5);
+  /* Round 11: the header itself is the ONE blurred layer; blurring
+     every descendant button/input (menus included) multiplied the
+     compositor cost for a near-invisible effect. Slightly deeper
+     fill keeps the same look over the blurred header. */
+  background: rgba(20,20,20,.72) !important;
   border: 1px solid rgba(255,255,255,.25) !important;
   box-shadow: inset 0 1px 0 rgba(255,255,255,.4), 0 4px 14px rgba(0,0,0,.55) !important;
 }
@@ -208,11 +210,11 @@ img { -webkit-user-drag: none; user-drag: none; }
 }
 .glass-capsule {
   border-radius: 999px !important;
+  /* Round 11: 92% opaque — a backdrop blur behind it is invisible,
+     so it is dropped; the glass read is the edge + specular top. */
   background: rgba(0,0,0,.92) !important;
   color: #ffffff !important;
   font-weight: 700 !important;
-  backdrop-filter: blur(10px) saturate(1.5);
-  -webkit-backdrop-filter: blur(10px) saturate(1.5);
   border: 1px solid rgba(255,255,255,.25) !important;
   box-shadow: inset 0 1px 0 rgba(255,255,255,.4), 0 4px 14px rgba(0,0,0,.55) !important;
 }
@@ -221,7 +223,14 @@ img { -webkit-user-drag: none; user-drag: none; }
   background: transparent !important; border: none !important;
   box-shadow: none !important; backdrop-filter: none !important;
 }
-.detail-glass-btn, [data-testid="detail-header"] button {
+[data-testid="detail-header"] button {
+  background: rgba(20,20,20,.72) !important;
+  border: 1px solid rgba(255,255,255,.25) !important;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.4), 0 4px 14px rgba(0,0,0,.55) !important;
+}
+.detail-glass-btn {
+  /* Fixed floating buttons over scrolling content: the few places
+     a real backdrop blur is visible, so it stays here only. */
   background: rgba(20,20,20,.55) !important;
   backdrop-filter: blur(10px) saturate(1.5);
   -webkit-backdrop-filter: blur(10px) saturate(1.5);
@@ -229,3 +238,36 @@ img { -webkit-user-drag: none; user-drag: none; }
   box-shadow: inset 0 1px 0 rgba(255,255,255,.4), 0 4px 14px rgba(0,0,0,.55) !important;
 }
 [data-testid="detail-header"] button.bg-white { background: #ffffff !important; color: #000000 !important; }
+
+/* Fullscreen chart liquid glass (round 11, screenshot-approved
+   prototype): toolbar/zoom panels are deep-black glass capsules,
+   tool buttons glass circles. The panels carry the ONE backdrop
+   blur each; buttons inside are solid deep black (blur behind a
+   button inside an already-blurred panel is invisible). Active
+   tool inverts to solid white so it stays unmistakable. */
+.lb-glass-panel {
+  background: rgba(0,0,0,.75) !important;
+  backdrop-filter: blur(14px) saturate(1.4);
+  -webkit-backdrop-filter: blur(14px) saturate(1.4);
+  border: 1px solid rgba(255,255,255,.22) !important;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.35), 0 6px 20px rgba(0,0,0,.6) !important;
+  border-radius: 999px !important;
+}
+.lb-glass-btn {
+  background: rgba(0,0,0,.85) !important;
+  color: #ffffff !important;
+  font-weight: 700 !important;
+  border: 1px solid rgba(255,255,255,.25) !important;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.4), 0 4px 14px rgba(0,0,0,.55) !important;
+  border-radius: 999px !important;
+}
+.lb-glass-btn:hover { background: rgba(40,40,40,.9) !important; }
+.lb-glass-btn.lb-glass-active {
+  background: #ffffff !important;
+  color: #000000 !important;
+  border-color: #ffffff !important;
+}
+.lb-glass-btn.lb-glass-armed {
+  background: rgba(127,29,29,.9) !important;
+  color: #fecaca !important;
+}

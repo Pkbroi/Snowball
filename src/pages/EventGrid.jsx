@@ -1,5 +1,5 @@
 import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
-import { getEventCellImage, getEventGrid, saveEventGrid, scheduleEventGridSave, revokeEventCellImages, setEventCellImage, deleteEventCellImage, deleteEventColumn, deleteEventRow, onEventSaveStatus, getFailedEventSaves } from '../data/storage.js';
+import { getEventCellImage, getEventCellOriginalUrl, getEventGrid, saveEventGrid, scheduleEventGridSave, revokeEventCellImages, setEventCellImage, deleteEventCellImage, deleteEventColumn, deleteEventRow, onEventSaveStatus, getFailedEventSaves } from '../data/storage.js';
 import { validateDecodableImage, sanitizeAnnotations } from '../data/exportChart.js';
 import ChartLightbox from '../components/ChartLightbox.jsx';
 import ReadOnlyMarks from '../components/ReadOnlyMarks.jsx';
@@ -263,6 +263,12 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   const [lightboxCell, setLightboxCell] = useState(null); // { rowId, colId } — picture open fullscreen
   const [saveFailed, setSaveFailed] = useState(false);
   const [visibleKeys, setVisibleKeys] = useState(() => new Set()); // cells near the viewport (MED 19 lazy fetch)
+  // Round 11 row virtualisation: only a window of rows mounts when
+  // the grid is tall; spacers keep total height/scrollbar honest.
+  // kbNav already scrolls + retries for unmounted target rows.
+  const [rowWindow, setRowWindow] = useState({ start: 0, end: 80 });
+  const gridBodyRef = useRef(null);
+  const [lightboxOriginal, setLightboxOriginal] = useState(null);
   const gridRef = useRef(null);
   gridRef.current = grid;
   const resizeCleanupRef = useRef(null); // L7: active resize-drag listener cleanup
@@ -306,7 +312,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   useImperativeHandle(ref, () => ({
     addRow() {
       const g = gridRef.current;
-      if (!g) return;
+      if (!g || g.rows.length >= MAX_ROWS) return; // round 11 cap = sanitise cap
       // Locked: the new row copies the last row's height, so the
       // locked-in dimensions carry down the grid.
       const h = g.locked && g.rows.length ? g.rows[g.rows.length - 1].h : 120;
@@ -387,7 +393,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         fresh.forEach((k) => next.add(k));
         return next;
       });
-    }, { rootMargin: '800px' });
+    }, { rootMargin: '300px' }); // round 11: tighter preload margin
     observerRef.current = io;
     cellElsRef.current.forEach((el) => io.observe(el));
     return () => { io.disconnect(); observerRef.current = null; };
@@ -437,6 +443,70 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     // batch may become needed.
   }, [grid, event.id, visibleKeys, lightboxCell, imgUrls]);
 
+  // Round 11: compute the mounted row window from scroll position.
+  useEffect(() => {
+    if (!grid || grid.rows.length <= 80) { setRowWindow({ start: 0, end: grid?.rows.length ?? 0 }); return undefined; }
+    let raf = 0;
+    const compute = () => {
+      raf = 0;
+      const el = gridBodyRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const z = zoomRef.current || 1;
+      const viewTop = Math.max(0, -rect.top) / z;
+      const viewBottom = viewTop + window.innerHeight / z;
+      let acc = 0; let start = 0; let end = grid.rows.length;
+      for (let i = 0; i < grid.rows.length; i++) {
+        const h = grid.rows[i].h;
+        if (acc + h < viewTop - 600) start = i + 1;
+        if (acc > viewBottom + 600) { end = i; break; }
+        acc += h;
+      }
+      // Always mount rows being edited / menu'd / selected / open.
+      const keep = [editingRef.current?.rowId, menuRef.current?.rowId, selected?.rowId, lightboxCell?.rowId];
+      for (const id of keep) {
+        const i = grid.rows.findIndex((r) => r.id === id);
+        if (i >= 0) { start = Math.min(start, i); end = Math.max(end, i + 1); }
+      }
+      setRowWindow((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
+    };
+    const onScroll = () => { if (!raf) raf = requestAnimationFrame(compute); };
+    compute();
+    document.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', onScroll);
+    return () => { document.removeEventListener('scroll', onScroll, true); window.removeEventListener('resize', onScroll); if (raf) cancelAnimationFrame(raf); };
+  }, [grid, selected, lightboxCell]);
+
+  // Round 11: prune picture URL/natural state for cells that are no
+  // longer image cells (maps only grew before).
+  useEffect(() => {
+    if (!grid) return;
+    const live = new Set();
+    for (const row of grid.rows) for (const col of grid.cols) {
+      if (row.cells[col.id]?.t === 'image') live.add(`${row.id}|${col.id}`);
+    }
+    setImgUrls((prev) => {
+      const dead = Object.keys(prev).filter((k) => !live.has(k));
+      if (!dead.length) return prev;
+      const next = { ...prev }; dead.forEach((k) => delete next[k]); return next;
+    });
+    setImgNatural((prev) => {
+      const dead = Object.keys(prev).filter((k) => !live.has(k));
+      if (!dead.length) return prev;
+      const next = { ...prev }; dead.forEach((k) => delete next[k]); return next;
+    });
+  }, [grid]);
+
+  // Round 11: fullscreen shows the ORIGINAL; grid shows the thumb.
+  useEffect(() => {
+    if (!lightboxCell) { setLightboxOriginal(null); return undefined; }
+    let cancelled = false; let url = null;
+    getEventCellOriginalUrl(event.id, lightboxCell.rowId, lightboxCell.colId)
+      .then((u) => { url = u; if (!cancelled) setLightboxOriginal(u); else if (u) URL.revokeObjectURL(u); })
+      .catch(() => {});
+    return () => { cancelled = true; if (url) URL.revokeObjectURL(url); };
+  }, [lightboxCell, event.id]);
+
   // Escape closes the context menu, and clears a selected picture.
   // Not while the fullscreen chart is open: Escape there belongs to
   // the lightbox (disarm tool / close), and clearing the selection
@@ -480,6 +550,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     if (!m) return;
     const g = gridRef.current;
     if (!g) return;
+    if (g.cols.length >= MAX_COLS) { setMenu(null); return; } // round 11 cap
     const idx = g.cols.findIndex((c) => c.id === m.colId);
     if (idx < 0) return;
     const at = side === 'left' ? idx : idx + 1;
@@ -869,8 +940,11 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         <div className="py-16 text-center text-on-surface-variant font-label-md text-label-md">Loading event…</div>
       ) : (
         <div className="p-[calc(16px*var(--tz))]">
-          <div style={{ zoom: zoom || 1 }} className="inline-block">
-            {grid.rows.map((row, rowIndex) => (
+          <div ref={gridBodyRef} style={{ zoom: zoom || 1 }} className="inline-block" data-testid="event-grid-body" data-mounted-rows={Math.min(rowWindow.end, grid.rows.length) - rowWindow.start}>
+            {rowWindow.start > 0 && (
+              <div aria-hidden="true" style={{ height: grid.rows.slice(0, rowWindow.start).reduce((a, r) => a + r.h, 0) }} />
+            )}
+            {grid.rows.slice(rowWindow.start, rowWindow.end).map((row, i) => { const rowIndex = rowWindow.start + i; return (
               <div key={row.id} data-testid={`event-row-${row.id}`} className="flex relative" style={{ height: row.h }}>
                 {grid.cols.map((col, colIndex) => {
                   const cell = row.cells[col.id];
@@ -897,7 +971,10 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
                   );
                 })}
               </div>
-            ))}
+            ); })}
+            {rowWindow.end < grid.rows.length && (
+              <div aria-hidden="true" style={{ height: grid.rows.slice(rowWindow.end).reduce((a, r) => a + r.h, 0) }} />
+            )}
           </div>
         </div>
       )}
@@ -970,12 +1047,12 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         const url = imgUrls[`${rowId}|${colId}`];
         return (
           <ChartLightbox
-            imgSrc={url}
+            imgSrc={lightboxOriginal || url}
             annotations={cell.ann ?? []}
             onPersistAnnotations={(ann) => persistCellAnnotations(rowId, colId, ann)}
             onAnnotationsPreview={(ann) => { const g = gridRef.current; if (g) applyGrid(setCellIn(g, rowId, colId, { t: 'image', ann: sanitizeAnnotations(ann) })); }}
             onClose={() => { setLightboxCell(null); if (gridRef.current) saveEventGrid(event.id, gridRef.current); }}
-            getOriginalUrl={async () => url}
+            getOriginalUrl={async () => lightboxOriginal || getEventCellOriginalUrl(event.id, rowId, colId)}
             downloadSuggestedName={`Snowball ${event.name}.png`.replace(/[\\/:*?"<>|]+/g, '-')}
           />
         );

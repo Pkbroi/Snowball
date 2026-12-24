@@ -197,6 +197,26 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
   // The trend line's first point is set; the second follows the cursor.
   const [trendDraft, setTrendDraft] = useState(null);
   const trendDraftRef = useRef(null);
+  // Round 11 annotation preview rAF/local draft: pointermove can
+  // fire far faster than frames; drafts live in refs (local) and
+  // state/preview updates coalesce to one per animation frame.
+  const previewRafRef = useRef(0);
+  const previewPendingRef = useRef(null);
+  const schedulePreview = (fn) => {
+    previewPendingRef.current = fn;
+    if (previewRafRef.current) return;
+    previewRafRef.current = requestAnimationFrame(() => {
+      previewRafRef.current = 0;
+      const run = previewPendingRef.current;
+      previewPendingRef.current = null;
+      run?.();
+    });
+  };
+  const cancelPreview = () => {
+    if (previewRafRef.current) cancelAnimationFrame(previewRafRef.current);
+    previewRafRef.current = 0;
+    previewPendingRef.current = null;
+  };
   // A double-click press on a trend line that may become a move-drag.
   const trendMoveRef = useRef(null);
   // An endpoint-dot drag on a selected trend line.
@@ -402,7 +422,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
     if (!p) return;
     d.x2 = p.x;
     d.y2 = p.y;
-    setTrendDraft({ ...d });
+    schedulePreview(() => { if (trendDraftRef.current) setTrendDraft({ ...trendDraftRef.current }); });
   };
 
   // Leaving the trendline tool cancels a half-drawn line (Escape, the
@@ -436,7 +456,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
       return d.end === 'start' ? { ...a, x1: p.x, y1: p.y } : { ...a, x2: p.x, y2: p.y };
     });
     d.latest = next;
-    onAnnotationsPreview?.(next);
+    schedulePreview(() => onAnnotationsPreview?.(d.latest ?? next));
   };
   const onTrendEndPointerUp = (e) => {
     const d = trendEndRef.current;
@@ -464,12 +484,13 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
     const last = d.points[d.points.length - 1];
     if (last && Math.hypot(p.x - last[0], p.y - last[1]) < 0.15) return;
     d.points.push([p.x, p.y]);
-    setPencilDraft([...d.points]);
+    schedulePreview(() => { if (pencilDrawRef.current) setPencilDraft([...pencilDrawRef.current.points]); });
   };
   const endPencilDraw = (e) => {
     const d = pencilDrawRef.current;
     if (!d || d.pointerId !== e.pointerId) return;
     pencilDrawRef.current = null;
+    cancelPreview();
     // A tap with no drag is a dot, not an empty stroke.
     const pts = d.points.length < 2 ? [d.points[0], d.points[0]] : d.points;
     setPencilDraft(null);
@@ -549,7 +570,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
       return { ...a, x: clamp01(d.origX + dxPct), y: clamp01(d.origY + dyPct) };
     });
     d.latest = next;
-    onAnnotationsPreview?.(next);
+    schedulePreview(() => onAnnotationsPreview?.(d.latest ?? next));
   };
   const onAnnPointerUp = (e) => {
     const d = annDragRef.current;
@@ -696,7 +717,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
       return out;
     });
     d.latest = next;
-    onAnnotationsPreview?.(next);
+    schedulePreview(() => onAnnotationsPreview?.(d.latest ?? next));
   };
   const onResizePointerUp = (e) => {
     const d = resizeDragRef.current;
@@ -740,7 +761,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
         setAnnMenuId(null);
         setClearArmed(false);
       }}
-      className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors ${annTool === tool ? 'bg-white text-black' : 'text-on-surface hover:bg-surface-bright'}`}
+      className={`lb-glass-btn w-9 h-9 rounded-full flex items-center justify-center transition-colors ${annTool === tool ? 'lb-glass-active' : ''}`}
     >
       {content}
     </button>
@@ -787,7 +808,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
               data-testid="chart-download-btn"
               title="Download chart with markers (full quality PNG)"
               aria-label="Download chart with markers"
-              className="absolute top-4 right-16 flex items-center justify-center w-10 h-10 rounded-full bg-surface-container border border-outline-variant text-on-surface hover:bg-surface-bright transition-colors z-[60] cursor-default disabled:opacity-40"
+              className="lb-glass-btn absolute top-4 right-16 flex items-center justify-center w-10 h-10 rounded-full transition-colors z-[60] cursor-default disabled:opacity-40"
             >
               <span className="material-symbols-outlined">download</span>
             </button>
@@ -795,7 +816,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
 
           <button
             onClick={onClose}
-            className="absolute top-4 right-4 flex items-center justify-center w-10 h-10 rounded-full bg-surface-container border border-outline-variant text-on-surface hover:bg-surface-bright transition-colors z-[60] cursor-default"
+            className="lb-glass-btn absolute top-4 right-4 flex items-center justify-center w-10 h-10 rounded-full transition-colors z-[60] cursor-default"
           >
             <span className="material-symbols-outlined">close</span>
           </button>
@@ -804,7 +825,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
           {picRect && (
             <div
               data-testid="ann-toolbar"
-              className="absolute top-4 left-1/2 -translate-x-1/2 z-[70] flex flex-row items-center gap-1 rounded-full bg-surface-container/90 border border-outline-variant p-1.5"
+              className="lb-glass-panel absolute top-4 left-1/2 -translate-x-1/2 z-[70] flex flex-row items-center gap-1 rounded-full p-1.5"
               onClick={(e) => e.stopPropagation()}
               onPointerDown={(e) => e.stopPropagation()}
             >
@@ -820,10 +841,10 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
               {annToolBtn('arrow-yellow', 'Yellow marker arrow', <AnnArrow color="#eab308" dir="down" size={20} />)}
               {annToolBtn('comment', 'Comment box', <span className="material-symbols-outlined text-[20px]">add_comment</span>)}
               <div className="h-6 border-l border-outline-variant/50" />
-              <button data-testid="ann-delete" title="Delete selected mark" aria-label="Delete selected mark" disabled={!selectedAnnId} onClick={(e) => { e.stopPropagation(); deleteSelectedAnn(); }} className="w-9 h-9 rounded-full flex items-center justify-center text-on-surface hover:bg-surface-bright disabled:opacity-30 transition-colors">
+              <button data-testid="ann-delete" title="Delete selected mark" aria-label="Delete selected mark" disabled={!selectedAnnId} onClick={(e) => { e.stopPropagation(); deleteSelectedAnn(); }} className="lb-glass-btn w-9 h-9 rounded-full flex items-center justify-center disabled:opacity-30 transition-colors">
                 <span className="material-symbols-outlined text-[20px]">delete</span>
               </button>
-              <button data-testid="ann-clear" title={clearArmed ? 'Tap again to clear all marks' : 'Clear all marks'} aria-label="Clear all marks" disabled={annotations.length === 0} onClick={(e) => { e.stopPropagation(); if (clearArmed) { annDragRef.current = null; resizeDragRef.current = null; trendEndRef.current = null; persistAnnotations([]); setSelectedAnnId(null); setAnnMenuId(null); setClearArmed(false); } else { setClearArmed(true); setTimeout(() => setClearArmed(false), 3000); } }} className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors disabled:opacity-30 ${clearArmed ? 'bg-red-500/20 text-red-400' : 'text-on-surface hover:bg-surface-bright'}`}>
+              <button data-testid="ann-clear" title={clearArmed ? 'Tap again to clear all marks' : 'Clear all marks'} aria-label="Clear all marks" disabled={annotations.length === 0} onClick={(e) => { e.stopPropagation(); if (clearArmed) { annDragRef.current = null; resizeDragRef.current = null; trendEndRef.current = null; persistAnnotations([]); setSelectedAnnId(null); setAnnMenuId(null); setClearArmed(false); } else { setClearArmed(true); setTimeout(() => setClearArmed(false), 3000); } }} className={`lb-glass-btn w-9 h-9 rounded-full flex items-center justify-center transition-colors disabled:opacity-30 ${clearArmed ? 'lb-glass-armed' : ''}`}>
                 <span className="material-symbols-outlined text-[20px]">delete_sweep</span>
               </button>
             </div>
@@ -1161,11 +1182,11 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
             </div>
           )}
           {/* Zoom controls */}
-          <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-[60] flex items-center gap-1 rounded-full bg-surface-container/90 border border-outline-variant px-2 py-1" data-testid="lightbox-zoom-controls">
-            <button onClick={(e) => { e.stopPropagation(); applyLbZoom(lbZoomRef.current / 1.25); }} data-testid="lightbox-zoom-out" aria-label="Zoom out" className="w-8 h-8 rounded-full text-on-surface hover:bg-surface-bright flex items-center justify-center"><span className="material-symbols-outlined text-[18px]">zoom_out</span></button>
-            <button onClick={(e) => { e.stopPropagation(); lbResetZoom(); }} data-testid="lightbox-zoom-fit" aria-label="Fit to screen" className="px-2 h-8 rounded-full text-on-surface hover:bg-surface-bright text-[12px] font-label-md"><span data-testid="lightbox-zoom-label">{Math.round(lbZoom * 100)}%</span></button>
-            <button onClick={(e) => { e.stopPropagation(); applyLbZoom(lbZoomRef.current * 1.25); }} data-testid="lightbox-zoom-in" aria-label="Zoom in" className="w-8 h-8 rounded-full text-on-surface hover:bg-surface-bright flex items-center justify-center"><span className="material-symbols-outlined text-[18px]">zoom_in</span></button>
-            <button onClick={(e) => { e.stopPropagation(); lbZoomToOneToOne(); }} data-testid="lightbox-zoom-1-1" aria-label="Show at 1:1 pixels" title="1:1 pixels" className="px-2 h-8 rounded-full text-on-surface hover:bg-surface-bright text-[12px] font-label-md">1:1</button>
+          <div className="lb-glass-panel absolute bottom-4 left-1/2 -translate-x-1/2 z-[60] flex items-center gap-1 rounded-full px-2 py-1" data-testid="lightbox-zoom-controls">
+            <button onClick={(e) => { e.stopPropagation(); applyLbZoom(lbZoomRef.current / 1.25); }} data-testid="lightbox-zoom-out" aria-label="Zoom out" className="lb-glass-btn w-8 h-8 rounded-full flex items-center justify-center"><span className="material-symbols-outlined text-[18px]">zoom_out</span></button>
+            <button onClick={(e) => { e.stopPropagation(); lbResetZoom(); }} data-testid="lightbox-zoom-fit" aria-label="Fit to screen" className="lb-glass-btn px-2 h-8 rounded-full text-[12px] font-label-md"><span data-testid="lightbox-zoom-label">{Math.round(lbZoom * 100)}%</span></button>
+            <button onClick={(e) => { e.stopPropagation(); applyLbZoom(lbZoomRef.current * 1.25); }} data-testid="lightbox-zoom-in" aria-label="Zoom in" className="lb-glass-btn w-8 h-8 rounded-full flex items-center justify-center"><span className="material-symbols-outlined text-[18px]">zoom_in</span></button>
+            <button onClick={(e) => { e.stopPropagation(); lbZoomToOneToOne(); }} data-testid="lightbox-zoom-1-1" aria-label="Show at 1:1 pixels" title="1:1 pixels" className="lb-glass-btn px-2 h-8 rounded-full text-[12px] font-label-md">1:1</button>
           </div>
         </div>
   );

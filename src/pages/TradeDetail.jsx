@@ -426,23 +426,19 @@ export default function TradeDetail() {
     // Medium first — fast, and what the user actually sees inline.
     resolveMediumAsync(weekId, dayName).then((medUrl) => {
       if (cancelled || gen !== imgGenRef.current || !medUrl) return;
-      if (medUrl === placeholder) { setMediumImg(medUrl); setMediumLoaded(true); return; }
-      preload(medUrl, (url) => { setMediumImg(url); setMediumLoaded(true); });
+      const ready = (url) => {
+        setMediumImg(url); setMediumLoaded(true);
+        setImgMeta(getImageMeta(weekId, dayName));
+        preloadNeighbourImages(weekId, dayName);
+      };
+      if (medUrl === placeholder) { ready(medUrl); return; }
+      preload(medUrl, ready);
     }).catch(() => {});
 
-    // Full original — for the lightbox only; also refreshes metadata.
-    getStoredImgAsync(weekId, dayName).then((url) => {
-      if (cancelled || gen !== imgGenRef.current || !url) return;
-      setImgMeta(getImageMeta(weekId, dayName));
-      if (url === placeholder) { setFullImg(url); setFullLoaded(true); return; }
-      preload(url, (u) => {
-        setFullImg(u); setFullLoaded(true);
-        setImgMeta(getImageMeta(weekId, dayName));
-        // Neighbours' medium images, when idle — opening the next trade
-        // then feels instant, without decoding full charts in the background.
-        preloadNeighbourImages(weekId, dayName);
-      });
-    }).catch(() => { /* keep the thumbnail placeholder */ });
+    // Round 11 lazy full image: the original is NOT decoded on page
+    // open any more (it was, for a lightbox the user may never open).
+    // It loads when the fullscreen opens (effect below); until then
+    // the lightbox shows the medium, blurred-flagged as before.
     return () => {
       cancelled = true;
       // Perf 2: leaving the detail page (or the day changing) drops
@@ -452,6 +448,27 @@ export default function TradeDetail() {
       evictDetailImageUrls(weekId, dayName);
     };
   }, [weekId, dayName, trade?.day?.img]);
+
+  // Round 11: load the full original only when fullscreen opens.
+  useEffect(() => {
+    if (!expanded || fullLoaded) return undefined;
+    let cancelled = false;
+    const gen = imgGenRef.current;
+    getStoredImgAsync(weekId, dayName).then((url) => {
+      if (cancelled || gen !== imgGenRef.current || !url) return;
+      const img = new Image();
+      img.decoding = 'async';
+      const done = () => {
+        if (cancelled || gen !== imgGenRef.current) return;
+        setFullImg(url); setFullLoaded(true);
+        setImgMeta(getImageMeta(weekId, dayName));
+      };
+      img.onload = () => { if (typeof img.decode === 'function') img.decode().then(done).catch(done); else done(); };
+      img.onerror = done;
+      img.src = url;
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [expanded, fullLoaded, weekId, dayName]);
 
   /* ── Save chart image to localStorage + state ── */
   const persistChart = useCallback(async (fileOrDataUrl) => {
@@ -768,6 +785,8 @@ export default function TradeDetail() {
   // keystroke typed right after it is lost to an unfocused editor.
   const notesSectionRef = useRef(null);
   const [editorMounted, setEditorMounted] = useState(false);
+  const editorMountedRef = useRef(false);
+  editorMountedRef.current = editorMounted;
   const [editorAutoFocus, setEditorAutoFocus] = useState(false);
   useEffect(() => {
     if (editorMounted) return;
@@ -795,7 +814,10 @@ export default function TradeDetail() {
   // format-only edit (bolding a word) still saves, while the mount
   // echo does not, and the "Saved ✓" flash only fires on a real save.
   const persistNotes = useCallback((val) => {
-    setNotesContent(val);
+    // Round 11 re-render split: editor is uncontrolled; only the
+    // placeholder/drop-fallback path needs the state copy. Typing
+    // must not re-render the chart/header tree per keystroke.
+    if (!editorMountedRef.current) setNotesContent(val);
     if (normalizeRichTextHtml(val) !== normalizeRichTextHtml(getNotes(weekId, dayName) ?? '')) {
       setNotes(weekId, dayName, val);
       triggerSaveIndicator();
@@ -956,7 +978,7 @@ export default function TradeDetail() {
         onClick={handleBack} 
         data-testid="back-button" 
         aria-label="Back to Journal" 
-        className="detail-glass-btn fixed top-4 left-4 md:top-6 md:left-6 z-40 flex items-center gap-1.5 text-on-surface-variant/80 hover:text-primary transition-all bg-[#212121]/50 backdrop-blur-md border border-[#262626]/50 px-3 py-1.5 rounded-full shadow-sm hover:bg-[#212121]/80 hover:shadow-md duration-200"
+        className="detail-glass-btn fixed top-4 left-4 md:top-6 md:left-6 z-40 flex items-center gap-1.5 text-on-surface-variant/80 hover:text-primary transition-all bg-[#212121]/50 border border-[#262626]/50 px-3 py-1.5 rounded-full shadow-sm hover:bg-[#212121]/80 hover:shadow-md duration-200"
       >
         <span className="material-symbols-outlined text-[16px]">arrow_back</span>
         <span className="text-[11px] font-medium tracking-wide uppercase">Back</span>
@@ -976,7 +998,7 @@ export default function TradeDetail() {
         aria-label="Previous day"
         title="Previous day"
         style={{ fontVariationSettings: "'FILL' 0, 'wght' 700" }}
-        className="detail-glass-btn fixed left-4 md:left-6 top-1/2 -translate-y-1/2 z-40 w-12 h-12 rounded-full bg-[#212121]/50 backdrop-blur-md border border-[#262626]/50 text-white flex items-center justify-center shadow-sm hover:bg-[#212121]/80 hover:shadow-md disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-[#212121]/50 transition-all"
+        className="detail-glass-btn fixed left-4 md:left-6 top-1/2 -translate-y-1/2 z-40 w-12 h-12 rounded-full bg-[#212121]/50 border border-[#262626]/50 text-white flex items-center justify-center shadow-sm hover:bg-[#212121]/80 hover:shadow-md disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-[#212121]/50 transition-all"
       >
         <span className="material-symbols-outlined text-[26px]">chevron_left</span>
       </button>
@@ -987,7 +1009,7 @@ export default function TradeDetail() {
         aria-label="Next day"
         title="Next day"
         style={{ fontVariationSettings: "'FILL' 0, 'wght' 700" }}
-        className="detail-glass-btn fixed right-4 md:right-6 top-1/2 -translate-y-1/2 z-40 w-12 h-12 rounded-full bg-[#212121]/50 backdrop-blur-md border border-[#262626]/50 text-white flex items-center justify-center shadow-sm hover:bg-[#212121]/80 hover:shadow-md disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-[#212121]/50 transition-all"
+        className="detail-glass-btn fixed right-4 md:right-6 top-1/2 -translate-y-1/2 z-40 w-12 h-12 rounded-full bg-[#212121]/50 border border-[#262626]/50 text-white flex items-center justify-center shadow-sm hover:bg-[#212121]/80 hover:shadow-md disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-[#212121]/50 transition-all"
       >
         <span className="material-symbols-outlined text-[26px]">chevron_right</span>
       </button>
@@ -1273,7 +1295,7 @@ export default function TradeDetail() {
               {editorMounted ? (
                 <ErrorBoundary compact message="The notes editor could not load.">
                   <Suspense fallback={<NotesPlaceholder value={notesContent} onMount={() => mountEditor(true)} />}>
-                    <NotesEditor quillRef={quillRef} value={notesContent} onChange={persistNotes} autoFocus={editorAutoFocus} />
+                    <NotesEditor key={`${weekId}|${dayName}`} quillRef={quillRef} value={notesContent} onChange={persistNotes} autoFocus={editorAutoFocus} />
                   </Suspense>
                 </ErrorBoundary>
               ) : (

@@ -305,7 +305,9 @@ function ImageResizeHandler({ quillRef }) {
 
   return null;
 }
-/* The notes editor itself. `quillRef` is owned by TradeDetail (its drop
+/* The notes editor itself (round 11: UNCONTROLLED — defaultValue,
+   remounted per day by key in TradeDetail, so typing no longer
+   setStates the whole detail page per keystroke). `quillRef` is owned by TradeDetail (its drop
    handler and the section's paste fallback read it); `autoFocus` focuses
    the editor on mount when the user clicked the placeholder to open it,
    so the click that mounts the editor also puts the cursor inside. */
@@ -336,7 +338,7 @@ export default function NotesEditor({ quillRef, value, onChange, autoFocus }) {
       <ReactQuill
         ref={quillRef}
         theme="snow"
-        value={value}
+        defaultValue={value}
         onChange={onChange}
         placeholder="Type notes here… Drag & drop or paste images anytime."
         className="flex-1 text-on-surface"

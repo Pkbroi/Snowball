@@ -17,7 +17,7 @@ import {
   getExtraWeeks, setExtraWeeks, deleteWeekData,
   exportDatabase, importDatabase, formatDatabase, deleteDataset, deleteIndex, getTradeDate,
   getDatasets, getCurrentDataset, createDataset, switchDataset, datasetIdFor, datasetLabel,
-  getGroups, createGroup, deleteGroup, renameGroup, scanGroupMatches, scanGroupCounts, scanIndexStack, flushAllWeekDocs, getStoredThumbFor,
+  getGroups, createGroup, deleteGroup, renameGroup, scanGroupMatches, scanGroupCounts, scanIndexStack, flushAllWeekDocs, getStoredThumbFor, retainGroupThumb, releaseGroupThumb,
   getEvents, createEvent, deleteEvent, renameEvent,
   subscribeThumbs, resolveMediumAsync, getSearchIndex, flushWeekDoc, normalizeRichTextHtml,
   hasStoredThumb, hasThumbBlob, loadThumb, scheduleThumbEviction, cancelThumbEviction,
@@ -217,8 +217,8 @@ function RemarksModal({ trade, onClose }) {
 const OutcomeBadge = memo(function OutcomeBadge({ outcome }) {
   if (!outcome) return null;
   return (
-    <div className={`absolute top-[calc(4px*var(--tz))] right-[calc(4px*var(--tz))] backdrop-blur-sm px-[calc(4px*var(--tz))] rounded text-[calc(9px*var(--tz))] font-label-md border border-[#262626]/50 z-10 ${
-      outcome === 'W' ? 'bg-[#2f2f2f]/90 text-white' : 'bg-[#2f2f2f]/90 text-white'
+    <div className={`absolute top-[calc(4px*var(--tz))] right-[calc(4px*var(--tz))] px-[calc(4px*var(--tz))] rounded text-[calc(9px*var(--tz))] font-label-md border border-[#262626]/50 z-10 ${
+      outcome === 'W' ? 'bg-[#2f2f2f] text-white' : 'bg-[#2f2f2f] text-white'
     }`}>
       {outcome}
     </div>
@@ -1238,10 +1238,11 @@ function GroupDayCell({ week, day, onOpen, evaluation = false, rowIndex = 0, col
   const thumb = thumbState.key === cellKey ? thumbState.url : null;
   useEffect(() => {
     let cancelled = false;
+    retainGroupThumb(week.datasetId, week.weekId, day.day);
     getStoredThumbFor(week.datasetId, week.weekId, day.day)
       .then((u) => { if (!cancelled) setThumbState({ key: cellKey, url: u }); })
       .catch(() => { if (!cancelled) setThumbState({ key: cellKey, url: null }); });
-    return () => { cancelled = true; };
+    return () => { cancelled = true; releaseGroupThumb(week.datasetId, week.weekId, day.day); };
   }, [cellKey, week.datasetId, week.weekId, day.day]);
   return (
     <div
@@ -1537,12 +1538,13 @@ function AllYearDayCell({ week, day, onOpen, matchesSearch = false, searchActive
   const thumb = thumbState.key === cellKey ? thumbState.url : null;
   useEffect(() => {
     let cancelled = false;
+    retainGroupThumb(week.datasetId, week.weekId, day.day);
     if (day.hasChart && !(searchActive && !matchesSearch)) {
       getStoredThumbFor(week.datasetId, week.weekId, day.day)
         .then((u) => { if (!cancelled) setThumbState({ key: cellKey, url: u }); })
         .catch(() => { if (!cancelled) setThumbState({ key: cellKey, url: null }); });
     }
-    return () => { cancelled = true; };
+    return () => { cancelled = true; releaseGroupThumb(week.datasetId, week.weekId, day.day); };
   }, [cellKey, week.datasetId, week.weekId, day.day, day.hasChart, searchActive, matchesSearch]);
   // Matching-cells search (2026-12-22): empty gap, as in DayCell.
   if (searchActive && !matchesSearch) {

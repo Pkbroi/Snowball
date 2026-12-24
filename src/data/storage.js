@@ -65,6 +65,36 @@ const revokeAllThumbUrls = () => {
  *  URLs leaked until reload. Revoked per cell on delete/replace and
  *  cleared wholesale on initStorage, next to the event image cache. */
 const groupThumbUrlCache = new Map();
+// Round 11 mounted-URL safety: cells retain their thumb URL while
+// mounted; LRU eviction skips retained entries (it used to revoke
+// the URL of a cell still on screen, blanking it). If every entry
+// is retained the cache may exceed the cap until releases land —
+// bounded by the mounted cell count.
+const groupThumbRetains = new Map(); // tKey -> mounted count
+export const retainGroupThumb = (datasetId, weekId, dayName) => {
+  const tKey = `sb_ds_${datasetId}__thumb_${weekId}_${dayName}`;
+  groupThumbRetains.set(tKey, (groupThumbRetains.get(tKey) ?? 0) + 1);
+};
+export const releaseGroupThumb = (datasetId, weekId, dayName) => {
+  const tKey = `sb_ds_${datasetId}__thumb_${weekId}_${dayName}`;
+  const n = (groupThumbRetains.get(tKey) ?? 0) - 1;
+  if (n <= 0) groupThumbRetains.delete(tKey); else groupThumbRetains.set(tKey, n);
+  evictGroupThumbs();
+};
+const GROUP_THUMB_CACHE_MAX = 200;
+const evictGroupThumbs = () => {
+  while (groupThumbUrlCache.size > GROUP_THUMB_CACHE_MAX) {
+    let evicted = false;
+    for (const [oldKey, oldUrl] of groupThumbUrlCache) {
+      if ((groupThumbRetains.get(oldKey) ?? 0) > 0) continue; // mounted
+      groupThumbUrlCache.delete(oldKey);
+      revokeBlobUrl(oldUrl);
+      evicted = true;
+      break;
+    }
+    if (!evicted) break; // everything mounted: exceed cap, never blank a cell
+  }
+};
 const groupThumbEpochs = new Map(); // tKey -> invalidation count (delete during load) // `${dsPrefix}thumb_${weekId}_${dayName}` -> blob: URL
 const revokeGroupThumbFor = (weekId, dayName) => {
   const epochKey = `${dsPrefix()}thumb_${weekId}_${dayName}`;
@@ -355,6 +385,10 @@ export const deleteGroup = async (id) => {
  * backupParse). */
 const eventGridKey = (eventId) => `sb_ev_${eventId}`;
 const eventImgKey = (eventId, rowId, colId) => `sb_ev_${eventId}__img_${rowId}_${colId}`;
+// Round 11 event thumbnail tier: grid cells show the 480px thumb,
+// never the full original (fullscreen loads the original on open).
+// Derived key — backup excludes it, regenerates on demand.
+const eventThumbKey = (eventId, rowId, colId) => `sb_ev_${eventId}__thumb_${rowId}_${colId}`;
 const isEventEntry = (e) => e && typeof e === 'object' && typeof e.id === 'string' && e.id !== '' && typeof e.name === 'string' && e.name !== '' && typeof e.index === 'string' && e.index !== '';
 export const getEvents = () => {
   const raw = memCache.get('sb_events');
@@ -749,11 +783,15 @@ export const setEventCellImage = (eventId, rowId, colId, rawFile) => chainEventI
   await set(key, file);
   const cacheKey = `${eventId}|${rowId}|${colId}`;
   eventImgLoadInflight.delete(cacheKey); // supersede any in-flight load of the old picture
-  // L4: a re-drop used to orphan the previous object URL — revoke it
-  // before the cache entry is overwritten.
+  // Round 11 thumb tier: derive + persist the grid thumbnail; the
+  // cached URL is the THUMB. Original stays untouched in IDB.
+  const thumb = await createThumbnail(file).catch(() => null);
+  const thumbOk = thumb instanceof Blob && thumb !== file;
+  if (thumbOk) await set(eventThumbKey(eventId, rowId, colId), thumb).catch(() => {});
+  else await del(eventThumbKey(eventId, rowId, colId)).catch(() => {});
   const prev = eventImgUrlCache.get(cacheKey);
   if (prev) revokeBlobUrl(prev);
-  const url = URL.createObjectURL(file);
+  const url = URL.createObjectURL(thumbOk ? thumb : file);
   eventImgUrlCache.set(cacheKey, url);
   return url;
 });
@@ -767,8 +805,21 @@ export const getEventCellImage = (eventId, rowId, colId) => {
   if (eventImgLoadInflight.has(cacheKey)) return eventImgLoadInflight.get(cacheKey);
   const load = (async () => {
     try {
-      const blob = await canonicaliseStoredImage(await get(eventImgKey(eventId, rowId, colId)));
-      if (!blob || deletedEventIds.has(eventId)) return null;
+      // Round 11: grid = thumbnail tier. Backfill from the original
+      // once and persist; never hand the grid the full-res URL.
+      let blob = await canonicaliseStoredImage(await get(eventThumbKey(eventId, rowId, colId)).catch(() => null));
+      if (!blob) {
+        const original = await canonicaliseStoredImage(await get(eventImgKey(eventId, rowId, colId)));
+        if (!original || deletedEventIds.has(eventId)) return null;
+        const thumb = await createThumbnail(original).catch(() => null);
+        if (thumb instanceof Blob && thumb !== original) {
+          blob = thumb;
+          set(eventThumbKey(eventId, rowId, colId), thumb).catch(() => {});
+        } else {
+          blob = original; // derivation unavailable (tiny/legacy): only copy there is
+        }
+      }
+      if (deletedEventIds.has(eventId)) return null;
       const url = URL.createObjectURL(blob);
       // Deleted/replaced while loading: the newer cache state wins.
       if (eventImgLoadInflight.get(cacheKey) !== load) {
@@ -785,6 +836,12 @@ export const getEventCellImage = (eventId, rowId, colId) => {
   return load;
 };
 export const getEventCellBlob = async (eventId, rowId, colId) => get(eventImgKey(eventId, rowId, colId));
+/** Full-original object URL for the fullscreen lightbox/download.
+ *  Caller owns the URL and must revoke it on close. */
+export const getEventCellOriginalUrl = async (eventId, rowId, colId) => {
+  const blob = await canonicaliseStoredImage(await get(eventImgKey(eventId, rowId, colId)).catch(() => null));
+  return blob instanceof Blob ? URL.createObjectURL(blob) : null;
+};
 
 /** Delete one picture from a cell: drop its Blob and revoke its cached
  *  URL. The grid document itself is untouched — the caller removes the
@@ -798,6 +855,7 @@ export const deleteEventCellImage = (eventId, rowId, colId) => chainEventImg(`${
     eventImgUrlCache.delete(cacheKey);
   }
   await del(eventImgKey(eventId, rowId, colId));
+  await del(eventThumbKey(eventId, rowId, colId)).catch(() => {});
 });
 
 /** Delete a whole column from an event grid: the column and every cell
@@ -1356,6 +1414,57 @@ const callWorker = (payload, timeoutMs = 10000, transfer) => new Promise((resolv
   }
 });
 
+/* Round 11: backup parsing has its OWN worker. It used to share the
+ * image worker, so a parse timeout terminated the worker and failed
+ * every pending thumbnail/medium derivation (and a hung derivation
+ * could kill a parse). Separate channels, separate timeouts. */
+let backupWorker = null;
+let backupWorkerSeq = 0;
+const backupWorkerPending = new Map();
+const getBackupWorker = () => {
+  if (backupWorker) return backupWorker;
+  if (typeof Worker === 'undefined' || typeof window === 'undefined') return null;
+  try {
+    backupWorker = new Worker(new URL('../workers/backupWorker.js', import.meta.url), { type: 'module' });
+    backupWorker.onmessage = (e) => {
+      const data = e.data || {};
+      const entry = backupWorkerPending.get(data.id);
+      if (!entry) return;
+      backupWorkerPending.delete(data.id);
+      clearTimeout(entry.timer);
+      entry.resolve(data);
+    };
+    backupWorker.onerror = () => {
+      for (const [, entry] of backupWorkerPending) { clearTimeout(entry.timer); entry.reject(new Error('backup worker error')); }
+      backupWorkerPending.clear();
+      backupWorker = null;
+    };
+    return backupWorker;
+  } catch { return null; }
+};
+const callBackupWorker = (payload, timeoutMs = 60000, transfer) => new Promise((resolve, reject) => {
+  const worker = getBackupWorker();
+  if (!worker) { reject(new Error('no backup worker')); return; }
+  const id = ++backupWorkerSeq;
+  const timer = setTimeout(() => {
+    backupWorkerPending.delete(id);
+    for (const [, entry] of backupWorkerPending) { clearTimeout(entry.timer); entry.reject(new Error('backup worker timeout')); }
+    backupWorkerPending.clear();
+    try { backupWorker?.terminate(); } catch { /* gone */ }
+    backupWorker = null;
+    reject(new Error('backup worker timeout'));
+  }, timeoutMs);
+  backupWorkerPending.set(id, { resolve, reject, timer });
+  try {
+    if (transfer) worker.postMessage({ id, ...payload }, transfer);
+    else worker.postMessage({ id, ...payload });
+  } catch (err) {
+    backupWorkerPending.delete(id);
+    clearTimeout(timer);
+    reject(err);
+  }
+});
+
 const generateDerivativeInWorker = async (blob, maxDim, quality) => {
   const data = await callWorker({ blob, maxDim, quality });
   if (!data.blob) throw new Error('worker failed');
@@ -1367,8 +1476,10 @@ const generateDerivativeInWorker = async (blob, maxDim, quality) => {
  *  falls back to the old three-decode path. `blob` must be a Blob. */
 const generateAllInWorker = async (blob) => {
   const data = await callWorker({ blob, deriveAll: true });
-  if (!data.thumb || !data.medium) throw new Error('worker failed');
-  return { thumb: data.thumb, medium: data.medium, width: data.width, height: data.height };
+  if (!data.thumb) throw new Error('worker failed');
+  // Round 11 medium reuse: medium is null when the original is
+  // already ≤1600px — the original IS the medium, no re-encode.
+  return { thumb: data.thumb, medium: data.medium ?? null, width: data.width, height: data.height };
 };
 
 /**
@@ -1383,7 +1494,7 @@ export const createAllDerivatives = async (blob) => {
   if (!(blob instanceof Blob)) return null;
   try {
     const { thumb, medium, width, height } = await generateAllInWorker(blob);
-    if (!(thumb instanceof Blob) || !(medium instanceof Blob)) return null;
+    if (!(thumb instanceof Blob) || (medium !== null && !(medium instanceof Blob))) return null;
     return { thumb, medium, width, height };
   } catch {
     return null;
@@ -1659,7 +1770,7 @@ const initStorageInner = async (onProgress, gen) => {
     const orphans = allKeys.filter((k) => {
       if (typeof k !== 'string' || !k.startsWith('sb_ev_')) return false;
       const rest = k.slice('sb_ev_'.length);
-      const imgAt = rest.indexOf('__img_');
+      const imgAt = rest.search(/__(img|thumb)_/);
       const id = imgAt === -1 ? rest : rest.slice(0, imgAt);
       return !registered.has(id);
     });
@@ -1898,11 +2009,20 @@ export const getStoredThumbFor = async (datasetId, weekId, dayName) => {
     if (thumb instanceof Blob) url = URL.createObjectURL(thumb);
   }
   if (!url) {
+    // Round 11: NEVER fall back to the full original in a grid cell
+    // (decoding 317 full charts is the jank the thumb tier exists to
+    // avoid). Generate + persist the thumb from the original once;
+    // if generation fails the cell holds its placeholder.
     const rawImg = await get(`sb_ds_${datasetId}__img_${weekId}_${dayName}`).catch(() => null);
-    if (typeof rawImg === 'string' && rawImg.startsWith('data:image')) url = rawImg;
-    else {
-      const img = await canonicaliseStoredImage(rawImg);
-      if (img instanceof Blob) url = URL.createObjectURL(img);
+    const img = await canonicaliseStoredImage(rawImg);
+    if (img instanceof Blob) {
+      const thumbBlob = await createThumbnail(img).catch(() => null);
+      if (thumbBlob instanceof Blob && thumbBlob !== img) {
+        if ((groupThumbEpochs.get(tKey) ?? 0) === epoch) {
+          set(tKey, thumbBlob).catch(() => {});
+          url = URL.createObjectURL(thumbBlob);
+        }
+      }
     }
   }
   // Deleted while loading: revokeGroupThumbFor already ran, so caching
@@ -1913,11 +2033,7 @@ export const getStoredThumbFor = async (datasetId, weekId, dayName) => {
   }
   if (url) {
     groupThumbUrlCache.set(tKey, url);
-    while (groupThumbUrlCache.size > 200) {
-      const [oldKey, oldUrl] = groupThumbUrlCache.entries().next().value;
-      groupThumbUrlCache.delete(oldKey);
-      revokeBlobUrl(oldUrl);
-    }
+    evictGroupThumbs();
   }
   return url;
 };
@@ -2123,6 +2239,14 @@ export const ensureMedium = async (weekId, dayName) => {
   if (!fullVal) return null;
   if (stale()) return getStoredMedium(weekId, dayName);
   const blob = await canonicaliseStoredImage(fullVal);
+  // Round 11 medium reuse ≤1600px: the original already fits the
+  // medium tier — reuse it losslessly instead of storing a second,
+  // re-encoded copy of the same pixels.
+  const meta = getImageMeta(weekId, dayName);
+  const dims = (meta?.width && meta?.height) ? meta : await getImageDimensions(blob).catch(() => null);
+  if (dims?.width && dims?.height && Math.max(dims.width, dims.height) <= MEDIUM_MAX_DIM) {
+    return fullUrl;
+  }
   try {
     // Capture the epoch just before generating: a delete/replace for
     // this cell during the generation must drop the result (scan fix #1).
@@ -2805,6 +2929,7 @@ export const getParametersFor = async (datasetId) => {
   return validParams(stored) ?? DEFAULT_PARAMS;
 };
 export const setParameters = async (params) => {
+  bumpSearchDataVersion(); // round 11: scans carry params; invalidate cache
   memCache.set(paramsKey(), params);
   await set(paramsKey(), params);
 };
@@ -3168,7 +3293,7 @@ const batchedGet = async (ks) => {
   return out;
 };
 
-export const scanDays = async ({ index = null, parsed = null } = {}) => {
+const scanDaysInner = async ({ index = null, parsed = null } = {}) => {
   // MED10 (round 8): flush pending week saves first — group scans and
   // counts read IndexedDB, so a tag typed seconds ago (still in the
   // 500ms debounce) used to be invisible to membership/counts. The
@@ -3322,7 +3447,7 @@ export const scanDays = async ({ index = null, parsed = null } = {}) => {
  *      days: [{ day, tags, date, hasChart, notes (lowercase), rules }] }]
  * Days always expand to Mon–Fri, like the grid.
  */
-export const scanIndexStack = async (index) => {
+const scanIndexStackInner = async (index) => {
   await flushAllWeekDocs(); // MED10: pending edits must show in All-years
   const datasets = getDatasets()
     .filter((d) => d.index === index)
@@ -3403,6 +3528,31 @@ export const scanIndexStack = async (index) => {
   }
   return stack;
 };
+
+/* Round 11 scan caching: group open / All-years / counts used to
+ * re-read every week doc from IndexedDB on every open. Results are
+ * memoised by searchDataVersion (bumped by every week-doc writer,
+ * init/switch/import, week delete) + dataset registry signature;
+ * concurrent identical scans share one promise. Callers get a deep
+ * clone so mutating a result cannot poison the cache. */
+const scanCache = new Map(); // key -> { version, promise }
+const cloneScan = (v) => (typeof structuredClone === 'function' ? structuredClone(v) : JSON.parse(JSON.stringify(v)));
+const cachedScan = (key, run) => {
+  const version = searchDataVersion;
+  const sig = getDatasets().map((d) => `${d.id}:${d.index}:${d.year}`).join(',');
+  const fullKey = `${key}|${sig}`;
+  const hit = scanCache.get(fullKey);
+  if (hit && hit.version === version) return hit.promise.then(cloneScan);
+  const promise = run();
+  scanCache.set(fullKey, { version, promise });
+  if (scanCache.size > 24) scanCache.delete(scanCache.keys().next().value);
+  promise.catch(() => { if (scanCache.get(fullKey)?.promise === promise) scanCache.delete(fullKey); });
+  return promise.then(cloneScan);
+};
+export const scanDays = ({ index = null, parsed = null } = {}) =>
+  cachedScan(`days|${index ?? ''}|${parsed ? JSON.stringify(parsed) : ''}`, () => scanDaysInner({ index, parsed }));
+export const scanIndexStack = (index) =>
+  cachedScan(`stack|${index}`, () => scanIndexStackInner(index));
 
 /** Group membership: every day in every dataset matching a saved query. */
 export const scanGroupMatches = (parsed) => scanDays({ parsed });
@@ -3694,7 +3844,7 @@ export const exportDatabase = async (onProgress) => {
   // not in the file would restore broken — fail here, loudly.
   const exportedImgKeys = new Set(readKeys.filter((k) => isImageKey(k)));
   for (const [k, v] of result) {
-    if (!k.startsWith('sb_ev_') || k.includes('__img_')) continue;
+    if (!k.startsWith('sb_ev_') || k.includes('__img_') || k.includes('__thumb_')) continue;
     const rows = v && typeof v === 'object' && Array.isArray(v.rows) ? v.rows : [];
     for (const row of rows) {
       const cells = row && typeof row === 'object' && row.cells && typeof row.cells === 'object' ? row.cells : {};
@@ -3791,7 +3941,7 @@ export const importDatabase = async (input, onProgress) => {
     const buffer = await input.arrayBuffer();
     const tryWorkerParse = async () => {
       try {
-        const res = await callWorker({ parseBackup: true, buffer, ...parseOpts }, 60000, [buffer]);
+        const res = await callBackupWorker({ buffer, ...parseOpts }, 60000, [buffer]);
         if (res.parseError) return { parseError: res.parseError };
         return { parsed: res };
       } catch {

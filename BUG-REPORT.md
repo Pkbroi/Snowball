@@ -1550,3 +1550,63 @@ stale-stash/chart-cell-drop/datasets 14 passed + stale-stash 2/2
 after spec timing fix; annotations/event-grid/groups/search/
 date-capsule 31 passed, 1 parallel flake passed isolated.
 Not pushed, no exe (per instruction); rounds 11-12 remain.
+
+## Round 11 — fullscreen liquid glass + perf/glass (2026-12-24)
+1. Fullscreen chart liquid glass (screenshot-approved prototype):
+   toolbar + zoom panels deep-black glass capsules (one backdrop
+   blur per panel), tool/download/close/zoom buttons glass circles,
+   arrow colours kept, active tool solid white, clear-armed red.
+   Chart untouched. After-screenshot:
+   ~/workspace/your_files/lightbox-liquid-glass-after.png
+2. Redundant backdrop-filters stripped, look kept: header is the
+   one blurred layer (descendant buttons/inputs solid-er fill),
+   92%-opaque capsules and 90%-opaque outcome badge no longer blur,
+   duplicate detail-button blurs removed. Backdrop declarations
+   15 -> 9 (remaining: header, floating detail buttons, lightbox
+   panels, two modals).
+3. Event thumb tier: sb_ev_<id>__thumb_<row>_<col> derived on
+   upload, backfilled on first grid read; grid shows thumb,
+   fullscreen/download load the original. Backup excludes event
+   thumbs, promotes thumb-only (shared isDerivedKey). Delete
+   removes thumb. Row virtualisation for tall grids (spacers,
+   editing/menu/selected/lightbox rows always mounted; kbNav
+   scroll-retry covers unmounted rows), add row/col capped at
+   500/500 (the sanitise caps), preload margin 800px -> 300px,
+   picture URL/natural state pruned for dead cells.
+   DOM count, 200-row event: 200 rows/1400 cells -> 13 rows/91 cells.
+4. Group/All thumbs: no full-original fallback — thumb generated
+   + persisted from the original once, placeholder on failure.
+   Mounted-URL safety: cells retain/release; LRU eviction skips
+   mounted entries (cache may exceed 200 only by mounted count).
+5. Scan caching: scanDays/scanIndexStack memoised by
+   searchDataVersion + registry signature, concurrent dedupe,
+   deep-clone on return; setParameters invalidates.
+6. Medium reuse <=1600px: worker skips medium encode, upload
+   stores no medium tier, ensureMedium reuses the original
+   losslessly. No duplicate re-encoded copy.
+7. Separate parse worker (src/workers/backupWorker.js): backup
+   parse timeout/error can no longer kill image derivation, and
+   vice versa. imageWorker is image-only now.
+8. Detail re-render split + lazy full image: original decoded
+   only when fullscreen opens (medium inline as before, neighbours
+   preloaded after medium); notes editor uncontrolled
+   (defaultValue, remount per day) so typing no longer re-renders
+   the chart/header tree per keystroke.
+9. Annotation preview rAF/local draft: pencil/trend drafts live
+   in refs, state + parent preview coalesce to one per frame.
+Deferred / partial (ledger):
+- Event COLUMN virtualisation not done (rows only); very wide
+  grids still mount every column of mounted rows.
+- Scroll FPS not measured headlessly; DOM/backdrop counts above
+  are the before/after evidence instead.
+- Detail split is partial: notes typing isolated, but header/
+  chart/evaluation still share the parent component.
+- Event grid falls back to the original only when thumb
+  derivation itself is unavailable (tiny/legacy picture).
+Tests: vitest 199/199 (7 new round-11 tests), build +
+verify-dist pass (20 assets, new backup worker chunk).
+Playwright: round-11 spec 2/2 (glass classes/active/screenshot,
+event DOM count); annotations/trendline/event/groups/backup
+42 passed + 2 trendline parallel flakes passed isolated (10/10);
+detail/notes/search/date/performance/lazy-quill 16/16.
+Not pushed, no exe (per instruction); round 12 remains.
