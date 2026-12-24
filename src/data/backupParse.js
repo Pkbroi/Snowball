@@ -71,6 +71,105 @@ export function sniffImageMime(bytes) {
   return null;
 }
 
+/** Canonicalise ANY legacy stored image shape to a Blob, byte-for-
+ *  byte (round 10 urgent: a real journal export failed at 18/317 on
+ *  a chart stored in a shape round 9 didn't recognise — neither
+ *  Blob nor data: string). Plausible shapes from older builds /
+ *  migrations / structured-clone quirks:
+ *    Blob/File · ArrayBuffer/SharedArrayBuffer · any TypedArray or
+ *    DataView · number[] · array-like {0..n,length} · data: URL ·
+ *    bare base64 (standard or URL-safe, whitespace tolerated) ·
+ *    raw SVG/XML text · blob: URL (fetched) · plain objects wrapping
+ *    any of these under data/base64/bytes/buffer/content/value/src/
+ *    url/image/blob/file, with optional type/mime/contentType hint
+ *    (incl. Node Buffer JSON {type:'Buffer',data:[...]}).
+ *  Returns a Blob, or null when no bytes can be extracted. Callers
+ *  still decode-validate (validateImageBlob) — canonicalising is
+ *  never a licence to skip validation or drop the image. */
+const base64ToBytes = (str) => {
+  const clean = String(str).replace(/\s/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  if (!clean || !/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) return null;
+  const padded = clean + '='.repeat((4 - (clean.length % 4)) % 4);
+  try {
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  } catch { return null; }
+};
+const bytesFromValue = async (value, depth) => {
+  if (value == null || depth > 4) return null;
+  // Realm-agnostic Blob/ArrayBuffer detection: structured clone
+  // (IndexedDB, worker) can hand back another realm's constructors,
+  // where instanceof fails — plausibly the original stored shape.
+  const tag = Object.prototype.toString.call(value);
+  if (tag === '[object Blob]' || tag === '[object File]'
+    || (typeof value.arrayBuffer === 'function' && typeof value.size === 'number'
+      && typeof value.type === 'string' && typeof value.slice === 'function')) {
+    return { bytes: new Uint8Array(await value.arrayBuffer()), mime: value.type || null };
+  }
+  if (tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]'
+    || (typeof value.byteLength === 'number' && typeof value.slice === 'function'
+      && !ArrayBuffer.isView(value))) {
+    return { bytes: new Uint8Array(value), mime: null };
+  }
+  if (ArrayBuffer.isView(value)) {
+    return { bytes: new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice(), mime: null };
+  }
+  if (typeof value === 'string') {
+    const str = value.trim();
+    if (str.startsWith('data:')) {
+      try { const { mime, bytes } = parseDataURL(str); return { bytes, mime }; } catch { return null; }
+    }
+    if (str.startsWith('blob:') && typeof fetch === 'function') {
+      try {
+        const blob = await (await fetch(str)).blob();
+        return { bytes: new Uint8Array(await blob.arrayBuffer()), mime: blob.type || null };
+      } catch { return null; }
+    }
+    if (str.startsWith('<')) {
+      return { bytes: new TextEncoder().encode(str), mime: 'image/svg+xml' };
+    }
+    const bytes = base64ToBytes(str);
+    return bytes ? { bytes, mime: null } : null;
+  }
+  if (Array.isArray(value)) {
+    if (value.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+      return { bytes: Uint8Array.from(value), mime: null };
+    }
+    return null;
+  }
+  if (typeof value === 'object') {
+    const mimeHint = [value.type, value.mime, value.mimeType, value.contentType]
+      .find((t) => typeof t === 'string' && t.startsWith('image/')) ?? null;
+    for (const field of ['data', 'base64', 'bytes', 'buffer', 'content', 'value', 'src', 'url', 'image', 'blob', 'file']) {
+      if (value[field] != null && value[field] !== value) {
+        const inner = await bytesFromValue(value[field], depth + 1);
+        if (inner) return { bytes: inner.bytes, mime: inner.mime ?? mimeHint };
+      }
+    }
+    // Array-like {0:.., 1:.., length:n} (serialised typed array).
+    if (Number.isInteger(value.length) && value.length > 0 && value.length <= 268435456) {
+      const bytes = new Uint8Array(value.length);
+      for (let i = 0; i < value.length; i++) {
+        const n = value[i];
+        if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+        bytes[i] = n;
+      }
+      return { bytes, mime: mimeHint };
+    }
+  }
+  return null;
+};
+export async function canonicaliseStoredImage(value) {
+  if (value instanceof Blob) return value;
+  // Cross-realm Blob: rebuild in this realm from its bytes below.
+  const found = await bytesFromValue(value, 0);
+  if (!found || found.bytes.length === 0) return null;
+  const mime = sniffImageMime(found.bytes) ?? found.mime ?? 'image/png';
+  return new Blob([found.bytes], { type: mime });
+}
+
 /** Decode-validate an image Blob: magic bytes must say image, and
  *  where the platform can decode off-DOM (main thread + worker both
  *  have createImageBitmap in Chromium) the pixels must actually
@@ -367,18 +466,12 @@ export const parseBackup = async (
     const best = slot.med ?? slot.thumb;
     if (!best) continue;
     const [fromKey, v] = best;
-    if (typeof v !== 'string' || !v.startsWith('data:')) {
-      throw new Error(`Invalid backup: the only surviving copy of the chart under "${fromKey}" is corrupted (not image data). Nothing was changed.`);
-    }
-    imageEntries.push([imgKey, v]);
+    imageEntries.push([imgKey, v]); // canonicalised + validated in the decode loop
     promotedKeys.add(imgKey);
     warnings.push(`The original of ${imgKey} was missing, so its surviving ${slot.med ? 'medium' : 'thumbnail'} copy was restored instead.`);
   }
-  for (const [k, v] of imageEntries) {
-    if (typeof v !== 'string' || !v.startsWith('data:')) {
-      throw new Error(`Invalid backup: the image stored under "${k}" is corrupted (not image data). Nothing was changed.`);
-    }
-  }
+  // Image values are canonicalised (any legacy shape) and
+  // decode-validated in the decode loop below, before any wipe.
 
   // Dangling event pictures (round 9): a grid cell pointing at a
   // picture the backup does not contain would restore as a broken
@@ -395,20 +488,6 @@ export const parseBackup = async (
           throw new Error(`Invalid backup: an event picture ("${cell.key}") is referenced by its grid but missing from the file. Nothing was changed.`);
         }
       }
-    }
-  }
-
-  // Manifest completeness: a listed image absent from the file means
-  // truncation. Promoted tiers were never manifested by old exports,
-  // so they warn (above) instead of failing coverage.
-  if (manifest) {
-    const absent = Object.keys(manifest).filter((k) => !presentAllImg.has(k) && !isDerivedKey(k));
-    const uncovered = [...presentAllImg].filter((k) => !manifest[k] && !promotedKeys.has(k));
-    if (uncovered.length > 0) {
-      throw new Error(`Invalid backup: ${uncovered.length} image(s) have no checksum in the manifest — the file is corrupted or tampered. Nothing was changed.`);
-    }
-    if (absent.length > 0) {
-      throw new Error(`Invalid backup: ${absent.length} image(s) listed in the checksum manifest are missing from the file — it is truncated or corrupted. Nothing was changed.`);
     }
   }
 
@@ -432,25 +511,33 @@ export const parseBackup = async (
   };
   for (let i = 0; i < imageEntries.length; i += 8) {
     await Promise.all(imageEntries.slice(i, i + 8).map(async ([k, v]) => {
-      let parsed;
-      try {
-        parsed = parseDataURL(v);
-      } catch {
-        throw new Error(`Invalid backup: the image stored under "${k}" is corrupted (bad base64 data). Nothing was changed.`);
+      // Round 10: accept every legacy stored shape (bare base64,
+      // byte arrays, wrapped objects…), canonicalised byte-for-byte
+      // and still decode-validated below.
+      const canon = await canonicaliseStoredImage(v).catch(() => null);
+      if (!canon) {
+        // 0-byte payloads keep the L6 skip-and-report behaviour.
+        const empty = v === '' || (typeof v === 'string' && /^data:[^,]*,$/.test(v.trim()));
+        if (empty) { skippedEmptyImages.push(k); return; }
+        const badB64 = typeof v === 'string' && v.startsWith('data:');
+        throw new Error(`Invalid backup: the image stored under "${k}" is corrupted (${badB64 ? 'bad base64 data' : 'not image data'}). Nothing was changed.`);
       }
-      if (!parsed.mime.startsWith('image/')) {
+      if (!canon.type.startsWith('image/')) {
         throw new Error(`Invalid backup: the image stored under "${k}" is corrupted (not image data). Nothing was changed.`);
       }
+      const parsed = { mime: canon.type, bytes: new Uint8Array(await canon.arrayBuffer()) };
       if (parsed.bytes.length === 0) {
         skippedEmptyImages.push(k); // L6: skip, report, import the rest
         return;
       }
-      let blob = new Blob([parsed.bytes], { type: parsed.mime });
+      let blob = canon;
       let sniffed;
       try {
         sniffed = await validateImageBlob(blob);
       } catch {
-        throw new Error(`Invalid backup: the image stored under "${k}" is corrupted (not a decodable image). Nothing was changed.`);
+        const declaredImage = typeof v === 'string' && v.startsWith('data:image/');
+        const reason = (sniffImageMime(parsed.bytes) || declaredImage) ? 'not a decodable image' : 'not image data';
+        throw new Error(`Invalid backup: the image stored under "${k}" is corrupted (${reason}). Nothing was changed.`);
       }
       // Bytes are truth: a mislabelled mime is corrected, not stored.
       if (sniffed !== parsed.mime) blob = new Blob([parsed.bytes], { type: sniffed });
@@ -459,6 +546,20 @@ export const parseBackup = async (
       imageBlobs.set(k, blob);
     }));
     await new Promise((r) => setTimeout(r, 0));
+  }
+
+  // Manifest completeness: a listed image absent from the file means
+  // truncation. Promoted tiers were never manifested by old exports,
+  // so they warn (above) instead of failing coverage.
+  if (manifest) {
+    const absent = Object.keys(manifest).filter((k) => !presentAllImg.has(k) && !isDerivedKey(k));
+    const uncovered = [...presentAllImg].filter((k) => !manifest[k] && !promotedKeys.has(k));
+    if (uncovered.length > 0) {
+      throw new Error(`Invalid backup: ${uncovered.length} image(s) have no checksum in the manifest — the file is corrupted or tampered. Nothing was changed.`);
+    }
+    if (absent.length > 0) {
+      throw new Error(`Invalid backup: ${absent.length} image(s) listed in the checksum manifest are missing from the file — it is truncated or corrupted. Nothing was changed.`);
+    }
   }
 
   // Manifest v2: every non-image entry is checksummed too. Absent

@@ -162,11 +162,14 @@ describe('events', () => {
     // Unload before the debounce fires: the stash must hold the grid.
     window.dispatchEvent(new Event('beforeunload'));
     const stashed = JSON.parse(localStorage.getItem('sb_pending_event_saves') ?? '{}');
-    expect(stashed[ev.id]?.rows[0].cells[g.cols[0].id]).toEqual({ t: 'text', v: 'mid-edit' });
-    // Wipe IndexedDB entirely (the flush writes may have landed, the
-    // debounce has not fired yet) and reload: the replay restores it.
+    expect(stashed.entries[ev.id]?.value.rows[0].cells[g.cols[0].id]).toEqual({ t: 'text', v: 'mid-edit' });
+    // Simulate the unload write NOT landing (round 10: a landed
+    // write now clears its stash entry per-seq): wipe IndexedDB,
+    // restore the stash as it was at unload, reload — replay restores.
+    const stashRaw = localStorage.getItem('sb_pending_event_saves');
     await new Promise((r) => setTimeout(r, 100));
     await clear();
+    localStorage.setItem('sb_pending_event_saves', stashRaw);
     await initStorage();
     expect(localStorage.getItem('sb_pending_event_saves')).toBeNull();
     expect((await getEventGrid(ev.id)).rows[0].cells[g.cols[0].id]).toEqual({ t: 'text', v: 'mid-edit' });

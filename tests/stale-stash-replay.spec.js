@@ -62,8 +62,13 @@ test.describe('Stale unload-stash replay', () => {
     await tagInput.fill('first');
     await tagInput.press('Enter');
     await expect(chips).toHaveCount(1);
-    await setVisibility(page, 'hidden');
-    const stash = await page.evaluate(() => localStorage.getItem('sb_pending_week_saves'));
+    // Read the stash in the same task as the hide: round 10's landed
+    // write clears its entry per-seq, possibly before a later read.
+    const stash = await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      return localStorage.getItem('sb_pending_week_saves');
+    });
     expect(stash).not.toBeNull(); // setup check: the stash really was written
     await setVisibility(page, 'visible');
 
@@ -114,8 +119,11 @@ test.describe('Stale unload-stash replay', () => {
     await expect(input).toBeVisible();
     await input.fill('alpha');
     // Minimise inside the debounce: the stash is written with 'alpha'.
-    await setVisibility(page, 'hidden');
-    const stash = await page.evaluate(() => localStorage.getItem('sb_pending_event_saves'));
+    const stash = await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      return localStorage.getItem('sb_pending_event_saves');
+    });
     expect(stash).not.toBeNull(); // setup check
     await setVisibility(page, 'visible');
 
@@ -127,9 +135,9 @@ test.describe('Stale unload-stash replay', () => {
     }, { timeout: 10000 }).toBe('beta');
 
     // Restart: the stale stash must not revert the grid to 'alpha'.
+    // (The event view itself persists across reload.)
     await page.reload();
-    await expect(page.locator('[data-testid^="week-row-"]').first()).toBeVisible({ timeout: 30000 });
-    await openEvent();
+    await expect(page.getByTestId('event-grid')).toBeVisible({ timeout: 30000 });
     await expect(page.getByTestId('event-cell-r1-c1')).toContainText('beta');
   });
 });

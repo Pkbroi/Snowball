@@ -570,7 +570,12 @@ export default function TradeDetail() {
       // chart really is gone, the restored marks are orphaned until
       // the next upload clears them — harmless.)
       await setAnnotations(weekId, dayName, sanitizeAnnotations(prevAnnotations)).catch(() => {});
-      if (deleteGen !== imgGenRef.current) return; // day changed: don't restore UI into it
+      // Round 10 MED21: restore UI when the user is back on THIS day
+      // by the time the (slow) reload lands, even if they left and
+      // returned meanwhile — the generation check alone left the
+      // restored chart invisible until a full reload.
+      const backOnDay = dayKeyRef.current === `${weekId}|${dayName}`;
+      if (deleteGen !== imgGenRef.current && !backOnDay) return;
       if (url) {
         setChartImg(url); setFullImg(url); setFullLoaded(true);
         setImgMeta(getImageMeta(weekId, dayName));

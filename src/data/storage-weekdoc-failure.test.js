@@ -88,7 +88,7 @@ describe('Failed week-doc saves (scan fix #3)', () => {
     // debounce timer is pending and no chain step is queued.
     window.dispatchEvent(new window.Event('beforeunload'));
     const stashed = JSON.parse(window.localStorage.getItem('sb_pending_week_saves'));
-    expect(stashed[WK_KEY].days[DAY].notes).toBe('<p>unload note</p>');
+    expect(stashed.entries[WK_KEY].value.days[DAY].notes).toBe('<p>unload note</p>');
 
     // Writes working again: the next load replays the stash into
     // IndexedDB before anything reads the week docs.
@@ -111,7 +111,7 @@ describe('Failed week-doc saves (scan fix #3)', () => {
     // condition skipped it — no timer, not queued).
     window.dispatchEvent(new window.Event('beforeunload'));
     const stashed = JSON.parse(window.localStorage.getItem('sb_pending_week_saves'));
-    expect(stashed[WK_KEY].days[DAY].notes).toBe('<p>in-flight note</p>');
+    expect(stashed.entries[WK_KEY].value.days[DAY].notes).toBe('<p>in-flight note</p>');
 
     // Release the stalled write; it lands as well.
     globalThis.__deferWk = false;

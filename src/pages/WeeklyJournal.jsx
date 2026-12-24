@@ -1,5 +1,6 @@
 import { useState, useCallback, useRef, useEffect, useLayoutEffect, memo, useMemo, lazy, Suspense } from 'react';
 import { useNavigate, useSearchParams, useLocation } from 'react-router-dom';
+import { createPortal } from 'react-dom';
 import { Virtuoso } from 'react-virtuoso';
 import { trades } from '../data/trades.js';
 import {
@@ -1656,7 +1657,7 @@ function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDa
       </button>
       {open && (
         <>
-          <div data-testid="dataset-menu-backdrop" className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          {createPortal(<div data-testid="dataset-menu-backdrop" className="fixed inset-0 z-20" onClick={() => setOpen(false)} />, document.body)}
           <div
             data-testid="dataset-menu"
             className="absolute left-0 top-[calc(100%+8px)] z-50 w-[300px] max-h-[70vh] overflow-y-auto custom-scrollbar rounded-lg border border-[#262626] bg-[#212121] shadow-2xl py-2 px-1"
@@ -3113,7 +3114,7 @@ export default function WeeklyJournal() {
               </div>
               {groupsOpen && (
                 <>
-                  <div className="fixed inset-0 z-40" onClick={() => setGroupsOpen(false)} />
+                  {createPortal(<div data-testid="groups-menu-backdrop" className="fixed inset-0 z-20" onClick={() => setGroupsOpen(false)} />, document.body)}
                   <div
                     data-testid="groups-menu"
                     className="absolute right-0 top-[calc(100%+8px)] z-50 w-[320px] rounded-lg border border-[#262626] bg-black shadow-2xl py-1"

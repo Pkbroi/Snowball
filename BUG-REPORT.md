@@ -1495,3 +1495,58 @@ Targeted round-8/evaluation/event batch: 18 passed, 2 failed
 (HIGH3 group-scroll overlay intercept, MED21 failed-delete day
 change) — both reproduce with round-9 decode-validation disabled,
 i.e. pre-existing async/UI issues for rounds 10/12, not round 9.
+
+## Stability round 10 — async guards (2026-12-24, scan 2026-12-24)
+All Round 10 plan items fixed, none deferred:
+1. Init/switch serialisation + generation: overlapping initStorage/
+   switchDataset queue in order, last request wins; thumbGeneration
+   bumped at init start so a superseded backfill cannot write into
+   the new cache.
+2. Week-save state keyed dataset|week with the document snapshot
+   captured at schedule time — a timer firing after a switch writes
+   the OLD dataset's doc, never deletes the new dataset's.
+3. reloadStoredImg epoch + dataset guard: a replace/delete/switch
+   during the read drops the stale reload.
+4. deleteWeekData: dead marker dataset-scoped (cleared on recreate),
+   awaits week/annotation/image chains before deleting, full
+   IndexedDB snapshot rollback (doc, legacy keys, annotations,
+   chart tiers) on failure.
+5. Format/deleteDataset/deleteIndex clear save state BEFORE wiping,
+   scoped to the doomed dataset(s), and refuse new saves during the
+   wipe; import sets a global wipe guard. Other datasets'/events'
+   pending state is no longer discarded.
+6. Unload stashes v2 {value, seq, ts}: writes merge (unreplayed
+   entries survive), a save clears only entries at/below its seq
+   (an older write cannot clear a newer edit's net), replay
+   validates key shape + registered dataset/event + value shape —
+   a corrupt stash cannot delete sb_datasets or resurrect deleted
+   data. Legacy flat stash still read.
+7. Event chain holes: unload flush routes through the per-event
+   chain; schedule-after-delete dropped; deleteEvent awaits
+   structural + picture chains, snapshots grid+pictures for whole
+   rollback; picture set/load check the dead marker.
+8. Annotation writes coalesced (300ms debounce, latest only) with
+   unload stash + validated replay — closes the deferred round-8
+   item. Export/wipe flush coalesced marks first.
+9. Pre-existing failures fixed: HIGH3 group-menu backdrop was
+   trapped inside the glass header (backdrop-filter containing
+   block) — backdrops portal to body below the header; MED21
+   failed-delete reload landing after returning to the day now
+   restores the UI.
+10. URGENT (user's real export failed at 18/317, img_week-custom-
+    1788068596561_Monday "could not be read as image data"): export,
+    import and read paths canonicalise EVERY legacy stored image
+    shape byte-for-byte — Blob/File (incl. cross-realm), ArrayBuffer,
+    TypedArray/DataView, number array, array-like object, bare
+    base64 (standard/URL-safe), raw SVG text, blob: URL, and plain
+    objects wrapping any of these (data/base64/bytes/buffer/content/
+    value/src/url/image/blob/file, Node Buffer JSON) — then
+    decode-validate as before. Garbage still fails loudly, never
+    silently skipped.
+Tests: vitest 192/192 (28 new round-10 tests incl. 15 legacy shapes
+export+re-import byte-for-byte), build + verify-dist pass.
+Playwright: HIGH3 + MED21 pass; round-9/backup-manifest/roundtrip/
+stale-stash/chart-cell-drop/datasets 14 passed + stale-stash 2/2
+after spec timing fix; annotations/event-grid/groups/search/
+date-capsule 31 passed, 1 parallel flake passed isolated.
+Not pushed, no exe (per instruction); rounds 11-12 remain.
