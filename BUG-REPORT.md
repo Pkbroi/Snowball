@@ -1684,3 +1684,7 @@ Header buttons shrunk to fit text, consistent row padding, fixed px.
 Fullscreen top panel: panel-only liquid glass, symbols floating,
 active tool white circle, panel at chart top margin (top 6px);
 download/close/zoom unchanged. vitest 201/201, targeted 29/29.
+
+## Logo (2026-12-24)
+New logo copied byte-for-byte (1024x1024) to build/icon.png and
+public/icon.png; no recompression or resize.
