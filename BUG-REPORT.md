@@ -2232,3 +2232,6 @@ reject, orphan, dangling, non-image binary), Playwright
 export-preserve truncated-PNG real-decode round-trip, round
 9/10/13 expectations updated. Vitest 285/285, build +
 verify-dist pass.
+
+## Logo update (2026-12-25)
+New V-arrow logo copied byte-for-byte to build/icon.png and public/icon.png; no recompression or resize.
