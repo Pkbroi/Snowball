@@ -2782,3 +2782,60 @@ Verified: vitest 339/339, build + verify-dist pass, lint
 0 errors/23 warnings, Playwright export-displayable +
 export-preserve + backup-roundtrip + backup-manifest 5/5.
 Not pushed, no exe (per instruction).
+
+## Scroll glitch rounds A–D (2026-12-26, head ba1dc980, report snowball-scroll-glitch-report.md)
+Round E (zoom remount/own windowing) excluded per instruction.
+Originals untouched; derivatives/display/scheduling only.
+A: chartKnown seeded from init key scan before first paint;
+DayCell/Group/All show neutral skeleton for chart-exists-but-thumb-
+not-resident, "No Trade" only when truly empty (delete/corrupt-no-
+original settles back). Preload visible/restored-first via journal
+priority hint (mount + rangeChanged), batches of 16, remaining
+queue re-sorts as hint lands. loadThumb + cross-year loads through
+bounded queue (8 concurrent, hint priority); cancelThumbLoad on
+unmount drops queued/in-flight completions. Notifications coalesce
+per animation frame (60ms timer race); WeekRow subscribes per-week
+(subscribeThumbsForWeek) — root thumbsVersions state removed.
+B: grid imgs eager, normal priority (was lazy/low), no opacity
+fade on scroll/remount (skeleton -> chart); loadedThumbUrls is a
+bounded LRU (1200, never wholesale-cleared). Overscan row-scaled
+4 rows/side zoom-aware (was fixed 200+200px) + deterministic
+defaultItemHeight from column geometry (main + cross-year).
+C: LRU touch on getStoredThumb hits (blob + URL); retained thumb
+URLs capped separately (300, retain/release, mounted never
+revoked); 30s evictions staggered over ~10s; resident blob cap
+400 -> 800 (~20MB). Backfill visible-first, workers pause during
+scroll (capped 3s), thumb-only while scrolling with medium
+deferred to idle pass, NEVER full-res grid fallback (getStoredThumb
+returns null -> skeleton; legacy cells loadThumb-regenerate on
+mount). Hover medium preload yields while scrolling.
+D: perspective/preserve-3d only while flipping (resting face flat
+via .flip-resting); resting glass shadow simplified to specular
+top inset + outer shadow (screenshot-checked, look preserved);
+.sb-scrolling class disables hover transitions; remarks previews
+cached by week+source (bounded 500); scroll persistence throttled
+250ms leading+trailing, flushed on hide/unmount (main + cross-year);
+kbNav observer scoped to grids, reconciliation skipped when the
+grid has no focus and a roving stop exists.
+Probe (scaled equivalent, same seed before/after: 120wk/570 charts,
+~5% empty, originals to 1920px vs report 3840px, 480px thumbs warm,
+1700x950, flings 2600px/s x3s, key order != display order):
+warm-reload fling blank 38 -> 0, fading 38 -> 0, p50 100 -> 33.4,
+p95 200 -> 100, longtasks 24/2079ms -> 18/1541ms; jump blank/fading
+0/38 -> 0/0, longtask 241 -> 117ms; warm fling down p50 33.3 ->
+16.7, p95 83.4 -> 83.4, mounts 257 -> 251, blank/fading 0/0.
+scrollHeight 17080 -> 17066 (row 141.75 both). NOT met in harness:
+warm-fling >50ms frames halved (21 -> 23) and warm longtask ms
+(721 -> 1419; VM load avg 2.47 on 1.5 CPU, before-runs alone varied
+303-721ms — re-measure on the laptop before chasing further).
+Files: src/data/storage.js, src/pages/WeeklyJournal.jsx,
+src/index.css, src/utils/kbNav.js, new
+src/data/storage-scroll.test.js (6) + tests/scroll-glitch.spec.js,
+tests/lazy-thumb-urls.spec.js updated to retained-URL contract,
+storage-round15 cap test 400 -> 800 (seed 850).
+Deferred ledger: E zoom remount (excluded); warm-fling longtask
+target above; group/all queued completions cache on unmount
+(bounded LRU + cancelled setState, no drop); medium may lag after
+scroll-time backfill until idle (hover preload covers detail open);
+saved scroll position up to 250ms stale after a hard kill.
+Not pushed, no exe (per instruction).

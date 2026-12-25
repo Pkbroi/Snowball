@@ -18,8 +18,10 @@ import {
   getDatasets, getCurrentDataset, createDataset, switchDataset, datasetIdFor, datasetLabel,
   getGroups, createGroup, deleteGroup, renameGroup, scanGroupMatches, scanGroupCounts, scanIndexStack, flushAllWeekDocs, getStoredThumbFor, retainGroupThumb, releaseGroupThumb,
   getEvents, createEvent, deleteEvent, renameEvent,
-  subscribeThumbs, resolveMediumAsync, getSearchIndex, flushWeekDoc, normalizeRichTextHtml,
-  hasStoredThumb, hasThumbBlob, loadThumb, scheduleThumbEviction, cancelThumbEviction,
+  subscribeThumbsForWeek, setThumbPriorityWeeks, cancelThumbLoad,
+  retainThumbUrl, releaseThumbUrl, noteGridScroll, isGridScrolling,
+  resolveMediumAsync, getSearchIndex, flushWeekDoc, normalizeRichTextHtml,
+  hasStoredThumb, hasStoredChart, loadThumb, scheduleThumbEviction, cancelThumbEviction,
   getRuleScores, getParameters, onWeekSaveStatus, setAnnotations, collectIndexTags, healThumbTier, getSearchDataVersion
 } from '../data/storage.js';
 import EventGrid from './EventGrid.jsx';
@@ -377,10 +379,17 @@ function FlipBox({ evaluation, className, front, back }) {
     return () => { cancelAnimationFrame(raf1); if (raf2) cancelAnimationFrame(raf2); };
   }, [evaluation]);
   useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current); }, []);
+  // Scroll round D: perspective/preserve-3d ONLY while flipping.
+  // At rest the shown face is the only mounted face and renders
+  // flat (.flip-resting in index.css un-rotates it) — 45 resting
+  // 3D layers with glass shadows were pure raster cost per frame.
+  const flipping = animating && !instant;
   return (
     <div
-      className={className}
-      style={{ transformStyle: 'preserve-3d', transform: shown ? 'rotateY(180deg)' : 'rotateY(0deg)', transition: instant ? 'none' : 'transform 0.6s ease' }}
+      className={`${className}${flipping ? '' : ' flip-resting'}`}
+      style={flipping
+        ? { transformStyle: 'preserve-3d', transform: `perspective(900px) rotateY(${shown ? 180 : 0}deg)`, transition: 'transform 0.6s ease' }
+        : undefined}
     >
       {(!shown || animating) && front}
       {(shown || animating) && back}
@@ -589,10 +598,43 @@ function DateCapsule({ iso, belowBadge = false }) {
   );
 }
 
-// Round 19 (B-M1 mitigation): thumb URLs already decoded once — a
-// zoom remount reuses the same URL (no revoke on unmount below) and
-// starts opaque instead of fading in from opacity-0 again.
-const loadedThumbUrls = new Set();
+// Round 19 (B-M1 mitigation) + scroll round B: thumb URLs already
+// decoded once, as a BOUNDED LRU — the old Set was cleared
+// wholesale past 600 entries, so a long journal re-faded every
+// cell. The grid no longer fades at all (below); this record is
+// kept bounded so decoded-URL knowledge survives remounts without
+// growing for the session.
+const loadedThumbUrls = new Map(); // url -> true, oldest first
+const LOADED_THUMB_URLS_MAX = 1200;
+const markThumbUrlLoaded = (url) => {
+  if (!url) return;
+  loadedThumbUrls.delete(url);
+  loadedThumbUrls.set(url, true);
+  while (loadedThumbUrls.size > LOADED_THUMB_URLS_MAX) {
+    loadedThumbUrls.delete(loadedThumbUrls.keys().next().value);
+  }
+};
+/* Scroll round A: neutral loading skeleton for a cell whose chart
+ * exists but whose thumbnail is not resident yet — distinct from
+ * "No Trade" (truly empty). Static (no pulse animation to raster
+ * per cell while scrolling). */
+/* Scroll round B: row height is deterministic — day cells are
+ * aspect-ratio boxes in fixed columns (80 + 5×minmax(225,1fr) +
+ * 260, all ×zoom), remarks are line-capped below cell height.
+ * Seeding Virtuoso with it (defaultItemHeight) stops per-row
+ * measurement corrections / scrollbar drift, and overscan scales
+ * in ROWS (4–6/side) at every zoom instead of fixed px. */
+const gridRowHeight = (containerWidth, zoom) => {
+  const col = Math.max(225, (Math.max(containerWidth || 1465, 1465) - 342) / 5); // -2: grid border
+  return col * (1000 / 1916) * zoom;
+};
+function ChartSkeleton() {
+  return (
+    <div data-testid="chart-skeleton" aria-hidden="true"
+      className="absolute inset-0 rounded bg-[#161616]"
+      style={{ boxShadow: 'inset 0 0 0 1px rgba(255,255,255,0.06), inset 0 1px 0 rgba(255,255,255,0.08)' }} />
+  );
+}
 const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks, searchRef, matchesSearch = false, searchActive = false, thumbsVersion, evaluation = false, rowIndex = 0, colIndex = 0 }) {
   const navigate = useNavigate();
   // Synchronous, zero-latency retrieval from pre-cached memory!
@@ -602,7 +644,12 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
   // navigating to the detail page — see goToDetail() below.
   const [cellImg, setCellImg] = useState(() => getStoredThumb(weekId, day.day) || day.img || null);
   const healedThumbRef = useRef(null); // A-M1: heal each broken thumb URL at most once
-  const [imgLoaded, setImgLoaded] = useState(() => loadedThumbUrls.has(cellImg));
+  // Scroll round A: chart-exists is known from the init key scan
+  // (chartKnown) before first paint, so a not-yet-loaded thumb
+  // shows the skeleton, never "No Trade". Recomputed per render:
+  // upload/delete flip it via storage, and this cell re-renders on
+  // its week's thumb notification.
+  const chartExists = !!day.img || hasStoredChart(weekId, day.day) || hasStoredThumb(weekId, day.day);
   const [dragging, setDragging] = useState(false);
   const cellRef = useRef(null);
 
@@ -620,7 +667,11 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
     // Blob missing but known to exist" — not "no image at all" — because
     // the full-image fallback above must never become the grid's image:
     // decoding full-res charts is what made scrolling janky.
-    if (hasStoredThumb(weekId, day.day) && !hasThumbBlob(weekId, day.day)) {
+    // Load through the bounded prioritised queue when the chart
+    // exists but its thumb is not resident — evicted thumbs AND
+    // legacy charts whose thumb was never created (loadThumb
+    // regenerates those; the grid never falls back to full-res).
+    if (!current && (hasStoredThumb(weekId, day.day) || hasStoredChart(weekId, day.day))) {
       loadThumb(weekId, day.day).catch(() => {});
     }
   }, [weekId, day.day, day.img, thumbsVersion, searchActive, matchesSearch]);
@@ -636,7 +687,10 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
   // that image. (HashRouter keeps the route in location.hash: '#/trade/…'.)
   useEffect(() => {
     cancelThumbEviction(weekId, day.day);
+    retainThumbUrl(weekId, day.day); // round C: mounted URL retention
     return () => {
+      releaseThumbUrl(weekId, day.day);
+      cancelThumbLoad(weekId, day.day); // round A: drop unmounted completion
       if (!window.location.hash.startsWith('#/trade/')) {
         // Round 19 (B-M1): do NOT revoke the thumb URL on unmount —
         // a zoom remount (or quick scroll-back) reuses the same URL
@@ -657,7 +711,7 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
   // a cheap no-op inside resolveMediumAsync.
   const hoverTimerRef = useRef(null);
   const handleMouseEnter = useCallback(() => {
-    if (!cellImg) return;
+    if (!cellImg || isGridScrolling()) return; // round C: never compete with scroll
     if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
     hoverTimerRef.current = setTimeout(() => {
       resolveMediumAsync(weekId, day.day).catch(() => {});
@@ -788,7 +842,6 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
         onPaste={handlePaste}
         onClick={() => cellRef.current?.focus()}
         title="Double-click to open detail · drag/drop or paste an image to replace"
-        style={{ perspective: '900px' }}
       >
         {/* Evaluation flip: the chart face and the report face share
             this box; the toggle rotates the inner wrapper 180°. */}
@@ -800,24 +853,26 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
                 left/right edges whenever its aspect was wider than the
                 cell box (user report 2026-12-25). Whole chart visible,
                 letterboxed — same rule as the detail page. */}
-            <img alt="" src={cellImg} decoding="async" loading="lazy"
-              fetchPriority="low" draggable={false} onLoad={() => {
-                if (loadedThumbUrls.size > 600) loadedThumbUrls.clear();
-                loadedThumbUrls.add(cellImg);
-                setImgLoaded(true);
+            {/* Scroll round B: mounted grid imgs are already
+                virtualised — lazy + low priority double-gated them
+                and threw away the overscan head start. Eager/high,
+                and NO opacity fade on scroll/remount (pop-in is
+                skeleton -> chart, never a 300ms fade). */}
+            <img alt="" src={cellImg} decoding="async" loading="eager"
+              fetchPriority="auto" draggable={false} onLoad={() => {
+                markThumbUrlLoaded(cellImg);
               }}
               onError={() => {
-                setImgLoaded(true);
                 // A-M1: truncated thumb that sniffed clean — drop
                 // + regenerate from the original, once per URL.
                 if (healedThumbRef.current !== cellImg) {
                   healedThumbRef.current = cellImg;
                   healThumbTier(weekId, day.day)
-                    .then((url) => { if (url && url !== cellImg) { setImgLoaded(false); setCellImg(url); } })
+                    .then((url) => { if (url && url !== cellImg) setCellImg(url); })
                     .catch(() => {});
                 }
               }}
-              className={`w-full h-full object-contain transition-opacity duration-300 hover:opacity-100 ${imgLoaded ? 'opacity-90' : 'opacity-0'}`} />
+              className="w-full h-full object-contain opacity-90 hover:opacity-100" />
             <OutcomeBadge outcome={day.outcome} />
           </div>
           )} />
@@ -838,7 +893,7 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
       tabIndex={0}
       className={`glass-cell relative border-r border-[#262626] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer focus:ring-1 focus:ring-inset focus:ring-outline transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
       data-testid={`day-cell-${weekId}-${day.day}`} data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex}
-      role="button" aria-label={`${day.day}${getTradeDate(weekId, day.day) ? ` ${fmtGroupDate(getTradeDate(weekId, day.day))}` : ''}, no chart. Press Enter to open`}
+      role="button" aria-label={`${day.day}${getTradeDate(weekId, day.day) ? ` ${fmtGroupDate(getTradeDate(weekId, day.day))}` : ''}, ${chartExists ? 'chart loading' : 'no chart'}. Press Enter to open`}
       onDoubleClick={goToDetail}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
@@ -850,7 +905,6 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
       onPaste={handlePaste}
       onClick={() => cellRef.current?.focus()}
       title="Double-click to open · drag/drop or paste an image · click then Ctrl+V"
-      style={{ perspective: '900px' }}
     >
       {/* Evaluation flip: same box, report on the back face. */}
       <FlipBox evaluation={evaluation} className="absolute inset-[calc(4px*var(--tz))]"
@@ -859,14 +913,18 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
         <div className={`absolute inset-0 rounded border flex flex-col items-center justify-center gap-[calc(2px*var(--tz))] transition-colors ${
           dragging
             ? 'border-primary bg-surface-container-high border-solid'
-            : 'border-outline-variant/50 border-dashed bg-surface-container-lowest'
+            : chartExists
+              ? 'border-outline-variant/50 border-solid bg-surface-container-lowest'
+              : 'border-outline-variant/50 border-dashed bg-surface-container-lowest'
         }`} style={{ backfaceVisibility: 'hidden' }}>
           {dragging
             ? <span aria-hidden="true" className="material-symbols-outlined text-[calc(20px*var(--tz))] text-primary">file_upload</span>
-            : <>
-                <span className="text-on-surface-variant/70 font-label-md text-[calc(9px*var(--tz))] uppercase tracking-wide text-center px-[calc(4px*var(--tz))]">No Trade</span>
-                <span className="text-on-surface-variant/70 font-label-md text-[calc(8px*var(--tz))] text-center px-[calc(4px*var(--tz))]">drop / paste</span>
-              </>
+            : chartExists
+              ? <ChartSkeleton />
+              : <>
+                  <span className="text-on-surface-variant/70 font-label-md text-[calc(9px*var(--tz))] uppercase tracking-wide text-center px-[calc(4px*var(--tz))]">No Trade</span>
+                  <span className="text-on-surface-variant/70 font-label-md text-[calc(8px*var(--tz))] text-center px-[calc(4px*var(--tz))]">drop / paste</span>
+                </>
           }
         </div>
         )} />
@@ -895,7 +953,12 @@ function createEmptyWeek() {
   };
 }
 
-const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWeekContextMenu, searchRef, searchActive = false, gridCols, matchedDaysKey = '', remarksMatch = false, remarksVersion, thumbsVersion, evaluation = false, rowIndex = 0 }) {
+const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWeekContextMenu, searchRef, searchActive = false, gridCols, matchedDaysKey = '', remarksMatch = false, remarksVersion, evaluation = false, rowIndex = 0 }) {
+  // Scroll round A: this row subscribes to ITS week's thumb
+  // arrivals only — a completion re-renders this row, not the
+  // journal root (the old root thumbsVersions state did).
+  const [thumbsVersion, setThumbsVersion] = useState(0);
+  useEffect(() => subscribeThumbsForWeek(trade.id, () => setThumbsVersion((v) => v + 1)), [trade.id]);
   const startRef  = useRef(null);
   const endRef    = useRef(null);
 
@@ -1666,7 +1729,6 @@ const GroupDayCell = memo(function GroupDayCell({ week, day, onOpen, evaluation 
       onDoubleClick={() => onOpen(week, day, thumb)}
       className="glass-cell relative border border-[#262626] rounded overflow-hidden aspect-[1916/1000] cursor-pointer bg-black hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] transition-shadow"
       title="Double-click to open"
-      style={{ perspective: '900px' }}
     >
       {/* Evaluation flip: same 3D flip as DayCell — the chart face and
           the report face share this box, the toggle rotates it 180°.
@@ -1677,8 +1739,10 @@ const GroupDayCell = memo(function GroupDayCell({ week, day, onOpen, evaluation 
         front={(
         <div className="absolute inset-0 overflow-hidden" style={{ backfaceVisibility: 'hidden' }}>
           {thumb ? (
-            <img alt="" src={thumb} decoding="async" loading="lazy" draggable={false}
+            <img alt="" src={thumb} decoding="async" loading="eager" draggable={false}
               className="w-full h-full object-contain opacity-90" />
+          ) : thumbState.key !== cellKey && day.hasChart !== false ? (
+            <ChartSkeleton />
           ) : (
             <div className="w-full h-full flex items-center justify-center">
               <span className="text-white/60 font-label-md text-[calc(11px*var(--tz,1))] uppercase tracking-wide">No Trade</span>
@@ -1723,10 +1787,23 @@ function CrossYearView({ testid, scrollId, title, subtitle, totalText, emptyText
   // restore runs on group switch and on return from a cell.
   const virtuosoRef = useRef(null);
   const panelRef = useRef(null);
+  const [panelWidth, setPanelWidth] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : 0));
+  useEffect(() => {
+    const el = panelRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver(() => setPanelWidth(el.clientWidth));
+    ro.observe(el);
+    setPanelWidth(el.clientWidth);
+    return () => ro.disconnect();
+  }, []);
+  // Cross-year row = heading + caption cell row (round B overscan).
+  const crossRowHeight = gridRowHeight(panelWidth / (zoom || 1), zoom) + 72 * zoom;
   const scrollKey = `sb_cross_scroll_${testid}_${scrollId ?? title}`;
   const lastKnownRef = useRef(null); // { key, top, zoom } — latest real position
   const pendingSaveRef = useRef(null);
   const saveRafRef = useRef(null);
+  const lastSaveAtRef = useRef(0);
+  const scrollClassTimerRef = useRef(null);
   const restoringRef = useRef(false);
   const restoreEpochRef = useRef(0);
   const restoredForRef = useRef('');
@@ -1736,14 +1813,19 @@ function CrossYearView({ testid, scrollId, title, subtitle, totalText, emptyText
     try { sessionStorage.setItem(key, JSON.stringify({ top, zoom: z })); } catch { /* ignore */ }
   }, []);
   const flushSave = useCallback(() => {
-    if (saveRafRef.current) { cancelAnimationFrame(saveRafRef.current); saveRafRef.current = null; }
+    if (saveRafRef.current) { clearTimeout(saveRafRef.current); saveRafRef.current = null; }
     const pending = pendingSaveRef.current;
     pendingSaveRef.current = null;
     if (pending) writeSaved(pending.key, pending.top, pending.zoom);
   }, [writeSaved]);
-  // Flush a throttled save when leaving (unmount / group switch) so
-  // the last scroll position is never lost with the pending frame.
+  // Flush a throttled save when leaving (unmount / group switch /
+  // tab hide) so the last scroll position is never lost.
   useEffect(() => flushSave, [scrollKey, flushSave]);
+  useEffect(() => {
+    const onHide = () => { if (document.visibilityState === 'hidden') flushSave(); };
+    document.addEventListener('visibilitychange', onHide);
+    return () => document.removeEventListener('visibilitychange', onHide);
+  }, [flushSave]);
 
   useLayoutEffect(() => {
     const restoreId = `${scrollKey}|${zoom}`;
@@ -1880,22 +1962,33 @@ function CrossYearView({ testid, scrollId, title, subtitle, totalText, emptyText
           data={weeks}
           style={{ flex: '1 1 auto', minHeight: 0 }}
           className="custom-scrollbar"
-          overscan={{ main: 200, reverse: 200 }}
-          increaseViewportBy={{ top: 200, bottom: 200 }}
+          overscan={{ main: crossRowHeight * 3, reverse: crossRowHeight * 3 }}
+          increaseViewportBy={{ top: crossRowHeight * 2, bottom: crossRowHeight * 2 }}
+          defaultItemHeight={crossRowHeight}
           onScroll={(e) => {
             // Suppressed while restoring (a transient 0 must not
-            // erase the saved place); otherwise rAF-throttled
-            // (round 8 LOW30 — was a sessionStorage write per
-            // scroll event).
+            // erase the saved place); otherwise throttled to
+            // 250ms + flush on hide/unmount (scroll round D —
+            // was a sessionStorage write per frame).
+            noteGridScroll();
+            const scroller = e.currentTarget;
+            scroller.classList.add('sb-scrolling');
+            if (scrollClassTimerRef.current) clearTimeout(scrollClassTimerRef.current);
+            scrollClassTimerRef.current = setTimeout(() => scroller.classList.remove('sb-scrolling'), 160);
             if (restoringRef.current) return;
-            const top = e.currentTarget.scrollTop;
+            const top = scroller.scrollTop;
             lastKnownRef.current = { key: scrollKey, top, zoom };
             pendingSaveRef.current = { key: scrollKey, top, zoom };
-            if (!saveRafRef.current) {
-              saveRafRef.current = requestAnimationFrame(() => {
+            const now = Date.now();
+            if (now - lastSaveAtRef.current >= 250) {
+              lastSaveAtRef.current = now;
+              flushSave();
+            } else if (!saveRafRef.current) {
+              saveRafRef.current = setTimeout(() => {
                 saveRafRef.current = null;
+                lastSaveAtRef.current = Date.now();
                 flushSave();
-              });
+              }, 250 - (now - lastSaveAtRef.current));
             }
           }}
           itemContent={(rowIndex, week) => {
@@ -1986,15 +2079,16 @@ const AllYearDayCell = memo(function AllYearDayCell({ week, day, onOpen, matches
       onDoubleClick={() => onOpen(week, day, thumb)}
       title="Double-click to open"
       className={`glass-cell relative border-r border-[#262626] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
-      style={{ perspective: '900px' }}
     >
       <FlipBox evaluation={evaluation} className="absolute inset-[calc(4px*var(--tz))]"
         back={<EvalReportFace scores={day.rules ?? {}} params={week.params} />}
         front={(
-        <div className={`absolute inset-0 rounded border overflow-hidden ${thumb ? 'border-outline-variant/50 bg-surface-container-lowest' : 'border-outline-variant/50 border-dashed bg-surface-container-lowest flex flex-col items-center justify-center gap-[calc(2px*var(--tz))]'}`} style={{ backfaceVisibility: 'hidden' }}>
+        <div className={`absolute inset-0 rounded border overflow-hidden ${thumb || (day.hasChart && thumbState.key !== cellKey) ? 'border-outline-variant/50 bg-surface-container-lowest' : 'border-outline-variant/50 border-dashed bg-surface-container-lowest flex flex-col items-center justify-center gap-[calc(2px*var(--tz))]'}`} style={{ backfaceVisibility: 'hidden' }}>
           {thumb ? (
-            <img alt="" src={thumb} decoding="async" loading="lazy" draggable={false}
-              className="w-full h-full object-contain opacity-90 hover:opacity-100 transition-opacity" />
+            <img alt="" src={thumb} decoding="async" loading="eager" draggable={false}
+              className="w-full h-full object-contain opacity-90 hover:opacity-100" />
+          ) : day.hasChart && thumbState.key !== cellKey ? (
+            <ChartSkeleton />
           ) : (
             <span className="text-on-surface-variant/70 font-label-md text-[calc(9px*var(--tz))] uppercase tracking-wide text-center px-[calc(4px*var(--tz))]">No Trade</span>
           )}
@@ -2365,18 +2459,10 @@ export default function WeeklyJournal() {
   // counter was passed to every row, so closing any modal recomputed
   // every row's preview.
   const [remarksVersions, setRemarksVersions] = useState({});
-  // Per-week versions (round-2 improvement 1): bumped for ONE week when
-  // its thumbnails stream in, so only that memoised row re-reads
-  // getStoredThumb and its cells fill in as their thumbnails arrive.
-  // Previously a single global counter was passed to every row, so each
-  // thumb batch re-rendered the whole grid. Same pattern as
-  // remarksVersions.
-  const [thumbsVersions, setThumbsVersions] = useState({});
-  useEffect(() => subscribeThumbs((weekIds) => setThumbsVersions((prev) => {
-    const next = { ...prev };
-    for (const w of weekIds ?? []) next[w] = (next[w] ?? 0) + 1;
-    return next;
-  })), []);
+  // Scroll round A: no root thumbsVersions state — each WeekRow
+  // subscribes to its own week (subscribeThumbsForWeek), and
+  // notifications coalesce per frame in storage, so a thumb burst
+  // re-renders only the arriving rows.
   const [showSettings, setShowSettings] = useState(false);
   // Round 17 roving tabindex: one Tab stop per grid (kbNav.js).
   useEffect(() => { installRovingGrids(); }, []);
@@ -2532,9 +2618,18 @@ export default function WeeklyJournal() {
   }, [tableZoom]);
   const scrollContainerRef = useRef(null);
   const scrollContentRef = useRef(null);  // Lenis content node (inner wrapper)
-  // rAF handle used to throttle sessionStorage writes in handleScroll
-  const scrollRAF = useRef(null);
   const [scrollParent, setScrollParent] = useState(null);
+  // Seeded from the window width so the FIRST Virtuoso render
+  // already carries a near-exact defaultItemHeight (the container
+  // is full-viewport width); ResizeObserver refines it after.
+  const [gridWidth, setGridWidth] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : 0));
+  useEffect(() => {
+    if (!scrollParent || typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver(() => setGridWidth(scrollParent.clientWidth));
+    ro.observe(scrollParent);
+    setGridWidth(scrollParent.clientWidth);
+    return () => ro.disconnect();
+  }, [scrollParent]);
   const scrollPos = useRef({ top: 0, left: 0 });
 
   const targetWeekId = location.state?.returnWeekId || sessionStorage.getItem('sb_last_week_id');
@@ -2914,28 +3009,49 @@ export default function WeeklyJournal() {
     }
   }, [dateFilter]);
 
+  const scrollWriteRef = useRef({ last: 0, timer: null, pending: null });
+  const scrollClassTimerRef = useRef(null);
+  const flushScrollWrite = useCallback(() => {
+    const w = scrollWriteRef.current;
+    if (w.timer) { clearTimeout(w.timer); w.timer = null; }
+    const pending = w.pending;
+    w.pending = null;
+    if (pending && pending.el.isConnected) {
+      sessionStorage.setItem('sb_scroll_top', pending.top.toString());
+      sessionStorage.setItem('sb_scroll_left', pending.left.toString());
+      w.last = Date.now();
+    }
+  }, []);
+  // Flush the throttled scroll write when the tab hides (round D).
+  useEffect(() => {
+    const onHide = () => { if (document.visibilityState === 'hidden') flushScrollWrite(); };
+    document.addEventListener('visibilitychange', onHide);
+    return () => document.removeEventListener('visibilitychange', onHide);
+  }, [flushScrollWrite]);
   const handleScroll = useCallback((e) => {
-    if (isRestoringRef.current) return;
     const el = e.target;
+    noteGridScroll(); // backfill/hover yield while scrolling (round C)
+    // Scrolling class disables hover transitions under a stationary
+    // cursor (round D); removed 160ms after the last scroll event.
+    el.classList.add('sb-scrolling');
+    if (scrollClassTimerRef.current) clearTimeout(scrollClassTimerRef.current);
+    scrollClassTimerRef.current = setTimeout(() => el.classList.remove('sb-scrolling'), 160);
+    if (isRestoringRef.current) return;
     const top = el.scrollTop;
     const left = el.scrollLeft;
-    // Update the in-memory ref synchronously (safe — no layout triggered)
     scrollPos.current = { top, left };
-    // rAF-throttle the sessionStorage writes: sessionStorage.setItem() is a
-    // synchronous main-thread call that can block the compositor and cause
-    // visible jank when fired at scroll frequency (60–120×/sec on fast devices).
-    if (scrollRAF.current) cancelAnimationFrame(scrollRAF.current);
-    scrollRAF.current = requestAnimationFrame(() => {
-      // Skip the write if the container was detached since the scroll
-      // event — its position reads as 0 and would clobber the position
-      // saved for the return trip (same trap as the unmount cleanup).
-      if (el.isConnected) {
-        sessionStorage.setItem('sb_scroll_top', top.toString());
-        sessionStorage.setItem('sb_scroll_left', left.toString());
-      }
-      scrollRAF.current = null;
-    });
-  }, []);
+    // Round D: persist at most every 250ms (leading + trailing),
+    // flushed on hide/unmount — was two synchronous sessionStorage
+    // writes per animation frame while scrolling.
+    const w = scrollWriteRef.current;
+    w.pending = { el, top, left };
+    const now = Date.now();
+    if (now - w.last >= 250) {
+      flushScrollWrite();
+    } else if (!w.timer) {
+      w.timer = setTimeout(flushScrollWrite, 250 - (now - w.last));
+    }
+  }, [flushScrollWrite]);
 
   // Scroll position captured BEFORE a zoom change: resizing rows
   // can clamp scrollTop (zoom-out shrinks the total), which would
@@ -3349,6 +3465,7 @@ export default function WeeklyJournal() {
   }, [currentDataset.id, handleSwitchDataset]);
 
   const gridTemplateColumns = 'calc(80px * var(--tz)) repeat(5, minmax(calc(225px * var(--tz)), 1fr)) calc(260px * var(--tz))';
+  const rowHeight = gridRowHeight(gridWidth, tableZoom);
 
   const initialIndex = useMemo(() => {
     if (!targetWeekId) return 0;
@@ -3359,6 +3476,32 @@ export default function WeeklyJournal() {
     const idx = filtered.findIndex((t) => t.id === targetWeekId);
     return idx >= 0 ? idx : 0;
   }, [filtered, filteredStack, allYears, targetWeekId]);
+
+  // Scroll round A: publish the visible/restored weeks as the
+  // thumb priority hint — preload, the load queue and backfill
+  // all serve these first. Updated on mount/restore and as the
+  // visible range moves (rangeChanged below).
+  useEffect(() => {
+    const list = allYears ? (filteredStack ?? []) : filtered;
+    const ids = list
+      .slice(Math.max(0, initialIndex - 2), initialIndex + 16)
+      .map((t) => (allYears ? t.weekId : t.id));
+    if (ids.length) setThumbPriorityWeeks(ids);
+  }, [allYears, filtered, filteredStack, initialIndex]);
+  const allYearsRef = useRef(allYears); allYearsRef.current = allYears;
+  const filteredRef = useRef(filtered); filteredRef.current = filtered;
+  const filteredStackRef = useRef(filteredStack); filteredStackRef.current = filteredStack;
+  const hintRangeRef = useRef('');
+  const handleRangeChanged = useCallback((range) => {
+    const key = `${range.startIndex}-${range.endIndex}`;
+    if (hintRangeRef.current === key) return;
+    hintRangeRef.current = key;
+    const list = allYearsRef.current ? (filteredStackRef.current ?? []) : filteredRef.current;
+    const ids = list
+      .slice(Math.max(0, range.startIndex - 2), range.endIndex + 7)
+      .map((t) => (allYearsRef.current ? t.weekId : t.id));
+    if (ids.length) setThumbPriorityWeeks(ids);
+  }, []);
 
   return (
     <>
@@ -3818,13 +3961,18 @@ export default function WeeklyJournal() {
                           customScrollParent={scrollParent}
                           data={allYears ? filteredStack : filtered}
                           initialTopMostItemIndex={isFirstVirtuosoMount.current ? initialIndex : undefined}
-                          // 600px overscan + 500px extra viewport rendered
-                          // ~3x more rows (and decoded thumbnails) than the
-                          // viewport needs — the main scroll-jank contributor
-                          // with Lenis, which re-renders on every scroll tick.
-                          // 200px is plenty for a smooth, gap-free scroll.
-                          overscan={{ main: 200, reverse: 200 }}
-                          increaseViewportBy={{ top: 200, bottom: 200 }}
+                          // Scroll round B: overscan scaled to ROWS
+                          // (2 + 2 = 4 rows/side at every zoom; the
+                          // old fixed 200+200px was ~2.8 rows at
+                          // 100% and under one row at 300%), eager
+                          // imgs pre-decode inside it, and the
+                          // deterministic row height seeds Virtuoso
+                          // so total height/scrollbar don't drift
+                          // while rows measure.
+                          overscan={{ main: rowHeight * 2, reverse: rowHeight * 2 }}
+                          increaseViewportBy={{ top: rowHeight * 2, bottom: rowHeight * 2 }}
+                          defaultItemHeight={rowHeight}
+                          rangeChanged={handleRangeChanged}
                           itemContent={(index, trade) => allYears ? (
                             <AllYearRow
                               rowIndex={index}
@@ -3851,7 +3999,6 @@ export default function WeeklyJournal() {
                               matchedDaysKey={journalSearch.matchedByWeek.get(trade.id) ?? ''}
                               remarksMatch={journalSearch.remarksByWeek.get(trade.id) ?? false}
                               remarksVersion={remarksVersions[trade.id] ?? 0}
-                              thumbsVersion={thumbsVersions[trade.id] ?? 0}
                               evaluation={evaluation}
                             />
                           )}

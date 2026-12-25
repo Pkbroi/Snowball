@@ -46,6 +46,37 @@ const memCache = new Map();
  * The URL cache is separate from memCache on purpose: memCache is the
  * canonical data (blobs), thumbUrlCache is purely a view-layer cache. */
 const thumbUrlCache = new Map();
+/* Scroll round C: retained (mounted-cell) thumb URLs are capped
+ * SEPARATELY from resident blobs. Round 19 stopped revoking URLs on
+ * unmount so zoom/scroll-back reuse the decoded bitmap, but nothing
+ * bounded how many URLs accumulated between 30s evictions. Cells
+ * retain on mount / release on unmount; eviction past the cap
+ * revokes only unretained URLs (a mounted cell never blanks). */
+const THUMB_URL_CACHE_MAX = 300;
+const thumbUrlRetains = new Map(); // thumbKey -> mounted count
+export const retainThumbUrl = (weekId, dayName) => {
+  const k = thumbKey(weekId, dayName);
+  thumbUrlRetains.set(k, (thumbUrlRetains.get(k) ?? 0) + 1);
+};
+export const releaseThumbUrl = (weekId, dayName) => {
+  const k = thumbKey(weekId, dayName);
+  const n = (thumbUrlRetains.get(k) ?? 0) - 1;
+  if (n <= 0) thumbUrlRetains.delete(k); else thumbUrlRetains.set(k, n);
+  evictThumbUrls();
+};
+const evictThumbUrls = () => {
+  while (thumbUrlCache.size > THUMB_URL_CACHE_MAX) {
+    let evicted = false;
+    for (const [oldKey, oldUrl] of thumbUrlCache) {
+      if ((thumbUrlRetains.get(oldKey) ?? 0) > 0) continue; // mounted
+      thumbUrlCache.delete(oldKey);
+      revokeBlobUrl(oldUrl);
+      evicted = true;
+      break;
+    }
+    if (!evicted) break; // all mounted: exceed cap, never blank a cell
+  }
+};
 /** Revoke the cached object URL for one cell's thumbnail, if any. */
 export const revokeThumbUrl = (weekId, dayName, datasetId = currentDatasetId) => {
   revokeThumbUrlByKey(thumbKey(weekId, dayName, datasetId));
@@ -61,6 +92,7 @@ const revokeThumbUrlByKey = (key) => {
 const revokeAllThumbUrls = () => {
   for (const url of thumbUrlCache.values()) revokeBlobUrl(url);
   thumbUrlCache.clear();
+  thumbUrlRetains.clear();
 };
 
 /** Cross-year thumbnail URLs (group / All-years view) — one object URL
@@ -138,6 +170,14 @@ const clearGroupThumbCache = () => {
  * in IndexedDB, so a remounted cell knows whether a missing Blob means
  * "evicted, reload it" or "never had one". */
 const thumbKnown = new Set(); // thumbKey strings with a thumb Blob in IndexedDB
+/* Scroll round A: chartKnown records which cells HAVE a chart
+ * (img_ key in IndexedDB), seeded from the init key scan before
+ * first paint. DayCell uses it to show a loading skeleton for a
+ * chart whose thumb is not resident yet, instead of lying with
+ * "No Trade" (the single most visible scroll glitch). Maintained
+ * on upload/delete/week-delete; cleared + reseeded on init. */
+const chartKnown = new Set(); // imgKey strings with a chart in IndexedDB
+export const hasStoredChart = (weekId, dayName) => chartKnown.has(imgKey(weekId, dayName));
 /* Round 15 thumb memory: resident thumb Blobs are LRU-capped.
  * loadThumbnails used to cache EVERY thumb in the dataset (~25KB x
  * years of charts, tens of MB) and eviction only happened per
@@ -146,7 +186,10 @@ const thumbKnown = new Set(); // thumbKey strings with a thumb Blob in IndexedDB
  * remounted cell reloads its blob from IndexedDB (loadThumb) and
  * never falls back to decoding the full chart. Entries with a live
  * object URL (mounted cell) are never evicted. */
-const THUMB_BLOB_CACHE_MAX = 400;
+/* Scroll round C: 400 -> 800. 800 x ~25KB thumbs ~= 20MB resident,
+ * still modest, and with visible-first priority loading the extra
+ * headroom removes the periodic cold zones rapid traversal hit. */
+const THUMB_BLOB_CACHE_MAX = 800;
 const thumbBlobLru = new Map(); // thumbKey -> true, oldest first
 const cacheThumbBlob = (key, blob) => {
   memCache.set(key, blob);
@@ -155,9 +198,10 @@ const cacheThumbBlob = (key, blob) => {
   while (thumbBlobLru.size > THUMB_BLOB_CACHE_MAX) {
     let evicted = false;
     for (const oldKey of thumbBlobLru.keys()) {
-      if (thumbUrlCache.has(oldKey)) continue; // mounted cell shows it
+      if ((thumbUrlRetains.get(oldKey) ?? 0) > 0) continue; // mounted cell shows it
       thumbBlobLru.delete(oldKey);
       if (memCache.get(oldKey) instanceof Blob) memCache.delete(oldKey);
+      revokeThumbUrlByKey(oldKey); // unretained URL goes with its blob
       evicted = true;
       break;
     }
@@ -165,6 +209,14 @@ const cacheThumbBlob = (key, blob) => {
   }
 };
 const dropThumbBlob = (key) => { thumbBlobLru.delete(key); };
+/* Scroll round C: a hit is a use — touch both LRUs so eviction is
+ * least-recently-USED, not insertion order (a thumb viewed all
+ * session used to evict before one seen once). */
+const touchThumbLru = (key) => {
+  if (thumbBlobLru.has(key)) { thumbBlobLru.delete(key); thumbBlobLru.set(key, true); }
+  const url = thumbUrlCache.get(key);
+  if (url) { thumbUrlCache.delete(key); thumbUrlCache.set(key, url); }
+};
 const thumbEvictTimers = new Map(); // thumbKey -> timeout id
 const THUMB_EVICT_DELAY_MS = 30000;
 /** Does IndexedDB hold a thumb Blob for this cell? */
@@ -172,9 +224,17 @@ export const hasStoredThumb = (weekId, dayName) => thumbKnown.has(thumbKey(weekI
 /** Is this cell's thumb Blob currently in memCache? */
 export const hasThumbBlob = (weekId, dayName) => memCache.get(thumbKey(weekId, dayName)) instanceof Blob;
 /** Drop a cell's thumb Blob from memCache after the grace period. */
+let thumbEvictSeq = 0;
 export const scheduleThumbEviction = (weekId, dayName, delayMs = THUMB_EVICT_DELAY_MS) => {
   const key = thumbKey(weekId, dayName);
   cancelThumbEviction(weekId, dayName);
+  // Scroll round C: stagger — a whole screenful unmounting together
+  // used to evict in one timer burst 30s later (and scroll-back
+  // reloaded them in one burst). Spread over ~10s; an explicit
+  // delayMs (tests) is honoured exactly.
+  const delay = delayMs === THUMB_EVICT_DELAY_MS
+    ? delayMs + (thumbEvictSeq++ % 40) * 250
+    : delayMs;
   thumbEvictTimers.set(key, setTimeout(() => {
     thumbEvictTimers.delete(key);
     // Revoke the URL too (it was already revoked on unmount, but a
@@ -183,7 +243,7 @@ export const scheduleThumbEviction = (weekId, dayName, delayMs = THUMB_EVICT_DEL
     revokeThumbUrlByKey(key);
     dropThumbBlob(key);
     if (memCache.get(key) instanceof Blob) memCache.delete(key);
-  }, delayMs));
+  }, delay));
 };
 /** A remount cancels the pending eviction — the Blob is still cached. */
 export const cancelThumbEviction = (weekId, dayName, datasetId = currentDatasetId) => {
@@ -200,7 +260,71 @@ const cancelAllThumbEvictions = () => {
  *  re-reads it. No-op if the Blob is already cached or a load is already
  *  in flight; if IndexedDB has no thumb the known flag is cleared so
  *  the cell stops asking. */
-const thumbLoadInflight = new Set();
+const thumbLoadInflight = new Map(); // thumbKey -> queue entry
+/* Scroll round A: per-cell thumb loads go through a bounded,
+ * prioritised queue instead of every mounted cell firing its own
+ * unbounded IndexedDB read. Visible/restored weeks (the priority
+ * hint the journal publishes) load first; completions for cells
+ * that unmounted meanwhile are dropped (cancelThumbLoad) instead
+ * of caching + notifying for a row that is gone. */
+const THUMB_LOAD_CONCURRENCY = 8;
+let thumbLoadActive = 0;
+let thumbLoadSeq = 0;
+const thumbLoadQueue = [];
+let thumbPriorityWeeks = [];
+export const setThumbPriorityWeeks = (weekIds) => {
+  thumbPriorityWeeks = Array.isArray(weekIds) ? [...weekIds] : [];
+};
+const thumbPriorityOf = (weekId) => {
+  const i = thumbPriorityWeeks.indexOf(weekId);
+  return i >= 0 ? i : 10000;
+};
+const pumpThumbQueue = () => {
+  while (thumbLoadActive < THUMB_LOAD_CONCURRENCY && thumbLoadQueue.length) {
+    thumbLoadQueue.sort((a, b) => (a.priority - b.priority) || (a.seq - b.seq));
+    const entry = thumbLoadQueue.shift();
+    if (entry.cancelled) { entry.resolve(); continue; }
+    thumbLoadActive++;
+    entry.run()
+      .catch(() => {})
+      .finally(() => {
+        thumbLoadActive--;
+        if (thumbLoadInflight.get(entry.key) === entry) thumbLoadInflight.delete(entry.key);
+        pumpThumbQueue();
+        entry.resolve();
+      });
+  }
+};
+const enqueueThumbLoad = (key, weekId, run) => {
+  const existing = thumbLoadInflight.get(key);
+  if (existing) {
+    // Remount of a cell whose load was cancelled/boosted: revive it
+    // at the new (visible) priority instead of queueing a duplicate.
+    existing.cancelled = false;
+    existing.priority = Math.min(existing.priority, thumbPriorityOf(weekId));
+    pumpThumbQueue();
+    return existing.promise;
+  }
+  const entry = {
+    key, cancelled: false, priority: thumbPriorityOf(weekId),
+    seq: thumbLoadSeq++, run, resolve: null, promise: null,
+  };
+  entry.promise = new Promise((res) => { entry.resolve = res; });
+  thumbLoadInflight.set(key, entry);
+  thumbLoadQueue.push(entry);
+  pumpThumbQueue();
+  return entry.promise;
+};
+/** The cell unmounted: drop its queued/in-flight thumb completion. */
+export const cancelThumbLoad = (weekId, dayName) => {
+  const entry = thumbLoadInflight.get(thumbKey(weekId, dayName));
+  if (entry) entry.cancelled = true;
+};
+/* Scroll round C/D: the journal reports scroll activity so backfill
+ * and hover preloads can yield to scrolling instead of competing. */
+let gridScrollAt = 0;
+export const noteGridScroll = () => { gridScrollAt = Date.now(); };
+export const isGridScrolling = () => Date.now() - gridScrollAt < 250;
 /* Round 18 A-M1: corrupt derivative tiers never self-healed and
  * blocked fallback to the original — a truncated/garbage thumb,
  * medium or event thumb yielded a broken-image URL forever and
@@ -272,11 +396,16 @@ export const healEventThumbTier = async (eventId, rowId, colId) => {
   await del(eventThumbKey(eventId, rowId, colId)).catch(() => {});
   return getEventCellImage(eventId, rowId, colId);
 };
-export const loadThumb = async (weekId, dayName) => {
+export const loadThumb = (weekId, dayName) => {
+  const key = thumbKey(weekId, dayName);
+  if (memCache.get(key) instanceof Blob) return Promise.resolve();
+  return enqueueThumbLoad(key, weekId, () => loadThumbInner(weekId, dayName));
+};
+const loadThumbInner = async (weekId, dayName) => {
   const key = thumbKey(weekId, dayName);
   const iKey = imgKey(weekId, dayName);
-  if (memCache.get(key) instanceof Blob || thumbLoadInflight.has(key)) return;
-  thumbLoadInflight.add(key);
+  const entry = thumbLoadInflight.get(key);
+  const dropped = () => entry?.cancelled;
   // LOW34 (round 8): capture the cell epoch + dataset + thumb
   // generation — a replace/delete/switch during the read must not let
   // the OLD thumb land in the cache (the sentinel check alone missed
@@ -296,7 +425,7 @@ export const loadThumb = async (weekId, dayName) => {
       || datasetGeneration(datasetAtStart) !== dsGen
       || generation !== thumbGeneration;
     const okBlob = val != null ? await derivativeBlobOk(val) : null;
-    if (stale()) return;
+    if (stale() || dropped()) return; // unmounted meanwhile: drop completion
     if (okBlob) {
       // Deleted while the load was in flight: the sentinel must win,
       // or the grid keeps showing the deleted chart until reload.
@@ -308,10 +437,19 @@ export const loadThumb = async (weekId, dayName) => {
       // regenerate from the original instead of broken forever.
       if (val != null) await del(key).catch(() => {});
       thumbKnown.delete(key);
-      if (!stale()) await regenerateThumb(weekId, dayName, datasetAtStart, stale);
+      if (!stale() && !dropped()) {
+        const url = await regenerateThumb(weekId, dayName, datasetAtStart, stale);
+        if (!url && !stale()) {
+          // No original either: the chart is gone/corrupt beyond the
+          // tiers — settle the cell on "No Trade", not a skeleton
+          // forever (round A).
+          chartKnown.delete(iKey);
+          notifyThumbs([weekId]);
+        }
+      }
     }
   } finally {
-    thumbLoadInflight.delete(key);
+    if (thumbLoadInflight.get(key) === entry) thumbLoadInflight.delete(key);
   }
 };
 
@@ -327,10 +465,52 @@ export const subscribeThumbs = (cb) => {
   thumbListeners.add(cb);
   return () => { thumbListeners.delete(cb); };
 };
-const notifyThumbs = (weekIds) => {
+/* Scroll round A: per-week subscription — a WeekRow subscribes to
+ * its own week only, so a thumb arrival re-renders that row, not
+ * the journal root (the old thumbsVersions state object did). */
+const thumbWeekListeners = new Map(); // weekId -> Set<cb>
+export const subscribeThumbsForWeek = (weekId, cb) => {
+  let set = thumbWeekListeners.get(weekId);
+  if (!set) { set = new Set(); thumbWeekListeners.set(weekId, set); }
+  set.add(cb);
+  return () => {
+    set.delete(cb);
+    if (!set.size) thumbWeekListeners.delete(weekId);
+  };
+};
+/* Scroll round A: notifications coalesce per animation frame — a
+ * burst of completions in one frame becomes ONE delivery naming
+ * every week that arrived, not one root render per thumbnail.
+ * A 60ms timer races the frame so a throttled/background rAF can
+ * never strand the paint. */
+const pendingNotifyWeeks = new Set();
+let notifyRaf = 0;
+let notifyTimer = null;
+export const flushThumbsNotify = () => {
+  if (notifyRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(notifyRaf);
+  notifyRaf = 0;
+  if (notifyTimer) { clearTimeout(notifyTimer); notifyTimer = null; }
+  if (!pendingNotifyWeeks.size) return;
+  const weekIds = [...pendingNotifyWeeks];
+  pendingNotifyWeeks.clear();
   for (const cb of thumbListeners) {
     try { cb(weekIds); } catch { /* a listener must never break the load */ }
   }
+  for (const weekId of weekIds) {
+    const set = thumbWeekListeners.get(weekId);
+    if (!set) continue;
+    for (const cb of [...set]) {
+      try { cb(); } catch { /* same */ }
+    }
+  }
+};
+const notifyThumbs = (weekIds) => {
+  for (const w of weekIds ?? []) pendingNotifyWeeks.add(w);
+  if (notifyRaf || notifyTimer) return;
+  if (typeof requestAnimationFrame === 'function') {
+    notifyRaf = requestAnimationFrame(() => flushThumbsNotify());
+  }
+  notifyTimer = setTimeout(() => flushThumbsNotify(), 60);
 };
 
 // Inverse of imgKey/thumbKey/medKey: the day name (Monday..Friday) is
@@ -2311,6 +2491,18 @@ const initStorageInner = async (onProgress, gen) => {
   mediumLru.clear(); // perf 2: the medium-URL bookkeeping restarts too
   fullImgLru.clear();
   thumbKnown.clear(); // repopulated by the thumbnail load below (round-2 improvement 4)
+  chartKnown.clear();
+  // Scroll round A: seed chart/thumb existence from the one key
+  // scan NOW, before initStorage resolves and the journal paints —
+  // the first frame already knows skeleton vs "No Trade" per cell.
+  {
+    const dp = dsPrefix();
+    for (const k of allKeys) {
+      if (typeof k !== 'string') continue;
+      if (k.startsWith(`${dp}img_`)) chartKnown.add(k);
+      else if (k.startsWith(`${dp}thumb_`)) thumbKnown.add(k);
+    }
+  }
   thumbBlobLru.clear(); // round 15: resident-thumb bookkeeping restarts too
   cancelAllThumbEvictions();
   memCache.set('sb_datasets', datasets);
@@ -2436,16 +2628,31 @@ export const loadThumbnails = async (onProgress, generation = thumbGeneration, k
   // preload stays resident (see THUMB_BLOB_CACHE_MAX). The rest
   // load per-cell on mount via loadThumb.
   for (const k of thumbKeys) thumbKnown.add(k);
-  const preloadKeys = thumbKeys.slice(0, THUMB_BLOB_CACHE_MAX);
-  // Batched reads, notifying after EACH batch so the grid paints the
-  // thumbnails that have arrived instead of waiting for all of them.
-  // (runBatched has no per-batch hook, so the loop is written out.)
-  for (let i = 0; i < preloadKeys.length; i += 8) {
+  for (const k of allKeys) {
+    if (typeof k === 'string' && k.startsWith(`${p}img_`)) chartKnown.add(k);
+  }
+  // Scroll round A: preload VISIBLE/RESTORED weeks first (the
+  // journal's priority hint), then neighbours in hint order, then
+  // the rest — not the first keys in IndexedDB lexicographic
+  // order, which started a restored position / large journal with
+  // the wrong resident set. The hint usually lands just after
+  // first paint, so the remaining queue re-sorts before each batch.
+  const byHint = (a, b) =>
+    (thumbPriorityOf(weekIdFromImageKey(a, 'thumb')) - thumbPriorityOf(weekIdFromImageKey(b, 'thumb')))
+    || (a < b ? -1 : a > b ? 1 : 0);
+  const preloadQueue = [...thumbKeys].sort(byHint);
+  let preloaded = 0;
+  // Batched reads (16 at a time), notifying coalesced per frame so
+  // the grid paints arrivals without a render per batch.
+  while (preloadQueue.length && preloaded < THUMB_BLOB_CACHE_MAX) {
     if (generation !== thumbGeneration) return;
-    await Promise.all(preloadKeys.slice(i, i + 8).map(async (key) => {
+    preloadQueue.sort(byHint);
+    const batch = preloadQueue.splice(0, Math.min(16, THUMB_BLOB_CACHE_MAX - preloaded));
+    preloaded += batch.length;
+    await Promise.all(batch.map(async (key) => {
       const val = await get(key);
-      // Scan fix #30: the generation was only checked between batches —
-      // a dataset switch mid-batch used to still write the batch's
+      // Scan fix #30: the generation was only checked between batches — a
+      // dataset switch mid-batch used to still write the batch's
       // thumbs into the cache. Re-check before writing.
       if (generation !== thumbGeneration) return;
       // Stability round 4: a delete/replace during the read wrote a
@@ -2470,112 +2677,88 @@ export const loadThumbnails = async (onProgress, generation = thumbGeneration, k
       }
     }));
     if (generation !== thumbGeneration) return;
-    if (onProgress) onProgress(Math.min(i + 8, preloadKeys.length), preloadKeys.length);
-    // Notify per week, not globally (round-2 improvement 1): only the
-    // rows whose thumbs just arrived re-render.
-    notifyThumbs([...new Set(preloadKeys.slice(i, i + 8).map((k) => weekIdFromImageKey(k, 'thumb')))]);
+    if (onProgress) onProgress(Math.min(preloaded, THUMB_BLOB_CACHE_MAX), Math.min(thumbKeys.length, THUMB_BLOB_CACHE_MAX));
+    notifyThumbs([...new Set(batch.map((k) => weekIdFromImageKey(k, 'thumb')))]);
   }
+  flushThumbsNotify(); // final preload state paints even if rAF is throttled
 
   // Backfill missing thumbnails IN THE BACKGROUND, after first paint.
-  // Until a thumb exists the grid falls back to the cached full image
-  // (getStoredThumb does that), so nothing is visually missing; the
-  // thumb just swaps in when ready. requestIdleCallback keeps this off
-  // the critical path; setTimeout is the fallback (Electron / older
-  // Chromium).
+  // Scroll round C discipline:
+  //  - visible-first (priority hint order, re-sorted as it moves);
+  //  - NEVER install the full-res original as the grid source —
+  //    the cell holds its skeleton until the 480px thumb lands
+  //    (the old fallback decoded 3840px charts in the grid, then
+  //    downshifted: the quality flicker);
+  //  - while the user is scrolling, workers pause briefly and
+  //    derive the THUMB ONLY; the 1600px medium is deferred to an
+  //    idle pass afterwards (hover preload covers a detail open).
   const imgKeys = allKeys.filter(k => typeof k === 'string' && k.startsWith(`${p}img_`));
   const imgKeysWithoutThumb = imgKeys.filter(key => !thumbKnown.has(key.replace(`${p}img_`, `${p}thumb_`)) && !memCache.has(key.replace(`${p}img_`, `${p}thumb_`)));
   if (imgKeysWithoutThumb.length > 0) {
-    const backfill = () => {
+    const deferredMediums = [];
+    const backfillOne = async (key) => {
       if (generation !== thumbGeneration) return;
-      runBatched(imgKeysWithoutThumb, async (key) => {
-        if (generation !== thumbGeneration) return;
-        const tKey = key.replace(`${p}img_`, `${p}thumb_`);
-        // Scan fix #1: capture the cell's image epoch before the reads —
-        // a delete/replace for this cell during generation must drop the
-        // backfilled tiers instead of resurrecting them.
-        const epoch = imgEpochs.get(key) ?? 0;
-        const val = await get(key);
-        if (!val) return;
-        // Scan fix #30: same re-check as the batch loop above — a
-        // dataset switch during this read must not write the old
-        // dataset's tiers back into the cache.
-        if (generation !== thumbGeneration) return;
-        const url = val instanceof Blob ? URL.createObjectURL(val) : val;
-        // Only use the full image as a thumb if no thumb arrived meanwhile.
-        if (!memCache.has(tKey)) memCache.set(key, url);
-        if (!memCache.has(tKey)) memCache.set(tKey, url);
-        // Round 15 double-decode LOW: one worker pass makes thumb +
-        // medium + dims; the old backfill decoded the original
-        // twice (createThumbnail, then createMedium). Timeout ->
-        // leave for the next backfill, no main-thread storm.
-        // Round 21 A-M4: a worker TIMEOUT here used to be swallowed
-        // (catch -> null) and then BOTH createThumbnail and
-        // createMedium re-queued — the exact decode storm round 15
-        // M7 removed from upload, at startup, batch 4. Timeout now
-        // leaves the full-image fallback URL in place and retries
-        // on the next backfill; no fallback decodes. Legacy
-        // data-URL values canonicalise to a Blob once and take the
-        // same one-decode worker path instead of two main-thread
-        // decodes.
-        let derived = null;
-        const srcBlob = val instanceof Blob ? val
-          : await canonicaliseStoredImage(val).catch(() => null);
-        if (srcBlob) {
-          try {
-            derived = await createAllDerivatives(srcBlob);
-          } catch (e) {
-            if (e && e.code === 'WORKER_TIMEOUT') {
-              notifyThumbs([weekIdFromImageKey(key, 'img')]);
-              return;
-            }
-            derived = null;
-          }
+      const tKey = key.replace(`${p}img_`, `${p}thumb_`);
+      const epoch = imgEpochs.get(key) ?? 0;
+      const val = await get(key);
+      if (!val) { chartKnown.delete(key); return; }
+      if (generation !== thumbGeneration) return;
+      const srcBlob = val instanceof Blob ? val
+        : await canonicaliseStoredImage(val).catch(() => null);
+      if (!srcBlob) return;
+      const scrolling = isGridScrolling();
+      let derived = null;
+      try {
+        if (scrolling) {
+          // Thumb only while scrolling; medium goes to the idle pass.
+          const checked = await createDerivativeChecked(srcBlob, { maxDim: THUMB_MAX_DIM, quality: 0.8 });
+          derived = { thumb: checked?.fits ? null : (checked?.blob ?? undefined), medium: undefined };
+          deferredMediums.push(key);
+        } else {
+          derived = await createAllDerivatives(srcBlob);
         }
-        try {
-          // A-M2: derived.thumb null means the original fits the
-          // thumb tier — the fallback URL above already serves it
-          // exact; mark known and store no re-encoded tier. (The
-          // old `?? createThumbnail` re-encoded exactly those.)
-          if (derived && derived.thumb === null) {
+      } catch (e) {
+        if (e && e.code === 'WORKER_TIMEOUT') {
+          // Round 21 A-M4: no main-thread fallback decodes; the
+          // skeleton holds and the next backfill / cell mount retries.
+          notifyThumbs([weekIdFromImageKey(key, 'img')]);
+          return;
+        }
+        derived = null;
+      }
+      try {
+        if (derived && derived.thumb === null) {
+          // A-M2: original fits the thumb tier — serve it exact;
+          // cache the original Blob as the thumb (no re-encode).
+          if (!imgEpochStaleByKey(key, epoch) && generation === thumbGeneration) {
+            cacheThumbBlob(tKey, srcBlob);
             thumbKnown.add(tKey);
-          } else {
+          }
+        } else {
           const tBlob = derived?.thumb ?? await createThumbnail(val);
-          // Stability round 4: re-check generation after the await —
-          // Format/delete/import during generation must not let this
-          // write resurrect the wiped chart's thumb.
           if (generation !== thumbGeneration) return;
           if (tBlob && tBlob instanceof Blob && !imgEpochStaleByKey(key, epoch)) {
-            // Cache the blob (perf step 7); the old URL for this cell, if
-            // any, is revoked so it doesn't linger after replacement.
             revokeThumbUrlByKey(tKey);
             cacheThumbBlob(tKey, tBlob);
-            thumbKnown.add(tKey); // round-2 improvement 4
+            thumbKnown.add(tKey);
             trackDerivedWrite(set(tKey, tBlob));
-            // The full-res fallback URL pinned the original Blob in
-            // RAM for every legacy chart; now the thumb exists, drop
-            // it (the detail page re-reads the original on demand).
-            if (memCache.get(key) === url) {
-              memCache.delete(key);
-              revokeBlobUrl(url);
-            }
           }
-          }
-        } catch {
-          // thumbnail generation failed, full image stays as fallback
         }
-        // Medium tier (1600px, detail page) for legacy images that lack one.
+      } catch {
+        // thumbnail generation failed; skeleton holds, retry next time
+      }
+      // Medium tier, unless deferred to the idle pass above.
+      if (!scrolling) {
         try {
           const mKey = key.replace(`${p}img_`, `${p}med_`);
           if (!memCache.has(mKey)) {
             const existingMed = await get(mKey);
             const medOk = existingMed != null ? await derivativeBlobOk(existingMed) : null;
-            if (existingMed != null && !medOk) await del(mKey).catch(() => {}); // A-M1 corrupt tier
+            if (existingMed != null && !medOk) await del(mKey).catch(() => {});
             if (!medOk && generation === thumbGeneration) {
               const mBlob = derived ? derived.medium : await createMedium(val);
               if (mBlob && mBlob instanceof Blob && mBlob !== val && !imgEpochStaleByKey(key, epoch)
                 && generation === thumbGeneration) {
-                // Through the LRU, like every other medium URL — a raw
-                // memCache.set bypassed the 20-URL cap forever.
                 const rest = key.slice(`${p}img_`.length);
                 cacheMediumUrl(rest.slice(0, rest.lastIndexOf('_')), rest.slice(rest.lastIndexOf('_') + 1), URL.createObjectURL(mBlob));
                 trackDerivedWrite(set(mKey, mBlob));
@@ -2585,17 +2768,63 @@ export const loadThumbnails = async (onProgress, generation = thumbGeneration, k
         } catch {
           // medium is optional; detail falls back to the full image
         }
-        // This image's thumbnail (or its full-image fallback) is now in
-        // the cache — tell the grid so the cell paints it. Without this
-        // the backfilled thumbs would sit in memCache unseen until some
-        // unrelated re-render. Notified per week (round-2 improvement 1).
-        notifyThumbs([weekIdFromImageKey(key, 'img')]);
-      }, 4).catch(() => {});
+      }
+      notifyThumbs([weekIdFromImageKey(key, 'img')]);
+    };
+    const backfill = async () => {
+      if (generation !== thumbGeneration) return;
+      const remaining = [...imgKeysWithoutThumb];
+      const byHintImg = (a, b) =>
+        (thumbPriorityOf(weekIdFromImageKey(a, 'img')) - thumbPriorityOf(weekIdFromImageKey(b, 'img')))
+        || (a < b ? -1 : a > b ? 1 : 0);
+      const worker = async () => {
+        while (remaining.length) {
+          if (generation !== thumbGeneration) return;
+          // Pause/reduce during active scroll: wait for a lull
+          // (capped, so continuous scrolling cannot starve backfill
+          // forever — after the cap it proceeds thumb-only).
+          let waited = 0;
+          while (isGridScrolling() && waited < 3000) {
+            await new Promise((r) => setTimeout(r, 120));
+            waited += 120;
+          }
+          remaining.sort(byHintImg);
+          const key = remaining.shift();
+          if (key) await backfillOne(key).catch(() => {});
+        }
+      };
+      await Promise.all([worker(), worker(), worker(), worker()]);
+      flushThumbsNotify();
+      // Idle pass: mediums deferred while scrolling.
+      if (deferredMediums.length && generation === thumbGeneration) {
+        const runMediums = async () => {
+          for (const key of deferredMediums) {
+            if (generation !== thumbGeneration) return;
+            const mKey = key.replace(`${p}img_`, `${p}med_`);
+            if (memCache.has(mKey)) continue;
+            const existingMed = await get(mKey).catch(() => null);
+            if (existingMed != null && await derivativeBlobOk(existingMed)) continue;
+            const val = await get(key).catch(() => null);
+            if (!val) continue;
+            const mBlob = await createMedium(val).catch(() => null);
+            if (mBlob && mBlob instanceof Blob && mBlob !== val && generation === thumbGeneration) {
+              const rest = key.slice(`${p}img_`.length);
+              cacheMediumUrl(rest.slice(0, rest.lastIndexOf('_')), rest.slice(rest.lastIndexOf('_') + 1), URL.createObjectURL(mBlob));
+              trackDerivedWrite(set(mKey, mBlob));
+            }
+          }
+        };
+        if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+          window.requestIdleCallback(() => runMediums().catch(() => {}), { timeout: 5000 });
+        } else {
+          setTimeout(() => runMediums().catch(() => {}), 500);
+        }
+      }
     };
     if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
-      window.requestIdleCallback(backfill, { timeout: 2000 });
+      window.requestIdleCallback(() => backfill().catch(() => {}), { timeout: 2000 });
     } else {
-      setTimeout(backfill, 0);
+      setTimeout(() => backfill().catch(() => {}), 0);
     }
   }
 };
@@ -2606,35 +2835,27 @@ export const loadThumbnails = async (onProgress, generation = thumbGeneration, k
  *  visible rows hold blob URLs. Legacy string values (data URLs) are
  *  returned as-is. */
 export const getStoredThumb = (weekId, dayName) => {
-  const t = memCache.get(thumbKey(weekId, dayName));
+  const k = thumbKey(weekId, dayName);
+  const t = memCache.get(k);
   if (t === 'DELETED') return null;
   if (t instanceof Blob) {
-    const k = thumbKey(weekId, dayName);
+    touchThumbLru(k); // round C: hit = use, for blob + URL LRUs
     let url = thumbUrlCache.get(k);
     if (!url) {
       url = URL.createObjectURL(t);
       thumbUrlCache.set(k, url);
+      evictThumbUrls();
     }
     return url;
   }
-  if (t) return t;
-  // Restore the guard (it was removed for the negative control).
-  // Perf 5: if a thumb is known to exist in IndexedDB but its Blob was
-  // evicted from memCache (round-2 improvement 4 — the row scrolled
-  // off-screen and the 30 s grace expired), do NOT fall back to the
-  // full-res image. The grid would decode a huge chart (the scroll
-  // jank this whole thumbnail tier exists to avoid) and flash it
-  // briefly until the thumb reloads. Return null so the cell holds
-  // its placeholder; the DayCell effect already calls loadThumb in
-  // exactly this case, and notifyThumbs re-renders the cell when the
-  // thumb is back (an IndexedDB read, ~10–50 ms). The full-res
-  // fallback stays for cells whose thumb was never created (legacy
-  // images, backfill pending) — there thumbKnown has no key, so the
-  // fallback still applies and nothing is visually missing at startup.
-  if (thumbKnown.has(thumbKey(weekId, dayName))) return null;
-  const img = memCache.get(imgKey(weekId, dayName));
-  if (img === 'DELETED') return null;
-  return img ?? null;
+  if (t) return t; // legacy data-URL thumb / upload placeholder / fits-tier
+  // Scroll round C: NEVER fall back to the full-res original in the
+  // grid — not for an evicted thumb (perf 5), and no longer for a
+  // legacy chart whose thumb was never created either. The cell
+  // holds its skeleton (round A) while loadThumb/backfill derives
+  // the 480px thumb; decoding a 3840px chart in a grid cell, then
+  // downshifting, was the quality flicker + decode storm.
+  return null;
 };
 
 export const getStoredImg = (weekId, dayName) => {
@@ -2654,7 +2875,12 @@ export const getStoredThumbFor = (datasetId, weekId, dayName) => {
   if (groupThumbNegative.has(tKey)) return Promise.resolve(null);
   const inflight = groupThumbInflight.get(tKey);
   if (inflight) return inflight;
-  const load = getStoredThumbForInner(datasetId, weekId, dayName);
+  // Scroll round A: cross-year loads share the bounded queue
+  // (priority by week hint), so a group fling cannot fire an
+  // unbounded burst of IndexedDB reads either.
+  const load = enqueueThumbLoad(`group|${tKey}`, weekId,
+    () => getStoredThumbForInner(datasetId, weekId, dayName))
+    .then(() => groupThumbUrlCache.get(tKey) ?? null);
   groupThumbInflight.set(tKey, load);
   const done = () => { if (groupThumbInflight.get(tKey) === load) groupThumbInflight.delete(tKey); };
   load.then(done, done);
@@ -3130,6 +3356,7 @@ const setStoredImgInner = async (weekId, dayName, val, cap) => {
     mediumLru.delete(kMed); // perf 2: the deleted medium is no longer cached
     memCache.delete(kMeta);
     thumbKnown.delete(kThumb); // round-2 improvement 4
+    if (isCurrent()) chartKnown.delete(kImg); // round A: skeleton -> No Trade
     revokeThumbUrl(weekId, dayName, datasetAtStart);
     revokeGroupThumbFor(weekId, dayName, datasetAtStart); // M1: group / All-years must not keep showing it
     cancelThumbEviction(weekId, dayName, datasetAtStart);
@@ -3198,6 +3425,7 @@ const setStoredImgInner = async (weekId, dayName, val, cap) => {
   // (a valid blob URL with nothing behind it) until the next reload.
   try {
     await set(kImg, blob);
+    if (isCurrent()) chartKnown.add(kImg); // round A
   } catch (e) {
     revokeBlobUrl(displayUrl);
     memCache.delete(kImg);
@@ -3362,6 +3590,7 @@ const clearStoredImgInner = async (weekId, dayName, cap) => {
   mediumLru.delete(medKey(weekId, dayName, ds)); // perf 2
   memCache.delete(metaKey(weekId, dayName, ds));
   thumbKnown.delete(thumbKey(weekId, dayName, ds)); // round-2 improvement 4
+  if (currentDatasetId === ds) chartKnown.delete(imgKey(weekId, dayName, ds));
   cancelThumbEviction(weekId, dayName, ds);
   if (currentDatasetId === ds) scheduleWeekSave(weekId);
   await Promise.all([
@@ -3452,8 +3681,25 @@ const remarksPreviewFromHtml = (html, maxLines = 5) => {
   return lines.join('\n');
 };
 
-export const getRemarksPreview = (weekId, fallback = '', maxLines = 5) =>
-  remarksPreviewFromHtml(getRemarks(weekId) ?? fallback, maxLines);
+/* Scroll round D: remarks previews cached by week + source HTML.
+ * Every recycled row used to re-run the regex/data-URL strip parse;
+ * the preview only changes when the remarks HTML does. Bounded. */
+const remarksPreviewCache = new Map(); // weekId -> { src, preview }
+export const getRemarksPreview = (weekId, fallback = '', maxLines = 5) => {
+  const src = getRemarks(weekId) ?? fallback;
+  const hit = remarksPreviewCache.get(weekId);
+  if (hit && hit.src === src && hit.maxLines === maxLines) {
+    remarksPreviewCache.delete(weekId);
+    remarksPreviewCache.set(weekId, hit); // LRU touch
+    return hit.preview;
+  }
+  const preview = remarksPreviewFromHtml(src, maxLines);
+  remarksPreviewCache.set(weekId, { src, preview, maxLines });
+  while (remarksPreviewCache.size > 500) {
+    remarksPreviewCache.delete(remarksPreviewCache.keys().next().value);
+  }
+  return preview;
+};
 
 /* ─── Week label overrides ─── */
 export const getWeekLabel = (weekId) => {
@@ -3604,6 +3850,7 @@ const deleteWeekDataInner = async (weekId) => {
     memCache.delete(thumbKey(weekId, dayName, datasetId));
     dels.push(del(thumbKey(weekId, dayName, datasetId)));
     thumbKnown.delete(thumbKey(weekId, dayName, datasetId)); // round-2 improvement 4
+    if (currentDatasetId === datasetId) chartKnown.delete(imgKey(weekId, dayName, datasetId));
     revokeGroupThumbFor(weekId, dayName, datasetId); // M1: the group / All-years view must not keep showing the deleted chart
     cancelThumbEviction(weekId, dayName, datasetId);
     revokeBlobUrl(memCache.get(medKey(weekId, dayName, datasetId)));
@@ -3634,6 +3881,9 @@ const deleteWeekDataInner = async (weekId) => {
     // Restore every IndexedDB row the partial delete removed.
     await Promise.allSettled(idbSnapshot.map(([k, v]) => (v === undefined ? del(k) : set(k, v))));
     for (const d of thumbKnownBefore) thumbKnown.add(thumbKey(weekId, d, datasetId));
+    if (currentDatasetId === datasetId) {
+      for (const [k, v] of idbSnapshot) if (v !== undefined && k.includes('__img_')) chartKnown.add(k);
+    }
     bumpSearchDataVersion();
     bumpTagDataVersion();
     if (currentDatasetId === datasetId) scheduleWeekSave(weekId);

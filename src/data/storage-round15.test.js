@@ -215,16 +215,16 @@ describe('resident thumb cap + group negative cache', () => {
       [Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII='), (c) => c.charCodeAt(0))],
       { type: 'image/png' },
     );
-    for (let i = 0; i < 450; i++) {
+    for (let i = 0; i < 850; i++) {
       await set(`${P}thumb_week-${i}_Monday`, thumb);
     }
     await loadThumbnails();
     let resident = 0;
-    for (let i = 0; i < 450; i++) {
+    for (let i = 0; i < 850; i++) {
       expect(hasStoredThumb(`week-${i}`, 'Monday')).toBe(true);
       if (hasThumbBlob(`week-${i}`, 'Monday')) resident++;
     }
-    expect(resident).toBeLessThanOrEqual(400);
+    expect(resident).toBeLessThanOrEqual(800);
     expect(resident).toBeGreaterThan(0);
   });
   it('getStoredThumbFor dedupes and negative-caches missing charts', async () => {

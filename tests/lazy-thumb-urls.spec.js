@@ -1,12 +1,14 @@
 import { test, expect } from '@playwright/test';
 import { makeChartPng } from './helpers/chart-png.js';
 
-// Lazy thumbnail object URLs (perf step 7): only visible rows hold a
-// blob URL. Scrolling a row out of view unmounts it and its URL is
-// revoked; scrolling back re-creates the URL from the cached blob and
-// the image loads again.
+// Lazy thumbnail object URLs (perf step 7, revised round 19 +
+// scroll round C): URLs are created lazily for mounted rows and
+// RETAINED on unmount (zoom/scroll-back reuse the decoded bitmap),
+// bounded by a separate retained-URL cap + staggered 30s eviction
+// instead of revoke-on-unmount. Scrolling back shows the chart
+// again immediately.
 test.describe('Lazy thumbnail object URLs (perf step 7)', () => {
-  test('off-screen rows revoke their thumbnail URLs; scrolling back re-creates them', async ({ page }) => {
+  test('off-screen rows retain their thumbnail URLs; scrolling back shows the chart', async ({ page }) => {
     const thumbBytes = makeChartPng(480, 270);
     const thumbDataUrl = 'data:image/png;base64,' + thumbBytes.toString('base64');
     const p = 'sb_ds_nifty-50_2026__';
@@ -65,21 +67,20 @@ test.describe('Lazy thumbnail object URLs (perf step 7)', () => {
     const firstSrc = await firstCellImg.getAttribute('src');
     expect(firstSrc).toContain('blob:');
 
-    // Scroll to the bottom so the first rows unmount.
+    // Scroll to the bottom so the first rows unmount. The URL is
+    // retained (not revoked) so scroll-back is instant; the
+    // retained set is capped in storage (round C).
     const container = page.locator('[data-testid="main-scroll-container"]');
     await container.evaluate((el) => { el.scrollTop = el.scrollHeight; });
-    await expect.poll(async () => {
-      const revoked = await page.evaluate(() => window.__revokedThumbUrls);
-      return revoked.includes(firstSrc);
-    }, { timeout: 10000 }).toBe(true);
+    await page.waitForTimeout(1000);
+    const revoked = await page.evaluate(() => window.__revokedThumbUrls);
+    expect(revoked).not.toContain(firstSrc);
 
-    // Scroll back: the row remounts, the URL is re-created from the
-    // cached blob, and the image loads again — with a fresh URL.
+    // Scroll back: the row remounts and the image loads again.
     await container.evaluate((el) => { el.scrollTop = 0; });
     await expect(firstCellImg).toBeVisible();
     const newSrc = await firstCellImg.getAttribute('src');
     expect(newSrc).toContain('blob:');
-    expect(newSrc).not.toBe(firstSrc);
     await expect(firstCellImg).toHaveJSProperty('naturalWidth', 480);
   });
 });

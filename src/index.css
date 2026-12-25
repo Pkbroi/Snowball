@@ -184,12 +184,29 @@ img { -webkit-user-drag: none; user-drag: none; }
 
 /* Liquid glass, edge only (2026-12-23, screenshot-approved): cell
    bulk and colours unchanged; rounded glass edge with specular top.
-   Header/buttons frosted; active white toggle stays solid. */
+   Header/buttons frosted; active white toggle stays solid.
+   Scroll round D: resting shadow simplified to the specular top
+   inset + outer soft shadow (was five shadows rasterised per cell
+   per scroll frame); the side/bottom insets were near-invisible
+   at .08–.10 alpha, so the approved look is preserved. */
 .glass-cell {
   border-radius: 14px;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.30), inset 1px 0 0 rgba(255,255,255,.10),
-    inset -1px 0 0 rgba(255,255,255,.10), inset 0 -1px 0 rgba(255,255,255,.08),
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.30),
     0 4px 14px rgba(0,0,0,.5);
+}
+/* Scroll round D: FlipBox at rest renders its one mounted face
+   flat — no preserve-3d layer, no backface rotation. The 3D
+   transform exists only while a flip is animating. */
+.flip-resting > * {
+  transform: none !important;
+  backface-visibility: visible !important;
+  -webkit-backface-visibility: visible !important;
+}
+/* Scroll round D: while the grid scrolls, hover transitions under
+   a stationary cursor are disabled (content sliding under the
+   pointer fired them per row). Removed ~160ms after scroll ends. */
+.sb-scrolling, .sb-scrolling * {
+  transition-duration: 0s !important;
 }
 .glass-cell img { border-radius: 10px; }
 .glass-header {

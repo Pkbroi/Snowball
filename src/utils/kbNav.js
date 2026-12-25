@@ -115,9 +115,16 @@ export function installRovingGrids() {
   const reconcile = () => {
     queued = false;
     for (const scope of document.querySelectorAll('[data-kb-scope]')) {
+      const roving = scope.querySelector('[data-kb-cell][data-kb-roving]');
+      // Scroll round D: skip reconciliation when nothing in this
+      // grid has focus and its roving Tab stop already exists —
+      // scroll mount bursts used to scan every mounted cell per
+      // frame for a grid nobody was keyboarding in. Focus entry
+      // (focusin -> setRovingCell) re-demotes newcomers, and a
+      // scope whose roving cell unmounted still reconciles below.
+      if (roving && !scope.contains(document.activeElement)) continue;
       const cells = scope.querySelectorAll('[data-kb-cell]');
       if (!cells.length) continue;
-      const roving = scope.querySelector('[data-kb-cell][data-kb-roving]');
       if (roving) {
         for (const el of cells) if (el !== roving && el.tabIndex !== -1) el.tabIndex = -1;
       } else if (!scope.querySelector('[data-kb-cell][tabindex="0"]')) {
@@ -142,7 +149,14 @@ export function installRovingGrids() {
     queued = true;
     schedule(reconcile);
   };
-  new MutationObserver(queue).observe(document.body, { childList: true, subtree: true });
+  // Scroll round D: scoped — mutations outside any grid (header,
+  // menus, modals) never schedule a reconciliation scan.
+  new MutationObserver((mutations) => {
+    for (const m of mutations) {
+      const t = m.target;
+      if (t && t.nodeType === 1 && t.closest?.('[data-kb-scope]')) { queue(); return; }
+    }
+  }).observe(document.body, { childList: true, subtree: true });
   queue();
 }
 
