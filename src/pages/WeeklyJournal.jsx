@@ -1131,7 +1131,9 @@ function SettingsModal({ onClose }) {
       // readable as an image — never silent, never blocking.
       const exportWarnings = blob.warnings ?? [];
       if (exportWarnings.length > 0) {
-        alert(`Backup downloaded.\n\n${exportWarnings.join('\n\n')}`);
+        // Summarised upstream (count + short list per kind);
+        // one line each here, never a wall of paragraphs.
+        alert(`Backup downloaded.\n\n${exportWarnings.join('\n')}`);
       }
     } catch (err) {
       console.error('Export failed:', err);
@@ -1174,7 +1176,7 @@ function SettingsModal({ onClose }) {
           const shown = skipped.slice(0, 3).join('\n');
           notes.push(`${skipped.length} empty image${skipped.length === 1 ? ' was' : 's were'} skipped (0-byte files are not valid pictures):\n${shown}${skipped.length > 3 ? `\n…and ${skipped.length - 3} more` : ''}`);
         }
-        if (notes.length > 0) alert(`Import finished.\n\n${notes.join('\n\n')}`);
+        if (notes.length > 0) alert(`Import finished.\n\n${notes.join('\n')}`);
       });
 
       setOp(s => ({ ...s, step: 'Finishing up…' }));

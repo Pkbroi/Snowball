@@ -2743,3 +2743,42 @@ Grand total 39 F, 10 P, 49 D = 98. Round residuals from rounds
 snapshot re-read+hash, no-worker decode fallback, comment
 400ms crash window, zoom commit 100ms delay, route-remount on
 return) remain as ledgered there.
+
+## Export warnings on displayable charts (2026-12-25, head 60eaf232)
+User export downloaded but warned 7 charts "could not be read as
+an image" (week-custom-1788068596561 Mon/Tue, 1788074789598 Mon,
+1788076350113 Thu, 1788079116175 Fri, 1788081805703 Tue,
+1788081812822 Mon) while the charts display fine. Cause:
+export validated with the strict createImageBitmap decoder
+(worker), display uses <img>. Measured in Chromium: PNG missing
+IEND, PNG bad IDAT CRC, truncated PNG/WebP and JPEG missing EOI
+all display in <img> and fail createImageBitmap; SVG with a
+>1KB prolog displayed but missed the 1KB sniff; AVIF brands
+avci/miaf, CUR and JPEG SOI without 0xff third byte were
+sniff-missed; SVG active-content regex fired on onload=/
+javascript: inside comments/text; decode-discovered oversize
+was mislabelled unreadable. The 7 were most likely legacy
+charts with damaged/truncated tails (missing IEND/EOI/CRC) —
+visually complete, strict-decode failures.
+Fix: validateImageBlobDetailed falls back to display-equivalent
+<img> decode when strict decode fails; export records those in
+manifest.displayable with NO warning and import (worker, no
+<img>) restores byte-for-byte decode-exempt, image-keys-only,
+checksummed — same trust bound as manifest.unreadable.
+Sniff broadened (SVG 64KB prolog scan, AVIF brand family, CUR,
+JPEG SOI), SVG active check tag-scoped/comment-stripped,
+header dims only from sniffed format, oversize classified
+oversize. Genuinely unreadable still preserved + warned.
+Warnings summarised: summariseWarnings collapses per-chart
+paragraphs to one counted line per kind with a short label
+list (export + import); dialog joins with single newlines.
+Files: src/data/backupParse.js, src/data/storage.js,
+src/pages/WeeklyJournal.jsx, new
+src/data/storage-export-displayable.test.js (9) +
+tests/export-displayable.spec.js (real damaged shapes:
+no-IEND, bad IDAT CRC, no-EOI, long-prolog SVG, 7 garbage ->
+one summary line, byte-identical entries, clean import).
+Verified: vitest 339/339, build + verify-dist pass, lint
+0 errors/23 warnings, Playwright export-displayable +
+export-preserve + backup-roundtrip + backup-manifest 5/5.
+Not pushed, no exe (per instruction).

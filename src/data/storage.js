@@ -1,7 +1,8 @@
 import { get, set, del, keys } from 'idb-keyval';
 import {
   parseBackup, isDerivedKey, isImageKey,
-  validateImageBlob, sha256HexOf, canonicaliseStoredImage,
+  validateImageBlobDetailed, summariseWarnings,
+  sha256HexOf, canonicaliseStoredImage,
   canonicaliseStoredImageBytes, bytesToBase64,
   eventPictureRefs, sniffImageMime, sniffImageDimensions,
   isImageSizeAllowed, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS,
@@ -4863,6 +4864,7 @@ const exportDatabaseInner = async (onProgress) => {
   const manifestEntries = {};
   const missingKeys = [];
   const unreadableImages = [];
+  const displayableImages = []; // strict decode failed, <img> display proved readable
   const oversizeImages = [];
   const rawValueImages = [];
   const preservedNonImages = [];
@@ -4896,10 +4898,28 @@ const exportDatabaseInner = async (onProgress) => {
       if (!validate) return { bytes: canon.bytes, mime: canon.mime ?? 'application/octet-stream' };
       try {
         // A-M3: decode-validate in the image worker, not on the
-        // main thread (fallback inside validateImageBlob).
-        const sniffed = await validateImageBlob(canon.blob, canon.bytes, validateImageInWorker);
+        // main thread. Detailed form: when the strict bitmap
+        // decode fails but the display decoder (<img>) proves
+        // the chart readable (truncated tail / bad CRC / missing
+        // EOI-IEND — charts that display fine), record it in
+        // manifest.displayable with NO warning; import restores
+        // byte-for-byte instead of re-warning.
+        const { mime: sniffed, viaDisplay } = await validateImageBlobDetailed(canon.blob, canon.bytes, validateImageInWorker);
+        if (viaDisplay && !displayableImages.includes(k)) displayableImages.push(k);
         return { bytes: canon.bytes, mime: sniffed };
-      } catch {
+      } catch (err) {
+        // Oversize discovered only at decode (header carried no
+        // readable size) is oversize, not unreadable — it used
+        // to be mislabelled with the unreadable warning.
+        if (err?.code === 'IMAGE_TOO_LARGE') {
+          if (!oversizeImages.includes(k)) {
+            oversizeImages.push(k);
+            exportWarnings.push(`The chart stored under "${k}" is ${err.dimensions.width}x${err.dimensions.height}, over the ${MAX_IMAGE_DIMENSION}px / ${MAX_IMAGE_PIXELS / 1_000_000}MP limit; its exact bytes were preserved in the backup (it may not display or download as PNG, but no data was lost).`);
+          }
+          const mime = sniffImageMime(canon.bytes.subarray(0, 65536))
+            ?? (canon.mime && canon.mime.startsWith('image/') ? canon.mime : 'application/octet-stream');
+          return { bytes: canon.bytes, mime };
+        }
         if (!unreadableImages.includes(k)) {
           unreadableImages.push(k);
           exportWarnings.push(`The chart stored under "${k}" could not be read as an image; its exact bytes were preserved in the backup (that one chart may not display, but no data was lost).`);
@@ -5068,6 +5088,7 @@ const exportDatabaseInner = async (onProgress) => {
   const sortedMap = (m) => Object.fromEntries(Object.entries(m).sort(([a], [b]) => (a < b ? -1 : 1)));
   const manifest = { v: 2, images: sortedMap(manifestImages), entries: sortedMap(manifestEntries) };
   if (unreadableImages.length) manifest.unreadable = [...unreadableImages].sort();
+  if (displayableImages.length) manifest.displayable = [...displayableImages].sort();
   if (oversizeImages.length) manifest.oversize = [...oversizeImages].sort();
   if (Object.keys(promotedManifest).length) manifest.promoted = promotedManifest;
   if (rawValueImages.length) manifest.rawValues = [...rawValueImages].sort();
@@ -5079,7 +5100,7 @@ const exportDatabaseInner = async (onProgress) => {
   if (malformedPics.length) manifest.malformedEventPictures = [...malformedPics].sort();
   pushPart(JSON.stringify(['sb_backup_manifest', manifest]));
   const out = new Blob([fileBlob, ...parts, ']'], { type: 'application/json' });
-  out.warnings = exportWarnings; // UI surfaces after download
+  out.warnings = summariseWarnings(exportWarnings); // UI surfaces after download, counted not walled
   return out;
 };
 

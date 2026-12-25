@@ -86,20 +86,33 @@ export function sniffImageMime(bytes) {
   if (!bytes || bytes.length < 4) return null;
   const starts = (...sig) => sig.every((b, i) => bytes[i] === b);
   if (starts(0x89, 0x50, 0x4e, 0x47)) return 'image/png';
-  if (starts(0xff, 0xd8, 0xff)) return 'image/jpeg';
+  // JPEG SOI alone: some encoders' first segment marker is not
+  // 0xff-prefixed in the third byte the old sniff demanded, yet
+  // <img> displays them (2026-12-25 export-warning fix).
+  if (starts(0xff, 0xd8)) return 'image/jpeg';
   if (starts(0x47, 0x49, 0x46, 0x38)) return 'image/gif';
   if (starts(0x52, 0x49, 0x46, 0x46) && bytes.length >= 12
     && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image/webp';
   if (starts(0x42, 0x4d)) return 'image/bmp';
-  if (starts(0x00, 0x00, 0x01, 0x00)) return 'image/x-icon';
+  if (starts(0x00, 0x00, 0x01, 0x00) || starts(0x00, 0x00, 0x02, 0x00)) return 'image/x-icon'; // ICO + CUR
   if (bytes.length >= 12 && bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) {
     const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
-    if (brand.startsWith('avif') || brand.startsWith('avis')) return 'image/avif';
-    if (brand.startsWith('heic') || brand.startsWith('heix') || brand.startsWith('mif1')) return 'image/heic';
+    // AVIF/HEIF brand family: encoders emit avci/avcs/miaf/mif2/
+    // msf1 as well as avif/avis; the old two-brand sniff called
+    // displayable AVIFs "not image data".
+    if (['avif', 'avis', 'avci', 'avcs', 'miaf'].includes(brand)) return 'image/avif';
+    if (['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'mif2', 'msf1'].includes(brand)) return 'image/heic';
   }
-  // SVG is text: an XML/HTML prolog then an <svg root in the head.
-  const head = new TextDecoder('utf-8', { fatal: false }).decode(bytes.slice(0, 1024)).trimStart();
-  if (head.startsWith('<') && /<svg[\s>]/i.test(head)) return 'image/svg+xml';
+  // SVG is text: XML prolog / DOCTYPE / comments / processing
+  // instructions, then an <svg root. The old 1KB head missed
+  // SVGs with a long prolog/comment that <img> displays fine;
+  // scan 64KB and require <svg as the first element (after
+  // prolog constructs), so HTML with an inline <svg> later in
+  // the body is still not an image.
+  const head = new TextDecoder('utf-8', { fatal: false }).decode(bytes.slice(0, 65536));
+  const stripped = head.replace(/^\uFEFF/, '').trimStart()
+    .replace(/^(?:<\?xml[\s\S]*?\?>|<!DOCTYPE[^>]*>|<!--[\s\S]*?-->|<\?[\s\S]*?\?>|\s+)+/i, '');
+  if (/^<svg[\s>]/i.test(stripped)) return 'image/svg+xml';
   return null;
 }
 
@@ -322,21 +335,79 @@ export async function canonicaliseStoredImageBytes(value) {
  *  decodable image. SVG skips the bitmap decode (support varies;
  *  the sniff already proved an <svg root). */
 export async function validateImageBlob(blob, knownBytes = null, decodeFn = null) {
+  return (await validateImageBlobDetailed(blob, knownBytes, decodeFn)).mime;
+}
+
+/** Display-equivalent decode: an <img> element, exactly how the
+ *  journal shows a chart. Chromium's <img> decoder tolerates
+ *  damage createImageBitmap rejects — PNG missing IEND / bad
+ *  IDAT CRC / truncated tail, JPEG missing EOI, truncated WebP
+ *  (measured 2026-12-25) — so charts that display fine were
+ *  exported as "unreadable" warnings. Resolves {width,height}
+ *  or null (no DOM, load error, timeout). */
+export function decodeImageViaImg(blob, timeoutMs = 10000) {
+  if (typeof document === 'undefined' || typeof Image === 'undefined'
+    || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function'
+    // jsdom's Image never fires load/error for blob: URLs — the
+    // fallback would just burn the whole timeout per chart.
+    || (typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent ?? ''))) {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    let url = null;
+    let settled = false;
+    const done = (v) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (url) URL.revokeObjectURL(url);
+      resolve(v);
+    };
+    const timer = setTimeout(() => done(null), timeoutMs);
+    const img = new Image();
+    img.onload = () => done(img.naturalWidth > 0
+      ? { width: img.naturalWidth, height: img.naturalHeight } : null);
+    img.onerror = () => done(null);
+    try {
+      url = URL.createObjectURL(blob);
+      img.src = url;
+    } catch { done(null); }
+  });
+}
+
+/** Detailed form: { mime, viaDisplay }. viaDisplay=true means
+ *  the strict bitmap decode failed but the display decoder
+ *  (<img>) proved the chart readable — export records those in
+ *  manifest.displayable so import (worker: no <img>) restores
+ *  them byte-for-byte without a warning, instead of rejecting
+ *  or re-warning about charts that display fine. */
+export async function validateImageBlobDetailed(blob, knownBytes = null, decodeFn = null) {
   if (!blob || blob.size === 0) throw new Error('empty image');
   // Round 15 M6: sniff from a 1KB slice, not a full arrayBuffer copy
   // of every chart. Callers that already hold the bytes (hashing)
   // pass them in and pay nothing.
+  // 64KB head: the SVG sniff scans a long prolog (above); every
+  // other magic sits in the first bytes, so this costs nothing.
   const head = knownBytes
-    ? knownBytes.subarray(0, 1024)
-    : new Uint8Array(await blob.slice(0, 1024).arrayBuffer());
-  const mime = sniffImageMime(head);
+    ? knownBytes.subarray(0, 65536)
+    : new Uint8Array(await blob.slice(0, 65536).arrayBuffer());
+  // Sniff is truth when it fires; a declared image/* type is
+  // only a fallback candidate for formats the sniff does not
+  // know — the decode below (bitmap, then <img>) still has to
+  // prove the bytes display before anything is accepted.
+  const sniffedMime = sniffImageMime(head);
+  const mime = sniffedMime
+    ?? (typeof blob.type === 'string' && blob.type.startsWith('image/') ? blob.type.split(';')[0] : null);
   if (!mime) throw new Error('not image data');
   // Round 18 A-H1: dimension/pixel cap, same limits as upload.
   // Header dims first so an oversize image is refused BEFORE the
   // bitmap decode below expands it. The full bytes (when the
   // caller holds them) let the JPEG segment walk / AVIF ispe scan
   // see past the 1KB sniff slice.
-  const headerDims = sniffImageDimensions(knownBytes ?? head, mime);
+  // Header dims only from a SNIFFED format: reading IHDR offsets
+  // out of garbage bytes under a declared png type invented a
+  // 1.8-billion-pixel image and mislabelled it oversize.
+  const headerDims = sniffedMime ? sniffImageDimensions(knownBytes ?? head, mime) : null;
   if (headerDims && !isImageSizeAllowed(headerDims.width, headerDims.height)) {
     const err = new Error(`image is ${headerDims.width}x${headerDims.height}, over the ${MAX_IMAGE_DIMENSION}px / ${MAX_IMAGE_PIXELS / 1_000_000}MP limit`);
     err.code = 'IMAGE_TOO_LARGE';
@@ -354,48 +425,149 @@ export async function validateImageBlob(blob, knownBytes = null, decodeFn = null
     const text = knownBytes
       ? new TextDecoder().decode(knownBytes)
       : await blob.text();
-    if (/<script[\s>]/i.test(text) || /\son\w+\s*=/i.test(text) || /javascript\s*:/i.test(text)) {
+    // Tag-scoped: the old whole-text regex also fired on the
+    // words onload=/javascript: inside comments, metadata or
+    // <text>, calling an inert displayable SVG unreadable.
+    if (sniffedMime !== 'image/svg+xml'
+      && !/^<svg[\s>]/i.test(text.replace(/^\uFEFF/, '').trimStart()
+        .replace(/^(?:<\?xml[\s\S]*?\?>|<!DOCTYPE[^>]*>|<!--[\s\S]*?-->|<\?[\s\S]*?\?>|\s+)+/i, ''))) {
+      throw new Error('not image data');
+    }
+    const tags = text.replace(/<!--[\s\S]*?-->/g, '').match(/<[^>]+>/g) ?? [];
+    if (tags.some((t) => /^<script[\s>]/i.test(t)
+      || /\son\w+\s*=/i.test(t)
+      || /\b(?:href|xlink:href)\s*=\s*["']\s*javascript\s*:/i.test(t))) {
       throw new Error('SVG image contains active content');
     }
-    return mime;
+    return { mime, viaDisplay: false };
   }
   // Round 20 (A-M3): export passes a worker decodeFn so validation
   // bitmaps never expand on the main thread. decodeFn resolves
   // { ok, width, height }, or null when no worker is available —
   // then the main-thread decode below runs as before.
+  const tooLarge = (width, height) => {
+    const err = new Error(`image is ${width}x${height}, over the ${MAX_IMAGE_DIMENSION}px / ${MAX_IMAGE_PIXELS / 1_000_000}MP limit`);
+    err.code = 'IMAGE_TOO_LARGE';
+    err.dimensions = { width, height };
+    return err;
+  };
+  let strictOk = false;
+  let strictTried = false;
   if (decodeFn) {
     const decoded = await decodeFn(blob);
     if (decoded) {
-      if (!decoded.ok) throw new Error('image cannot be decoded');
-      if (decoded.width && !isImageSizeAllowed(decoded.width, decoded.height)) {
-        const err = new Error(`image is ${decoded.width}x${decoded.height}, over the ${MAX_IMAGE_DIMENSION}px / ${MAX_IMAGE_PIXELS / 1_000_000}MP limit`);
-        err.code = 'IMAGE_TOO_LARGE';
-        err.dimensions = { width: decoded.width, height: decoded.height };
-        throw err;
+      strictTried = true;
+      if (decoded.ok) {
+        if (decoded.width && !isImageSizeAllowed(decoded.width, decoded.height)) {
+          throw tooLarge(decoded.width, decoded.height);
+        }
+        strictOk = true;
       }
-      return mime;
+      // !ok falls through to the display decode below: a worker
+      // failure (strict bitmap, missing OffscreenCanvas, AVIF
+      // worker gap) must not label a displayable chart unreadable.
     }
   }
-  if (typeof createImageBitmap === 'function') {
+  if (!strictOk && !strictTried && typeof createImageBitmap === 'function') {
+    strictTried = true;
     let bitmap = null;
     try {
       bitmap = await createImageBitmap(blob);
-    } catch {
-      throw new Error('image cannot be decoded');
-    }
-    // Header carried no readable size: the decoded bitmap is the
-    // last chance to enforce the cap before the caller stores it.
-    if (bitmap && !isImageSizeAllowed(bitmap.width, bitmap.height)) {
-      const dims = { width: bitmap.width, height: bitmap.height };
+    } catch { /* display decode below decides */ }
+    if (bitmap) {
+      // Header carried no readable size: the decoded bitmap is
+      // the last chance to enforce the cap before storing.
+      if (!isImageSizeAllowed(bitmap.width, bitmap.height)) {
+        const dims = { width: bitmap.width, height: bitmap.height };
+        bitmap.close?.();
+        throw tooLarge(dims.width, dims.height);
+      }
       bitmap.close?.();
-      const err = new Error(`image is ${dims.width}x${dims.height}, over the ${MAX_IMAGE_DIMENSION}px / ${MAX_IMAGE_PIXELS / 1_000_000}MP limit`);
-      err.code = 'IMAGE_TOO_LARGE';
-      err.dimensions = dims;
-      throw err;
+      strictOk = true;
     }
-    bitmap?.close?.();
   }
-  return mime;
+  if (strictOk) return { mime, viaDisplay: false };
+  if (!strictTried) {
+    // No decoder here (jsdom): sniff stands, as before — but a
+    // merely DECLARED type with no sniff and no decode proof
+    // is still not image data.
+    if (!sniffedMime) throw new Error('not image data');
+    return { mime, viaDisplay: false };
+  }
+  const shown = await decodeImageViaImg(blob);
+  if (shown) {
+    if (!isImageSizeAllowed(shown.width, shown.height)) throw tooLarge(shown.width, shown.height);
+    return { mime, viaDisplay: true };
+  }
+  throw new Error('image cannot be decoded');
+}
+
+/** Short human label for a stored key in warning summaries:
+ *  sb_ds_nifty-50_2026__img_week-custom-1788068596561_Monday
+ *  -> img_week-custom-1788068596561_Monday. */
+export const shortKeyLabel = (k) => {
+  const s = String(k);
+  const img = s.indexOf('__img_');
+  if (img >= 0) return s.slice(img + 2);
+  const parts = s.split('__');
+  return parts.length > 1 ? parts.slice(1).join('__') : s;
+};
+
+/** Collapse per-chart warning paragraphs into one summary line
+ *  per kind: "7 charts could not be read as images; their exact
+ *  bytes were preserved (img_..._Monday, ... and 2 more)."
+ *  The old dialog stacked a full paragraph per chart — a wall
+ *  of text for what is one fact with a count (2026-12-25).
+ *  Grouping key: the warning text with quoted keys and pixel
+ *  dimensions blanked, so same-kind warnings merge. Warnings
+ *  without a quoted key pass through unchanged. */
+export function summariseWarnings(warnings) {
+  const groups = new Map();
+  const out = [];
+  for (const w of warnings ?? []) {
+    const keys = [...String(w).matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    if (keys.length !== 1) { out.push(w); continue; }
+    const template = String(w)
+      .replace(/"[^"]+"/, '"KEY"')
+      .replace(/\b\d+x\d+\b/g, 'WxH');
+    if (!groups.has(template)) {
+      const entry = { template, keys: [], dims: [] };
+      groups.set(template, entry);
+      out.push(entry);
+    }
+    const g = groups.get(template);
+    g.keys.push(keys[0]);
+    const dim = /\b(\d+x\d+)\b/.exec(String(w))?.[1];
+    if (dim) g.dims.push(dim);
+  }
+  return out.map((entry) => {
+    if (typeof entry === 'string') return entry;
+    const { template, keys, dims } = entry;
+    if (keys.length === 1) {
+      return template.replace('"KEY"', `"${keys[0]}"`).replace('WxH', dims[0] ?? 'WxH');
+    }
+    const labels = keys.map(shortKeyLabel);
+    const shown = labels.slice(0, 5).join(', ');
+    const more = labels.length > 5 ? `, and ${labels.length - 5} more` : '';
+    // Rephrase the singular template into a counted summary:
+    // drop the quoted-key clause, keep the consequence.
+    const body = template
+      .replace(/^The (chart|original of|image) stored under "KEY" /, '')
+      .replace(/^The original of "KEY" /, '')
+      .replace(/^Data stored under "KEY" /, '')
+      .replace(/^Image data stored under "KEY" /, '')
+      .replace('"KEY"', 'them')
+      .replace('WxH', dims.length ? [...new Set(dims)].join(', ') : 'WxH')
+      .replace(/\bthat one chart\b/g, 'those charts')
+      .replace(/\bthat chart\b/g, 'those charts')
+      .replace(/\bits exact bytes\b/g, 'their exact bytes')
+      .replace(/\bits stored data\b/g, 'their stored data')
+      .replace(/\bit may not\b/g, 'they may not')
+      .replace(/\bwas preserved\b/g, 'were preserved')
+      .replace(/\bwas backed up\b/g, 'were backed up');
+    const noun = /chart|image/i.test(template) ? 'charts' : 'entries';
+    return `${keys.length} ${noun} (${shown}${more}): ${body.charAt(0).toLowerCase()}${body.slice(1)}`;
+  });
 }
 
 /** Shared key-shape predicates (round 9): ONE definition for export
@@ -661,6 +833,14 @@ export const parseBackup = async (
   // warning, without decode-expanding it. An UNLISTED oversize
   // image rejects pre-wipe in the decode loop.
   const oversizeImages = manifestList('oversize');
+  // Display-validated (2026-12-25): export proved these charts
+  // display via <img> although the strict bitmap decode fails
+  // (truncated tail / bad CRC / missing EOI-IEND). Import runs
+  // in a worker with no <img>, so without this list it would
+  // reject or re-warn about charts that display fine. Restore
+  // byte-for-byte, no warning — same trust bound as unreadable
+  // (image keys only, checksummed).
+  const displayableImages = manifestList('displayable');
   // Round 18 A-H2: export names every chart whose original was
   // already missing and whose surviving thumb/medium tier was
   // promoted to the image entry: { imgKey: 'medium' | 'thumbnail' }.
@@ -692,7 +872,7 @@ export const parseBackup = async (
     return v;
   })();
   const nonJsonValues = manifestList('nonJsonValues');
-  for (const k of [...unreadableImages, ...rawValueImages, ...oversizeImages, ...Object.keys(promotedManifest)]) {
+  for (const k of [...unreadableImages, ...rawValueImages, ...oversizeImages, ...displayableImages, ...Object.keys(promotedManifest)]) {
     if (!isImageKey(k)) {
       throw new Error(`Invalid backup: the checksum manifest names "${k}" as a preserved image, but it is not an image entry. Nothing was changed.`);
     }
@@ -1090,7 +1270,7 @@ export const parseBackup = async (
         const badB64 = typeof v === 'string' && v.startsWith('data:');
         throw new Error(`Invalid backup: the image stored under "${k}" is corrupted (${badB64 ? 'bad base64 data' : 'not image data'}). Nothing was changed.`);
       }
-      if (!canon.blob.type.startsWith('image/') && !unreadableImages.has(k)) {
+      if (!canon.blob.type.startsWith('image/') && !unreadableImages.has(k) && !displayableImages.has(k)) {
         throw new Error(`Invalid backup: the image stored under "${k}" is corrupted (not image data). Nothing was changed.`);
       }
       const parsed = { mime: canon.blob.type, bytes: canon.bytes };
@@ -1109,6 +1289,18 @@ export const parseBackup = async (
         imageBlobs.set(k, blob);
         const dims = sniffImageDimensions(parsed.bytes);
         warnings.push(`The chart stored under "${k}" is ${dims ? `${dims.width}x${dims.height}` : 'larger than the display limit'}, over the ${MAX_IMAGE_DIMENSION}px / ${MAX_IMAGE_PIXELS / 1_000_000}MP limit; its exact bytes were preserved and restored (it may not display or download as PNG).`);
+        return;
+      }
+      if (displayableImages.has(k)) {
+        // Display-validated at export: exact bytes, no decode
+        // gate, no warning (it displays; only the strict bitmap
+        // decoder objected).
+        await verifyHash(k, manifest?.[k], parsed.bytes);
+        if (manifestEntries) await verifyHash(k, manifestEntries[k], parsed.bytes);
+        if (promotedManifest[k]) {
+          warnings.push(`The original of ${k} was already missing when this backup was made, so its surviving ${promotedManifest[k]} copy was restored instead — that chart is not at full original quality.`);
+        }
+        imageBlobs.set(k, blob);
         return;
       }
       if (unreadableImages.has(k)) {
@@ -1207,5 +1399,5 @@ export const parseBackup = async (
     warnings.push('Checksums could not be verified in this browser, so the backup was imported unverified.');
   }
 
-  return { otherEntries, imageBlobs, importTargetId, wipeAll, wipePrefix, skippedEmptyImages, warnings, keptGlobals: [...keptGlobalKeys] };
+  return { otherEntries, imageBlobs, importTargetId, wipeAll, wipePrefix, skippedEmptyImages, warnings: summariseWarnings(warnings), keptGlobals: [...keptGlobalKeys] };
 };
