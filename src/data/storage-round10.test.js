@@ -223,12 +223,16 @@ describe('round 10 urgent: legacy stored image shapes export clean', () => {
     expect(json).toContain('data:image/svg+xml;base64,');
     await expect(importDatabase(json)).resolves.toBeTruthy();
   });
-  it('garbage shapes still fail loudly, never silently skipped', async () => {
+  it('garbage shapes preserved exactly, never blocking export', async () => {
     await del(`${DS}img_week-custom-1788068596561_Monday`); // fake-idb Blob residue
     await set(`${DS}img_w-bad_Monday`, { data: 'aGVsbG8gd29ybGQ=' }); // "hello world"
-    await expect(exportDatabase()).rejects.toThrow('not a readable image');
+    let json = await exportDatabase();
+    expect(json).toContain('aGVsbG8gd29ybGQ=');
+    await expect(importDatabase(json)).resolves.toBeTruthy();
     await set(`${DS}img_w-bad_Monday`, { nope: 42 });
-    await expect(exportDatabase()).rejects.toThrow('not a readable image');
+    json = await exportDatabase();
+    expect(json).toContain('rawValues');
+    await expect(importDatabase(json)).resolves.toBeTruthy();
   });
   it('import accepts bare-base64 / byte-array image entries', async () => {
     await del(`${DS}img_week-custom-1788068596561_Monday`); // fake-idb Blob residue

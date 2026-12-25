@@ -79,9 +79,11 @@ describe('Round 9 backup integrity', () => {
     await expect(storage.importDatabase(json)).resolves.toBeTruthy();
   });
 
-  it('export fails loudly on a corrupt stored image instead of downloading an unrestorable file', async () => {
+  it('export preserves a corrupt stored image byte-for-byte instead of failing', async () => {
     await set(`${P}img_w1_Monday`, 'data:image/png;base64,' + btoa('garbage bytes, not a png'));
-    await expect(storage.exportDatabase()).rejects.toThrow('not a readable image');
+    const json = await storage.exportDatabase();
+    expect(json).toContain(btoa('garbage bytes, not a png'));
+    await expect(storage.importDatabase(json)).resolves.toBeTruthy();
   });
 
   it('single-dataset backup keeps groups/events global', async () => {
@@ -126,7 +128,7 @@ describe('Round 9 backup integrity', () => {
     ]), OPTS)).rejects.toThrow('not in the events list');
   });
 
-  it('dangling event picture rejects on import and fails export', async () => {
+  it('dangling event picture rejects on unlisted import; export warns and succeeds', async () => {
     const grid = { v: 1, cols: [{ id: 'c1', w: 180 }], rows: [{ id: 'r1', h: 120, cells: { c1: { t: 'image', key: 'sb_ev_ev-1__img_r1_c1' } } }] };
     await expect(parseBackup(whole([
       ['sb_events', [{ id: 'ev-1', name: 'E', index: 'Nifty 50' }]],
@@ -134,7 +136,7 @@ describe('Round 9 backup integrity', () => {
     ]), OPTS)).rejects.toThrow('referenced by its grid but missing');
     await set('sb_events', [{ id: 'ev-1', name: 'E', index: 'Nifty 50' }]);
     await set('sb_ev_ev-1', grid);
-    await expect(storage.exportDatabase()).rejects.toThrow('referenced by its grid but missing');
+    await expect(storage.exportDatabase()).resolves.toContain('danglingEventPictures');
   });
 
   it('manifest v2 covers every entry; tampered metadata rejects; manifest-less warns', async () => {

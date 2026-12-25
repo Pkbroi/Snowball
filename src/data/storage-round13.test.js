@@ -149,12 +149,12 @@ describe('round 13 data safety lock', () => {
     expect(json).toContain('v2 edited mid-export');
   });
 
-  it('HIGH3: dangling event picture derived from row/col ids fails export and import', async () => {
+  it('HIGH3: dangling event picture warns on export, unlisted import rejects', async () => {
     const grid = { v: 1, cols: [{ id: 'c1', w: 180 }], rows: [{ id: 'r1', h: 120, cells: { c1: { t: 'image' } } }] };
     await set('sb_events', [{ id: 'ev-1', name: 'E', index: 'Nifty 50' }]);
     await set('sb_ev_ev-1', grid);
     await storage.initStorage();
-    await expect(storage.exportDatabase()).rejects.toThrow('referenced by its grid but missing');
+    await expect(storage.exportDatabase()).resolves.toContain('danglingEventPictures');
     const whole = JSON.stringify([
       ['sb_datasets', [CURRENT]], ['sb_current_dataset', CURRENT.id],
       ['sb_events', [{ id: 'ev-1', name: 'E', index: 'Nifty 50' }]],
@@ -165,11 +165,11 @@ describe('round 13 data safety lock', () => {
     })).rejects.toThrow('referenced by its grid but missing');
   });
 
-  it('HIGH3: orphan event picture excluded from export, dropped with warning on import', async () => {
+  it('HIGH3: orphan event picture preserved in export; unlisted orphan dropped with warning on import', async () => {
     const ev = await storage.createEvent('Budget', 'Nifty 50');
     await set(`sb_ev_${ev.id}__img_r9_c9`, pngBlob(0)); // no grid cell references it
     const json = await storage.exportDatabase();
-    expect(json).not.toContain('__img_r9_c9');
+    expect(json).toContain('__img_r9_c9');
     const withOrphan = JSON.stringify([
       ['sb_datasets', [CURRENT]], ['sb_current_dataset', CURRENT.id],
       ['sb_events', [{ id: 'ev-1', name: 'E', index: 'Nifty 50' }]],

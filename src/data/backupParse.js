@@ -148,7 +148,7 @@ const bytesFromValue = async (value, depth) => {
   if (typeof value === 'string') {
     const str = value.trim();
     if (str.startsWith('data:')) {
-      try { const { mime, bytes } = parseDataURL(str); return { bytes, mime }; } catch { return null; }
+      try { const { mime, bytes } = parseDataURL(str); return { bytes, mime: mime.split(';')[0] }; } catch { return null; }
     }
     if (str.startsWith('blob:') && typeof fetch === 'function') {
       try {
@@ -494,6 +494,26 @@ export const parseBackup = async (
   }
   const manifest = manifestEntry ? manifestEntry[1].images : null;
   const manifestEntries = manifestEntry?.[1]?.v === 2 ? manifestEntry[1].entries : null;
+  // Preserved-unreadable (export fix 2026-12-25): export NEVER
+  // rejects a stored chart for failing decode/sniff — its exact
+  // bytes ride the backup, checksummed, and the manifest names it
+  // here so import restores those bytes byte-for-byte instead of
+  // rejecting the file. Only manifest-named entries get this
+  // treatment; an unlisted corrupt image still rejects pre-wipe.
+  const manifestList = (field) => {
+    const v = manifestEntry?.[1]?.[field];
+    if (v === undefined) return new Set();
+    if (!Array.isArray(v) || v.some((x) => typeof x !== 'string')) {
+      throw new Error('Invalid backup: the checksum manifest is malformed. Nothing was changed.');
+    }
+    return new Set(v);
+  };
+  const unreadableImages = manifestList('unreadable');
+  const rawValueImages = manifestList('rawValues');
+  const preservedNonImages = manifestList('preservedNonImages');
+  const orphanImages = manifestList('orphanImages');
+  const danglingEventPictures = manifestList('danglingEventPictures');
+  const malformedEventPictures = manifestList('malformedEventPictures');
   const warnings = [];
   if (!manifestEntry) {
     warnings.push('This backup has no checksum manifest, so its contents could not be verified. It was imported as-is.');
@@ -728,12 +748,12 @@ export const parseBackup = async (
   for (const [k, v] of normalised) {
     if (isDerivedKey(k)) continue;
     if (isImageKey(k)) { imageEntries.push([k, v]); continue; }
-    if (typeof v === 'string' && v.startsWith('data:image')) {
+    if (typeof v === 'string' && v.startsWith('data:image') && !preservedNonImages.has(k)) {
       throw new Error(`Invalid backup: image data is stored under "${k}", which is not an image entry — the file is corrupted. Nothing was changed.`);
     }
     otherEntries.push([k, v]);
   }
-  validateBackupShapes(otherEntries); // M9: wrong-type fields reject pre-wipe
+  validateBackupShapes(otherEntries.filter(([k]) => !preservedNonImages.has(k))); // M9; preserved raw entries exempt
   const presentImgKeys = new Set(imageEntries.map(([k]) => k));
   // Round 13 HIGH3: referenced pictures derived from row/col ids.
   const { refs: referencedPics, malformed: malformedPics } = eventPictureRefs(otherEntries);
@@ -756,7 +776,11 @@ export const parseBackup = async (
   // cell.key check was dead code) reject before the wipe.
   {
     const orphanPics = imageEntries.filter(
-      ([k]) => k.startsWith('sb_ev_') && !referencedPics.has(k));
+      ([k]) => k.startsWith('sb_ev_') && !referencedPics.has(k) && !orphanImages.has(k));
+    const keptOrphans = imageEntries.filter(([k]) => orphanImages.has(k));
+    if (keptOrphans.length) {
+      warnings.push(`${keptOrphans.length} event picture(s) referenced by no grid cell were preserved exactly as stored (${keptOrphans.map(([k]) => k).join(', ')}).`);
+    }
     if (orphanPics.length) {
       for (const [k] of orphanPics) droppedKeys.add(k);
       for (let i = imageEntries.length - 1; i >= 0; i--) {
@@ -767,9 +791,14 @@ export const parseBackup = async (
   }
   const presentAllImg = new Set(imageEntries.map(([k]) => k));
   const dangling = [...referencedPics].filter((k) => !presentAllImg.has(k));
-  if (malformedPics.length || dangling.length) {
-    const name = dangling[0] ?? malformedPics[0];
+  const unlistedDangling = dangling.filter((k) => !danglingEventPictures.has(k));
+  const unlistedMalformed = malformedPics.filter((k) => !malformedEventPictures.has(k));
+  if (unlistedMalformed.length || unlistedDangling.length) {
+    const name = unlistedDangling[0] ?? unlistedMalformed[0];
     throw new Error(`Invalid backup: an event picture ("${name}") is referenced by its grid but missing from the file. Nothing was changed.`);
+  }
+  if (dangling.length || malformedPics.length) {
+    warnings.push(`Event picture(s) referenced by a grid were already missing when this backup was made and could not be restored: ${[...dangling, ...malformedPics].join(', ')}. Everything else was restored.`);
   }
 
   normalised = null; // M6: entry strings now live only in imageEntries/otherEntries
@@ -806,6 +835,24 @@ export const parseBackup = async (
       // and still decode-validated below. Round 15: bytes come back
       // with the Blob (one buffer, hashed directly).
       const canon = await canonicaliseStoredImageBytes(v).catch(() => null);
+      if (rawValueImages.has(k)) {
+        // Stored value had no extractable image bytes at export;
+        // its exact JSON rode the backup — restore it as-is.
+        if (!canon) throw new Error(`Invalid backup: the preserved entry stored under "${k}" is corrupted. Nothing was changed.`);
+        await verifyHash(k, manifest?.[k], canon.bytes);
+        if (manifestEntries) await verifyHash(k, manifestEntries[k], canon.bytes);
+        let raw;
+        try { raw = JSON.parse(new TextDecoder().decode(canon.bytes)); } catch {
+          throw new Error(`Invalid backup: the preserved entry stored under "${k}" is corrupted. Nothing was changed.`);
+        }
+        if (raw && typeof raw === 'object' && '__sb_empty_blob_type' in raw) {
+          imageBlobs.set(k, new Blob([], { type: raw.__sb_empty_blob_type || '' }));
+        } else {
+          otherEntries.push([k, raw]);
+        }
+        warnings.push(`The chart stored under "${k}" could not be read as an image; its stored data was preserved and restored exactly as it was.`);
+        return;
+      }
       if (!canon) {
         // 0-byte payloads keep the L6 skip-and-report behaviour.
         const empty = v === '' || (typeof v === 'string' && /^data:[^,]*,$/.test(v.trim()));
@@ -813,7 +860,7 @@ export const parseBackup = async (
         const badB64 = typeof v === 'string' && v.startsWith('data:');
         throw new Error(`Invalid backup: the image stored under "${k}" is corrupted (${badB64 ? 'bad base64 data' : 'not image data'}). Nothing was changed.`);
       }
-      if (!canon.blob.type.startsWith('image/')) {
+      if (!canon.blob.type.startsWith('image/') && !unreadableImages.has(k)) {
         throw new Error(`Invalid backup: the image stored under "${k}" is corrupted (not image data). Nothing was changed.`);
       }
       const parsed = { mime: canon.blob.type, bytes: canon.bytes };
@@ -823,6 +870,14 @@ export const parseBackup = async (
       }
       let blob = canon.blob;
       let sniffed;
+      if (unreadableImages.has(k)) {
+        // Preserved unreadable chart: exact bytes, no decode gate.
+        await verifyHash(k, manifest?.[k], parsed.bytes);
+        if (manifestEntries) await verifyHash(k, manifestEntries[k], parsed.bytes);
+        imageBlobs.set(k, blob);
+        warnings.push(`The chart stored under "${k}" could not be read as an image; its exact bytes were preserved and restored (that one chart may not display).`);
+        return;
+      }
       try {
         sniffed = await validateImageBlob(blob, parsed.bytes);
       } catch {
@@ -870,7 +925,15 @@ export const parseBackup = async (
       }
     }
     for (let i = 0; i < otherEntries.length; i += 16) {
-      await Promise.all(otherEntries.slice(i, i + 16).map(async ([k, v]) => {
+      await Promise.all(otherEntries.slice(i, i + 16).map(async (entry) => {
+        const [k, v] = entry;
+        if (preservedNonImages.has(k) && typeof v === 'string' && v.startsWith('data:application/octet-stream;base64,')) {
+          const bytes = base64ToBytesChunked(v.slice('data:application/octet-stream;base64,'.length));
+          await verifyHash(k, manifestEntries[k], bytes);
+          entry[1] = new Blob([bytes]);
+          warnings.push(`Data stored under "${k}" was preserved and restored exactly as stored.`);
+          return;
+        }
         // Merged registries verify against the BACKUP's value.
         const original = preMergeValues.has(k) ? preMergeValues.get(k) : v;
         await verifyHash(k, manifestEntries[k], JSON.stringify(original ?? null));

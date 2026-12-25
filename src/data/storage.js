@@ -4215,11 +4215,15 @@ const exportDatabaseInner = async (onProgress) => {
   const gridKeys = exportKeys.filter((k) => k.startsWith('sb_ev_') && !isImageKey(k));
   const gridEntries = await Promise.all(gridKeys.map(async (k) => [k, await get(k)]));
   const { refs: referencedPics, malformed: malformedPics } = eventPictureRefs(gridEntries);
+  // Preserved, never excluded (2026-12-25): an orphan event
+  // picture is still the user's data — excluding it silently
+  // deleted it from every backup. It rides the file, named in
+  // the manifest, and import restores it exactly.
   const orphanEventImgs = new Set(exportKeys.filter(
     (k) => k.startsWith('sb_ev_') && isImageKey(k) && !referencedPics.has(k)));
+  const exportWarnings = [];
   if (orphanEventImgs.size) {
-    console.warn(`Export: excluding ${orphanEventImgs.size} orphan event picture(s) no grid references:`, [...orphanEventImgs]);
-    exportKeys = exportKeys.filter((k) => !orphanEventImgs.has(k));
+    exportWarnings.push(`${orphanEventImgs.size} event picture(s) referenced by no grid cell were preserved exactly as stored: ${[...orphanEventImgs].join(', ')}`);
   }
   // Thumb/med-only charts: the derived tier is the only copy left.
   // Excluding it silently lost the picture; promote the best tier
@@ -4234,7 +4238,7 @@ const exportDatabaseInner = async (onProgress) => {
   }
   const promotedFrom = new Map(); // imgKey -> derived key it came from
   for (const [imgKey, slot] of derivedByImgKey) {
-    if (imgKey.startsWith('sb_ev_') && !referencedPics.has(imgKey)) continue; // orphan tier: not promoted
+    if (imgKey.startsWith('sb_ev_') && !referencedPics.has(imgKey)) orphanEventImgs.add(imgKey); // orphan tier: promoted + preserved
     if (!exportKeys.includes(imgKey)) promotedFrom.set(imgKey, slot.med ?? slot.thumb);
   }
   const readKeys = [...exportKeys, ...promotedFrom.keys()].sort();
@@ -4265,6 +4269,41 @@ const exportDatabaseInner = async (onProgress) => {
   const manifestImages = {};
   const manifestEntries = {};
   const missingKeys = [];
+  const unreadableImages = [];
+  const rawValueImages = [];
+  const preservedNonImages = [];
+  // Encode one stored image entry. NEVER throws for a stored
+  // value: readable charts canonicalise as before; a chart whose
+  // bytes fail sniff/decode (legacy/corrupt — the failure that
+  // blocked this user's export three times) keeps its EXACT
+  // bytes under its declared mime (or octet-stream), named in
+  // manifest.unreadable so import restores byte-for-byte. A value
+  // with no extractable bytes keeps its exact JSON
+  // (manifest.rawValues). Returns { bytes, mime }.
+  const encodeStoredImage = async (k, v) => {
+    const canon = await canonicaliseStoredImageBytes(v).catch(() => null);
+    if (canon && canon.bytes.length > 0) {
+      try {
+        const sniffed = await validateImageBlob(canon.blob, canon.bytes);
+        return { bytes: canon.bytes, mime: sniffed };
+      } catch {
+        if (!unreadableImages.includes(k)) {
+          unreadableImages.push(k);
+          exportWarnings.push(`The chart stored under "${k}" could not be read as an image; its exact bytes were preserved in the backup (that one chart may not display, but no data was lost).`);
+        }
+        const mime = canon.mime && canon.mime.startsWith('image/') ? canon.mime : 'application/octet-stream';
+        return { bytes: canon.bytes, mime };
+      }
+    }
+    if (!rawValueImages.includes(k)) {
+      rawValueImages.push(k);
+      exportWarnings.push(`The chart stored under "${k}" could not be read as an image; its stored data was preserved in the backup exactly as it was.`);
+    }
+    const raw = (v instanceof Blob) ? { __sb_empty_blob_type: v.type || '' } : (v ?? null);
+    let json;
+    try { json = JSON.stringify(raw); } catch { json = JSON.stringify(String(raw)); }
+    return { bytes: new TextEncoder().encode(json ?? 'null'), mime: 'application/octet-stream' };
+  };
   const hashOrFail = async (data) => {
     const hash = await sha256HexOf(data).catch(() => null);
     if (!hash) throw new Error('Export failed: a checksum could not be computed, so the backup would not verify on restore. Nothing was downloaded — try again.');
@@ -4282,31 +4321,34 @@ const exportDatabaseInner = async (onProgress) => {
       // file mixed generations and looked complete.
       if (v === undefined) { missingKeys.push(k); return null; }
       const image = isImageKey(k);
-      if (!image && (v instanceof Blob || ArrayBuffer.isView(v) || v instanceof ArrayBuffer
-        || (typeof v === 'string' && v.startsWith('data:image')))) {
-        throw new Error(`Export incomplete: image data is stored under "${k}", which is not an image entry. Nothing was downloaded — try again.`);
+      if (!image && (v instanceof Blob || ArrayBuffer.isView(v) || v instanceof ArrayBuffer)) {
+        // Binary data under a non-image key: preserve exact bytes
+        // (was: whole export rejected). Manifest-named; import
+        // restores the Blob.
+        const bytes = v instanceof Blob
+          ? new Uint8Array(await v.arrayBuffer())
+          : new Uint8Array(v instanceof ArrayBuffer ? v : v.buffer, v.byteOffset ?? 0, v.byteLength).slice();
+        if (!preservedNonImages.includes(k)) {
+          preservedNonImages.push(k);
+          exportWarnings.push(`Data stored under "${k}" was preserved in the backup exactly as stored.`);
+        }
+        manifestEntries[k] = await hashOrFail(bytes);
+        return `[${JSON.stringify(k)},"data:application/octet-stream;base64,${bytesToBase64(bytes)}"]`;
+      }
+      if (!image && typeof v === 'string' && v.startsWith('data:image')) {
+        if (!preservedNonImages.includes(k)) {
+          preservedNonImages.push(k);
+          exportWarnings.push(`Image data stored under "${k}" was preserved in the backup exactly as stored.`);
+        }
       }
       if (image) {
-        // Decode-validate + canonicalise (round 9/10): legacy shapes
-        // byte-for-byte, only the data-URL wrapper normalised.
-        // Round 15: ONE bytes buffer — sniffed, hashed and base64'd
-        // from the same copy (was Blob + arrayBuffer + FileReader
-        // data-URL, three copies per chart).
-        let canon;
-        let sniffed;
-        try {
-          canon = await canonicaliseStoredImageBytes(v);
-          if (!canon || canon.bytes.length === 0) throw new Error('empty');
-          sniffed = await validateImageBlob(canon.blob, canon.bytes);
-        } catch {
-          throw new Error(`Export incomplete: the image stored under "${sourceKey}" is not a readable image, so the backup would not restore. Nothing was downloaded — try again.`);
-        }
-        const hash = await hashOrFail(canon.bytes);
+        const { bytes, mime } = await encodeStoredImage(k, v);
+        const hash = await hashOrFail(bytes);
         manifestImages[k] = hash;
         manifestEntries[k] = hash;
         done++;
         if (onProgress && total > 0) onProgress(Math.min(done, total), total);
-        return `[${JSON.stringify(k)},"data:${sniffed};base64,${bytesToBase64(canon.bytes)}"]`;
+        return `[${JSON.stringify(k)},"data:${mime};base64,${bytesToBase64(bytes)}"]`;
       }
       const json = JSON.stringify(v ?? null);
       manifestEntries[k] = await hashOrFail(json);
@@ -4324,8 +4366,10 @@ const exportDatabaseInner = async (onProgress) => {
   const exportedImgKeys = new Set(readKeys.filter((k) => isImageKey(k)));
   const dangling = [...referencedPics].filter((k) => !exportedImgKeys.has(k));
   if (malformedPics.length || dangling.length) {
-    const name = dangling[0] ?? malformedPics[0];
-    throw new Error(`Export incomplete: an event picture ("${name}") is referenced by its grid but missing from storage. Nothing was downloaded — try again.`);
+    // Already missing in storage — blocking the whole backup
+    // protects nothing. Export everything that exists, name the
+    // gap in the manifest + warning; import restores the rest.
+    exportWarnings.push(`Event picture(s) referenced by a grid are already missing from storage and could not be included: ${[...dangling, ...malformedPics].join(', ')}. Everything else was backed up.`);
   }
   // Round 13 HIGH2: VALUE snapshot. The key-set guard alone let an
   // edit/replace during export mix generations — the manifest then
@@ -4341,9 +4385,13 @@ const exportDatabaseInner = async (onProgress) => {
     if (v === undefined) { changedDuringExport = true; return; }
     let hash;
     if (isImageKey(k)) {
-      const canon = await canonicaliseStoredImageBytes(v).catch(() => null);
-      if (!canon) { changedDuringExport = true; return; }
-      hash = await hashOrFail(canon.bytes);
+      const { bytes } = await encodeStoredImage(k, v);
+      hash = await hashOrFail(bytes);
+    } else if (preservedNonImages.includes(k) && (v instanceof Blob || ArrayBuffer.isView(v) || v instanceof ArrayBuffer)) {
+      const bytes = v instanceof Blob
+        ? new Uint8Array(await v.arrayBuffer())
+        : new Uint8Array(v instanceof ArrayBuffer ? v : v.buffer, v.byteOffset ?? 0, v.byteLength).slice();
+      hash = await hashOrFail(bytes);
     } else {
       hash = await hashOrFail(JSON.stringify(v ?? null));
     }
@@ -4356,15 +4404,24 @@ const exportDatabaseInner = async (onProgress) => {
   // means the file would mix generations. Derived tiers and the
   // orphan event pictures excluded above are exempt.
   const finalKeys = (await keys())
-    .filter((k) => inScope(k) && !isDerivedKey(k) && !orphanEventImgs.has(k)).sort();
+    .filter((k) => inScope(k) && !isDerivedKey(k)).sort();
   if (JSON.stringify(finalKeys) !== JSON.stringify(exportKeys)) {
     throw new Error('Export incomplete: the journal changed while exporting. Nothing was downloaded — try again.');
   }
 
   // Manifest v2 (round 9): every entry checksummed, always present,
   // streamed as the final part (round 15 M6).
-  pushPart(JSON.stringify(['sb_backup_manifest', { v: 2, images: manifestImages, entries: manifestEntries }]));
-  return new Blob([fileBlob, ...parts, ']'], { type: 'application/json' });
+  const manifest = { v: 2, images: manifestImages, entries: manifestEntries };
+  if (unreadableImages.length) manifest.unreadable = [...unreadableImages].sort();
+  if (rawValueImages.length) manifest.rawValues = [...rawValueImages].sort();
+  if (preservedNonImages.length) manifest.preservedNonImages = [...preservedNonImages].sort();
+  if (orphanEventImgs.size) manifest.orphanImages = [...orphanEventImgs].sort();
+  if (dangling.length) manifest.danglingEventPictures = [...dangling].sort();
+  if (malformedPics.length) manifest.malformedEventPictures = [...malformedPics].sort();
+  pushPart(JSON.stringify(['sb_backup_manifest', manifest]));
+  const out = new Blob([fileBlob, ...parts, ']'], { type: 'application/json' });
+  out.warnings = exportWarnings; // UI surfaces after download
+  return out;
 };
 
 export const exportCSVDatabase = async () => {

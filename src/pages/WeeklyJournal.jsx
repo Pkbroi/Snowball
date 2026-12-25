@@ -864,6 +864,13 @@ function SettingsModal({ onClose }) {
       trackDownload(url, a.download);
 
       setOp({ status: 'idle', step: '', done: 0, total: 0 });
+      // Preserved-unreadable warnings: backup downloaded, but name
+      // any chart whose exact bytes were preserved without being
+      // readable as an image — never silent, never blocking.
+      const exportWarnings = blob.warnings ?? [];
+      if (exportWarnings.length > 0) {
+        alert(`Backup downloaded.\n\n${exportWarnings.join('\n\n')}`);
+      }
     } catch (err) {
       console.error('Export failed:', err);
       setOp({ status: 'idle', step: '', done: 0, total: 0 });

@@ -2208,3 +2208,27 @@ Still open, by name (never claimed fixed):
   double-decode, live-reference hazards, GPU flags fallback
   beyond round-16 crash dialog. Smoothness measurement matrix:
   round-14 frame-gap spec only; full before/after matrix not run.
+
+## Export preserves unreadable stored charts (2026-12-25, urgent)
+User export failed third time at 20/318 on legacy chart
+sb_ds_nifty-50_2026__img_week-custom-1788068596561_Monday:
+export decode-validated every stored chart and threw on the
+first unreadable one, blocking the whole backup. Principle now:
+export NEVER rejects a stored value. Unreadable chart bytes ride
+the backup exact + checksummed, named in manifest.unreadable;
+no-extractable-bytes values keep exact JSON (manifest.rawValues);
+binary/data-image under non-image keys preserved
+(manifest.preservedNonImages); orphan event pictures preserved
+(manifest.orphanImages, was excluded); dangling/malformed event
+pictures warn + manifest-listed instead of blocking. Import
+restores manifest-named preserved entries byte-for-byte with
+warnings; unlisted corrupt images still reject pre-wipe. UI
+alerts warnings after download. Also fixed data-URL mime
+carrying ";base64". Genuine failures still throw: vanished/
+changed-during-export, unsaved edits, checksum failure.
+Tests: storage-export-preserve 9/9 (unknown/HEIC/corrupt-header
+byte-identical round-trip, raw JSON, normal unchanged, unlisted
+reject, orphan, dangling, non-image binary), Playwright
+export-preserve truncated-PNG real-decode round-trip, round
+9/10/13 expectations updated. Vitest 285/285, build +
+verify-dist pass.
