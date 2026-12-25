@@ -96,6 +96,8 @@ describe('export preserves unreadable stored charts (2026-12-25)', () => {
     const json = await exportDatabase();
     const out = await parseBackup(json, OPTS);
     const v = out.otherEntries.find(([k]) => k === `${P}meta_w1_Monday`)[1];
-    expect([...new Uint8Array(await v.arrayBuffer())]).toEqual([9, 8, 7]);
+    // Round 21 A-M10: exact shape restored (Uint8Array), not a bare Blob.
+    expect(v.constructor.name).toBe('Uint8Array');
+    expect([...v]).toEqual([9, 8, 7]);
   });
 });

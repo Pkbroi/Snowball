@@ -15,7 +15,10 @@ test.describe('Hover-intent preload (perf step 9)', () => {
       window.requestIdleCallback = () => 0;
     });
 
-    const chartBytes = makeChartPng(1600, 900);
+    // 2000px wide: a 1600px chart already fits the medium tier and is
+    // reused losslessly without storing a medium (round 11), so the
+    // preload would have nothing to generate.
+    const chartBytes = makeChartPng(2000, 900);
     const chartDataUrl = 'data:image/png;base64,' + chartBytes.toString('base64');
     const p = 'sb_ds_nifty-50_2026__';
     const entries = [

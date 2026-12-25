@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import ReactQuill, { Quill } from 'react-quill-new';
 import 'react-quill-new/dist/quill.snow.css';
 import { sanitizeRichTextHtml, richTextClipboardMatchers } from '../data/sanitizeHtml.js';
@@ -307,11 +307,20 @@ function ImageResizeHandler({ quillRef }) {
   return null;
 }
 /* The notes editor itself (round 11: UNCONTROLLED — defaultValue,
-   remounted per day by key in TradeDetail, so typing no longer
-   setStates the whole detail page per keystroke). `quillRef` is owned by TradeDetail (its drop
-   handler and the section's paste fallback read it); `autoFocus` focuses
-   the editor on mount when the user clicked the placeholder to open it,
-   so the click that mounts the editor also puts the cursor inside. */
+   so typing no longer setStates the whole detail page per
+   keystroke). Round 21 B-M9: ONE editor instance is reused across
+   day steps (was: key-remount per day — full Quill teardown, Delta
+   parse, image decode and resize-handler re-attach on every arrow
+   step). TradeDetail passes `dayKey` + that day's notes derived
+   synchronously (B-H1); on a day change the contents swap in place
+   with the change echo suppressed, undo history cleared (undo must
+   never resurrect the previous day's notes into this day), any
+   image-resize overlay dropped, and the cursor parked at the end
+   only if the editor had focus. `quillRef` is owned by TradeDetail
+   (its drop handler and the section's paste fallback read it);
+   `autoFocus` focuses the editor on mount when the user clicked
+   the placeholder to open it, so the click that mounts the editor
+   also puts the cursor inside. */
 /* Module-level constant (round 16): react-quill deep-compares the
    modules prop and recreates the editor when it changes — a fresh
    object carrying matcher FUNCTIONS every render is never deep-equal,
@@ -321,7 +330,53 @@ const NOTES_MODULES = {
   clipboard: { matchers: richTextClipboardMatchers(Quill.import('delta')) },
 };
 
-export default function NotesEditor({ quillRef, value, onChange, autoFocus }) {
+export default function NotesEditor({ quillRef, value, onChange, autoFocus, dayKey }) {
+  // B-M9 day swap. loadedDayRef starts at the mount day: mount
+  // defaultValue already carries that day's notes (derived
+  // synchronously in TradeDetail, B-H1), so only later dayKeys swap.
+  const loadedDayRef = useRef(dayKey);
+  const suppressEchoRef = useRef(false);
+  const valueRef = useRef(value);
+  valueRef.current = value;
+  useEffect(() => {
+    if (dayKey === loadedDayRef.current) return undefined;
+    let cancelled = false;
+    let timer = null;
+    let attempts = 0;
+    const swap = () => {
+      if (cancelled) return;
+      const quill = quillRef.current?.getEditor?.();
+      if (!quill) {
+        // Editor chunk still mounting: retry briefly; the mount
+        // defaultValue may be the old day if the step raced it.
+        if (++attempts < 20) timer = setTimeout(swap, 50);
+        return;
+      }
+      const hadFocus = quill.root.contains(document.activeElement);
+      suppressEchoRef.current = true;
+      try {
+        quill.clipboard.dangerouslyPasteHTML(sanitizeRichTextHtml(valueRef.current ?? ''));
+      } finally {
+        // text-change fires synchronously from the paste; clear on
+        // the next tick so a deferred echo is suppressed too.
+        setTimeout(() => { suppressEchoRef.current = false; }, 0);
+      }
+      quill.history?.clear?.();
+      // A resize overlay anchored to the old day's picture is stale.
+      quill.root.parentNode?.querySelector('[data-testid="notes-img-overlay"]')?.remove();
+      loadedDayRef.current = dayKey;
+      if (hadFocus) {
+        quill.focus();
+        quill.setSelection(quill.getLength(), 0);
+      }
+    };
+    swap();
+    return () => { cancelled = true; if (timer) clearTimeout(timer); };
+  }, [dayKey, quillRef]);
+  const handleChange = (content, delta, source, editor) => {
+    if (suppressEchoRef.current) return; // day-swap echo, not an edit
+    onChange(content, delta, source, editor);
+  };
   useEffect(() => {
     const attach = () => {
       const quill = quillRef.current?.getEditor?.();
@@ -349,7 +404,7 @@ export default function NotesEditor({ quillRef, value, onChange, autoFocus }) {
         ref={quillRef}
         theme="snow"
         defaultValue={sanitizeRichTextHtml(value)}
-        onChange={onChange}
+        onChange={handleChange}
         placeholder="Type notes here… Drag & drop or paste images anytime."
         className="flex-1 text-on-surface"
         modules={NOTES_MODULES}

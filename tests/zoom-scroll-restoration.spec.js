@@ -20,6 +20,11 @@ test.describe('Zoom & Scroll Restoration', () => {
       await zoomInBtn.click();
     }
 
+    // Round 19: rapid zoom steps coalesce into one commit ~100ms
+    // after the last click — let it land before grabbing cells
+    // (the commit remounts the list).
+    await page.waitForTimeout(300);
+
     // Verify zoom level text is at least 200%
     const zoomText = await page.locator('button[data-testid="zoom-in-btn"]').locator('xpath=preceding-sibling::span[1]').innerText();
     const zoomValue = parseInt(zoomText.replace('%', ''), 10);

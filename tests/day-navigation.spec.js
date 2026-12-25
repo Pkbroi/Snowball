@@ -141,5 +141,22 @@ test.describe('Previous / next day arrows', () => {
     const editor2 = await ensureNotesEditor(page);
     await expect(editor2).toContainText('thu notes marker');
     await expect(editor2).not.toContainText('wed notes marker');
+    // Round 18 B-H1: the mount echo must not WRITE Wednesday's
+    // notes over Thursday's stored notes either. Wait past the
+    // week-doc debounce, flush, and read storage back.
+    await page.waitForTimeout(800);
+    const stored = await page.evaluate(async (weekId) => {
+      const { getNotes, flushWeekDoc } = await import('/src/data/storage.js');
+      await flushWeekDoc(weekId);
+      return { wed: getNotes(weekId, 'Wednesday'), thu: getNotes(weekId, 'Thursday') };
+    }, w1);
+    expect(stored.thu).toContain('thu notes marker');
+    expect(stored.thu).not.toContain('wed notes marker');
+    expect(stored.wed).toContain('wed notes marker');
+    // Step back: Wednesday shows its own notes again.
+    await page.getByTestId('prev-day-btn').click();
+    const editor3 = await ensureNotesEditor(page);
+    await expect(editor3).toContainText('wed notes marker');
+    await expect(editor3).not.toContainText('thu notes marker');
   });
 });

@@ -2235,3 +2235,511 @@ verify-dist pass.
 
 ## Logo update (2026-12-25)
 New V-arrow logo copied byte-for-byte to build/icon.png and public/icon.png; no recompression or resize.
+
+## Round 18 — data safety + quality honesty (2026-12-25, scan A/B)
+Fixed, each with tests in src/data/storage-round18.test.js (24):
+- A-H3: orphan sweep uses RAW sb_events ids; invalid-filtered entry
+  keeps grid/pictures; entry with no usable id stands sweep down;
+  just-created empty registry sweeps nothing and stash replay is
+  unrestricted. True orphans still swept.
+- B-H1: REAL (repro spec failed first: Thursday editor showed
+  Wednesday notes). Notes derived synchronously per day, stable
+  within the day (mount-echo save must not feed ReactQuill a new
+  defaultValue — that recreated the editor root, caught by
+  notes-images). Spec now also asserts stored Thursday notes are
+  not overwritten.
+- A-H4: sync edits during switch/init/import load window queue
+  with intended-dataset capture and replay after load (notes,
+  remarks, label, tags, date, scores, annotations, extra weeks,
+  parameters, event grid). Dataset being formatted/deleted is not
+  resurrected; generation-changed/unregistered drops warn.
+- A-H2: derivative promotion (original missing) warns by key+tier
+  "not at full original quality", manifest.promoted flags it;
+  import validates the flag and repeats the warning.
+- A-H1: one cap everywhere (16384px / 100MP, backupParse):
+  upload/import header-sniff before decode (PNG/GIF/BMP/ICO/JPEG/
+  WebP/AVIF/SVG), no decode-expansion of huge images. Stored
+  oversize chart: export preserves exact + warns +
+  manifest.oversize (never rejects stored data); manifest-listed
+  import restores byte-for-byte without decode; unlisted oversize
+  rejects pre-wipe. PNG download refuses oversize canvas.
+  Derivative generation + dimension reads refuse/header-answer
+  oversize originals.
+- A-M1: corrupt derivative tiers sniff-validated on read, deleted
+  and regenerated/fallen back (thumb preload, group thumb, medium,
+  event thumb, reload); img onError heals thumb/medium/event tier
+  once per broken URL (WeeklyJournal/TradeDetail/EventGrid).
+- A-M6: scanGroupCounts uses full query membership incl. compound
+  rem= AND/OR; counts match scanGroupMatches reference.
+- A-M8: slug collision guard — different index/year mapping to an
+  existing dataset id (incl. invalid raw entry) throws naming both;
+  exact same dataset stays idempotent.
+- A-M11: generations scoped per dataset/event; format/delete/
+  single-dataset import no longer drop queued writes for surviving
+  datasets/events (whole import still bumps everything).
+- A-M15 (blob: guard): sanitiser drops blob: img; storage setters
+  strip blob: embeds; persist paths inline live blob: pictures to
+  exact data: bytes (cap-checked), unfetchable dropped.
+- A-M19: whole backup missing sb_groups/sb_events/
+  sb_current_dataset keeps current values with warnings (event
+  grids/pictures snapshotted across the wipe); manifest-listed
+  but absent global still rejects as truncated. Init creates empty
+  sb_groups/sb_events on fresh DB so backups name the globals and
+  round-trip identity holds. Manifest maps sorted (export of
+  identical data is byte-stable).
+Verification: vitest 309/309 (285 + 24 new; round-15 resident-cap
+seed updated to real PNG bytes — garbage tier now heals away),
+lint 0 errors / 23 warnings, build + verify-dist pass (4.6.0).
+Targeted Playwright 40 tests: 38/40 under parallel load;
+notes-images + groups-preview failures pass in isolation
+(8/8, workers=1) — known load flakes. Day-navigation 6/6 incl.
+strengthened B-H1 stored-notes assertion.
+Deferred by name (round 18):
+- A-H4: event picture UPLOAD during import/global-wipe window is
+  not queued (grid/text edits are); edit aimed at the dataset
+  being formatted/deleted intentionally not preserved.
+- A-M15 remainder: ordinary pasted data: URL notes/remarks images
+  still not dimension-capped at paste/persist (blob: conversion
+  is capped; upload/import caps unchanged).
+- A-M1 remainder: sniff-clean but truncated derivative relies on
+  img-error heal, not full decode validation per tier read
+  (deliberate: avoids double-decode/grid jank).
+- A-H1 remainder: opening a restored oversize original fullscreen
+  still lets the browser decode it for display (no derivative/
+  download/import decode); grid/detail tiers refuse.
+No push, no exe this round (per instruction).
+
+## Round 19 — smoothness transitions + journal cell crop (2026-12-25, scan B/C + user report)
+User cell crop: first-page journal cells cut a little of the
+chart's left edge. Cause measured, not guessed: DayCell /
+GroupDayCell / AllYearDayCell images were `object-cover` in the
+1916/1000 cell box, so any chart wider than the box lost its
+left/right edges (before screenshot: red edge stripes + "LEFT
+EDGE" text cropped off). Fix: `object-contain` in all three cell
+types — whole chart visible, letterboxed, same rule as the detail
+page. No spacing/layout change (cell box identical before/after,
+271.6x141.75 at 1700px viewport). Screenshots:
+~/workspace/your_files/cell-crop-before.png / cell-crop-after.png.
+Fixed:
+- B-H2: cell open no longer awaits the full original
+  (DayCell.goToDetail + openGroupCell navigate immediately with
+  the thumbnail as placeholder; group/all cells pass their thumb).
+  Detail placeholder is thumb-only (never cached full), inline src
+  is medium -> thumb, so no full->medium downgrade flicker;
+  original loads only for fullscreen. Upload/delete-restore also
+  placeholder with the thumb when it exists.
+- B-M2: main-grid scroll restore cancels on wheel/touch/
+  pointerdown/nav keys (CrossYearView already did); textContent
+  probe replaced with a [role=status] query. Group/all-years scan
+  results cached at module level keyed by storage's
+  getSearchDataVersion() (new export; every membership writer
+  bumps it, unit-pinned) — return from a cell paints the cached
+  rows immediately, same object identity, no rescan/deep-clone.
+- B-M6: useAnchorRect rAF-throttled + equality bail — scrolling
+  with a groups/autocomplete menu open no longer re-renders the
+  journal root per scroll tick.
+- B-M4: all-years matched-days/remarks flags + header count
+  precomputed in one stack-search pass (rows receive flags, no
+  per-render dayOutlineMatchesQuery/tag lowercasing); group
+  header count memoised (was parse + O(weeks x days) inline in
+  JSX on every root render).
+- C-M2: EventGrid visibleKeys tracks picture cells near the
+  viewport only — keys leave on scroll-away/unmount, text/empty
+  cells never enter (data-visible-picture-keys exposed for
+  tests). Picture-load effect scans the mounted window, not
+  everything ever visited.
+- C-M3: event lightbox preview state isolated in EventLightbox
+  (same pattern as DetailLightbox) — drag/resize/keyboard-move
+  previews no longer rebuild the mounted grid window per frame.
+- B-M1 MITIGATION (remount itself ledgered below): rapid zoom
+  steps coalesce into one commit 100ms after the last step
+  (label shows pending zoom immediately; Ctrl+wheel keeps its
+  own coalescing and commits directly), and DayCell thumb URLs
+  are retained across the remount (eviction still revokes after
+  the 30s grace) with already-decoded thumbs starting opaque.
+  Five rapid clicks = one remount (measured: 2 distinct first-
+  cell nodes), frame p95 16.8ms vs 50ms spaced-step remounts.
+Perf before/after (same harness, 30 weeks, 2560px noise chart,
+120x20 text event; medians of 5):
+- Cell open: 235ms -> 153ms; inline naturalWidth sequence
+  2560->1600 (downgrade) -> 480->1600 (upgrade only).
+- Return restore (back -> cell visible): 173ms -> 146ms.
+- Zoom 5 steps spaced 220ms: max frame gap 66.7 -> 50.1ms;
+  rapid 5 clicks coalesced: 1 remount, p95 16.8ms.
+- Event typing 36 chars after visiting ~all cells:
+  757ms -> 633ms; visible picture keys 0 after text-only visit.
+Verification: vitest 310/310 (309 + 1 new round-19 version pin),
+lint 0 errors / 23 warnings, build + verify-dist pass (20
+assets, 4.6.0). Playwright: stability-round-19 5/5 (contain,
+B-H2 no-full-inline, zoom coalesce, restore cancel, C-M2
+bounded keys + typing); zoom-scroll/back-navigation 16/17 with
+zoom-scroll-restoration flaking once under parallel load (zoom
+commit landing mid-scrollIntoView; spec now settles 300ms after
+rapid zoom, passes in isolation); groups/all-years/search/
+zoom-all-views 25/25 (first run hit a stale HMR dev server —
+seed "Unknown dataset" — fresh server green); events/header-
+menus/detail/day-navigation 29/30 + hover-preload fixed (below)
+2/2; evaluation/keyboard/annotations/datasets/journal 47/47.
+Test-seed fix: hover-preload seeded a 1600px chart, which fits
+the medium tier and is reused without storing a medium (round
+11) — seed is now 2000px so the preload has work to do.
+Deferred / partial (ledger, by name):
+- B-M1 remount per COMMITTED zoom step remains, in journal,
+  all-years and groups. Round-19 probe: react-virtuoso 4.18 has
+  no size-tree invalidation — kept mounted across zoom,
+  unmounted rows keep old-zoom sizes and total height drifts as
+  you scroll (352px over 30 rows at 150%, zoom-scroll spec
+  fails); fixedItemHeight/heightEstimates updates and data-
+  identity changes do not reset it. Real fix is replacing
+  Virtuoso with own windowing (journal row height is
+  deterministic from cell aspect; group rows vary with rem-only
+  blocks) — a separate round, not a smoothness tweak.
+- B-M2: journal still route-remounts on return (scan results
+  and scroll place are cached/restored; component state is not
+  preserved across routes).
+- C-M3: comment typing in the event lightbox still persists via
+  applyGrid per keystroke (C-M4, round 20); preview frames are
+  isolated, persist is not.
+- Zoom commit delay: a single zoom click now lands ~100ms
+  later (coalesce window); label updates immediately.
+No push, no exe this round (per instruction).
+
+## Round 20 — typing/lightbox/decode smoothness (2026-12-25, scan A/B/C)
+Fixed:
+- C-M1: lightbox zoom is anchored, not centre-fixed. New pure
+  geometry in src/components/lightboxZoom.js (picRectFor,
+  anchoredPan, oneToOneZoom); wheel anchors at the cursor,
+  pinch anchors old->new midpoint, double-click at the click
+  point, buttons/keyboard at stage centre (pan scales with
+  zoom — TradingView-style; before, pan was left unchanged and
+  the picture slid away from the cursor). Pan is computed for
+  the clamped zoom, then the existing clamp bounds it.
+- C-M7: 1:1 zoom divides by devicePixelRatio — at 125/150%
+  Windows scaling one image pixel now maps to one device
+  pixel (before: CSS px equated with image px, so "1:1" was
+  really 1.25:1 / 1.5:1). Small-chart floor preserved.
+- C-M4: comment typing is draft-isolated in ChartLightbox
+  (covers detail + event): keystrokes update a local draft
+  overlay only, persist is debounced 400ms and flushed on
+  blur, unmount, and any non-typing persist (which carries
+  the draft text). The detail page / event grid no longer
+  re-render per keystroke; download uses draft-merged marks.
+- B-M3: journal search is one pass (filtered rows, matched
+  days, remarks flags and header count from a single
+  weeks x days loop; semantics pinned identical — counts
+  333/667/29 on the 200-week seed before and after).
+  WeekRow/DayCell memo props are stable (matchedDaysKey
+  string, remarksMatch bool, searchRef) instead of a fresh
+  search string + Set per commit. The search box owns its
+  draft (SearchBox component): draft keystrokes re-render
+  the box only, grid mutations during typing measured 0.
+  rem-stripped outline query cached per parsed query
+  (WeakMap in searchQuery.js).
+- B-M7: notes/remarks persist caches the stored value's
+  normalised form (was: normalise both sides per keystroke,
+  string work over megabytes with embedded data-URL images);
+  unchanged value short-circuits before any normalise.
+  Remarks editor is uncontrolled (defaultValue, like notes)
+  — no setContent / root re-render per keystroke; it
+  remounts only when a blob: embed is inlined to data:.
+- B-M8: detail small inputs own their state (SaveIndicator
+  imperative trigger, TagAddInput, TagEditInput,
+  ParamPointsInput, ParamAddForm, ParamEditForm) — tag /
+  points / parameter typing no longer re-renders the page
+  (chart-container mutations during tag typing: 0).
+  inlinePicRect: equality bail, one ResizeObserver per
+  hasChart (was recreated per tier swap plus a duplicate
+  window resize listener, now removed).
+- A-M3: export decodes each image once, in the image worker
+  (validate message; cap enforced on decoded dims), and the
+  value-snapshot pass is hash-only (was: full re-decode of
+  every image on the main thread). Event-grid pre-reads are
+  reused in the batch pass instead of read twice. Yield
+  every batch of 6 keys (was every 30).
+- A-M5: upload decodes once. Caller-side validateDecodableImage
+  removed from TradeDetail/EventGrid; storage derives first
+  (worker decode = validation, throws before any mutation)
+  and only falls back to the assert decode when the worker
+  path is unavailable. Alert wording for invalid files
+  preserved. Notes drop-image embed keeps its single decode.
+- A-M2: tier-fit originals are reused, never re-encoded.
+  Worker deriveAll returns thumb null <=480px / medium null
+  <=1600px; single derive returns reuse when the original
+  fits; header-proven fit short-circuits before any decode.
+  Serving paths (regenerateThumb, group thumb, ensureMedium,
+  backfill, upload) cache/serve the original and store no
+  tier. A 400x200 chart now serves exact original pixels in
+  the grid (naturalWidth 400 after reload), no thumb/med
+  keys stored.
+Perf before/after (same harness: 200-week search seed;
+2000x1000 chart + comment + 15x500-pt pencils; export 30
+charts 1600x900; upload 2560x1200 noise PNG):
+- Search draft typing 24 chars: wall 1758 -> 1425ms, frame
+  p95 16.7 -> 16.8ms; grid mutations during draft typing 0.
+- Comment typing 46 chars: wall 1217 -> 822ms (723ms in
+  spec run), outside-lightbox DOM mutations 1288 -> 28
+  (0 in spec run). Text survives close inside the debounce
+  window (unmount flush) — asserted.
+- Wheel zoom anchor (cursor 75%x30% of stage, 246% label):
+  drift 620.3x248.1px -> 0.0x0.0px.
+- 1:1 at DPR 1.5: CSS width 1333.3 for 2000px natural =
+  2000.0 device px (asserted +/-2).
+- Export 30 charts: 394 -> 196ms in harness run (wall time
+  varies with worker queue under load — 973ms and 3514ms
+  seen in loaded spec runs); structural claim is main-thread
+  createImageBitmap calls 60 -> 0 (asserted).
+- Upload 2560 noise: 504 -> 436ms; main-thread image
+  decodes 1 -> 0 via storage, 2 -> 0 via detail UI (the one
+  remaining decode is the worker derive).
+Verification: vitest 319/319 (310 + 9 new in
+storage-round20.test.js: zoom geometry, DPR, search outline
+cache, tier-fit null, small upload stores no tiers, export
+exact bytes, validateImageBlob decodeFn), lint 0 errors /
+23 warnings (same as round 19), build + verify-dist pass
+(20 assets, CSP + fuses + 4.6.0 pinned). Playwright:
+stability-round-20 5/5; targeted batches annotations/
+comment/search/tag-language/debounced 55/55; tag-edit/
+duplicate-tags/evaluation/scoped-remarks/notes-images/
+autosave/trade-detail/lazy-quill 23/24 with notes-images
+first test timing out at reopen under load (120s cap;
+same flow 4.6s and 3/3 on isolation rerun — load flake,
+not a regression); backup-roundtrip/manifest/export-
+preserve/derive-once/derivative-failure/chart-drop/
+download/save-failed/replace-race 18/18; event-grid/
+lock/preview/groups/group-retained/virtualised-kb/
+round-14/round-19/inline-contain 29/30 with round-14
+20k-pencil drag p95 threshold failing under parallel load
+(p95 49.9ms, pass, in isolation).
+Test-seed fix: storage.test / round-8 / round-11 1x1 PNG
+seeds patched to 2000x1000 IHDR headers (same byte length,
+CRC fixed) — a 1x1 chart now fits every tier and stores no
+tiers, so tier/eviction tests need a chart bigger than the
+tier.
+Deferred / partial (ledger, by name):
+- A-M3: snapshot pass still re-reads + hashes every value
+  (change detection requires it); only the re-decode and
+  grid double-read are gone. Export validation queues on
+  the image worker (maxConcurrent 2); a worker timeout
+  falls back to main-thread decode for that image.
+- A-M5: no-worker fallback still decodes multiple times on
+  the main thread (assert + dims + thumb + medium);
+  header-proven tier-fit uploads still run the assert
+  decode (header is not pixel validation) — 1 decode total,
+  not 0. Backfill timeout -> fallback decode storm (scan
+  A-M4) untouched — round 21.
+- A-M2: a small chart with no stored tier re-derives (one
+  worker decode) on each startup backfill / first loadThumb
+  after eviction, since no tier is persisted; serving is
+  exact-original. Meta-dims shortcut not implemented.
+- C-M4: comment persist is debounced 400ms — a crash/power
+  loss inside that window (not close/unmount/blur, which
+  flush) can lose the last keystrokes.
+- B-M7: remarks blob:-inline remount resets editor focus/
+  cursor (rare path); notes/remarks still normalise the
+  NEW value per keystroke (stored side cached only).
+- B-M3: all-years stack pass, group counts and search-index
+  rebuild per commit unchanged.
+- C-M1: anchor drifts when the pan clamp engages at picture
+  edges (unavoidable); button/keyboard zoom now scales pan
+  (intentional behaviour change).
+- B-M1 Virtuoso zoom remount, B-M5, C-M5/C-M6/C-M8/C-M9 and
+  the rest of the scan's round-21 list remain — not claimed.
+No push, no exe this round (per instruction).
+
+## Round 21 — stability/UI/test debt final (2026-12-25, scan A/B/C)
+Fixed:
+- C-M8: silent truncation caps now warn. Pencil strokes over
+  20,000 points warn once per mark (queued + drained on detail
+  load, immediate on persist/event load — sanitize also runs per
+  preview frame, so no alert storms). Event grids over 500
+  columns/rows, and damaged/duplicate columns/rows, warn by count
+  on load, before the next save persists the cut.
+- C-L1: event fullscreen thumb is blurred (opacity-60 blur) until
+  the original lands, like detail; pending is keyed by cell and
+  clears on settle either way, so a missing original never blurs
+  forever and a stale original never shows for the next picture.
+- B-M5: evaluation flip threshold — flips starting in one burst
+  are counted; the first 40 animate, the rest swap instantly (one
+  face, no rotation). Reduced-motion swaps instantly too. Detail
+  notes/evaluation flip still keeps both faces (ledger below).
+- C-M5: test config honesty — traces retain-on-failure locally
+  (on-first-retry with retries:0 never fired), dev server no
+  longer silently reused (SNOWBALL_REUSE_SERVER=1 opts in), new
+  `npm run test:e2e:packaged` builds + verify-dist + runs
+  electron-packaging/stability-round-16/dist-smoke so packaged
+  specs run instead of skipping on a missing dist/. No CI still
+  (ledger). C-M9 partial: coverage now also gates lightboxZoom.js
+  and eventWindow.js (both >93% lines; thresholds unchanged and
+  passing: 74.05/65.38/78.49/78.60 vs 70/60/75/75).
+- C-M6: Electron flags — disable-frame-rate-limit (uncapped rAF
+  past refresh rate), ignore-gpu-blocklist and enable-zero-copy
+  removed; enable-gpu-rasterization kept, crash-loop disable-GPU
+  flag remains the fallback. Display-sleep blocker now holds only
+  while the window is focused+visible (blur/minimise/hide stop
+  it); an unfocused journal no longer holds the display awake.
+- A-M4: backfill storm — a worker TIMEOUT in thumbnail backfill
+  no longer falls through to createThumbnail+createMedium main-
+  thread decodes (batch 4 at startup); the full-image fallback
+  stays and the next backfill retries. Legacy data-URL charts
+  canonicalise once and take the one-decode worker path.
+- A-M7: chart-only weeks (img_/thumb_ keys, no week doc, no
+  extra_weeks entry) are synthesised from their chart keys in
+  scanDays (no-query/counts) and the All-years stack, hasChart
+  per day. Query scans still cannot match them (no tags/notes/
+  remarks to match) — correct, not hidden.
+- A-M9: export names out-of-scope sb_* keys it excludes (legacy
+  flat keys beside a registry, future globals) instead of a
+  silently incomplete backup. Non-JSON values (Date/Map/Set/
+  BigInt/circular) no longer block export or silently change
+  type: they ride in text form, warned + manifest.nonJsonValues,
+  import repeats the warning.
+- A-M10: preserved-entry fidelity — manifest.preservedTypes
+  records Blob mime / typed-array / ArrayBuffer shape; import
+  restores the exact shape (was: bare Blob, mime lost).
+  Manifest trust cross-checks: preserve-lists naming the wrong
+  kind of key (unreadable/raw/oversize/promoted on a non-image
+  key, preservedNonImages on an image key) reject pre-wipe, and
+  preservedNonImages shape exemption requires the preserved
+  data: form export writes.
+- A-M12: destructive rollback — deleteDataset/deleteIndex
+  snapshot rows before the wipe (Blob handles, not heap copies)
+  and restore data + registry on mid-wipe failure (was: registry
+  only, pointing at partial data). Snapshot-read failure aborts
+  deleteDataset/deleteIndex/deleteEvent/deleteWeekData before
+  anything is deleted, with a named error (was: proceed, roll
+  back incompletely, no signal). Format still has no rollback
+  (confirmed destructive, by design).
+- A-M17: event-grid normalisation preserves unknown fields
+  (grid/col/row/cell), unknown/future cell types and cells under
+  unknown columns, in both getEventGrid and sanitizeEventGrid;
+  duplicate col/row ids dedupe first-wins in getEventGrid too.
+- A-M18: wrong-type known week-doc fields (label/remarks/days,
+  notes/tags/meta/date/rules) ride week-doc extras and survive
+  unrelated edits byte-for-byte; editing that field supersedes.
+  Tags carrying non-strings are preserved whole, not fanned out
+  filtered over the original.
+- A-M20: unknown sb_* keys in a backup (incl. sb_current_dataset
+  in a single-dataset file) drop with a named warning instead of
+  prefix-mangling into ghost dataset keys; known legacy flat
+  keys still migrate; manifest coverage exempts the drops.
+- A-L1/C-L16: dead exportCSVDatabase deleted (no caller);
+  unused direct deps quill-image-resize-module-react and react-is
+  removed from package.json/lockfile/node_modules (no import
+  anywhere; build + full tests green without them).
+- B-M9: one Quill instance reused across day steps — dayKey prop
+  instead of key-remount; contents swap in place with echo
+  suppressed, undo history cleared (undo cannot resurrect the
+  previous day into this day), stale image-resize overlay
+  dropped, cursor parked at end only if the editor had focus.
+  Notes placeholder min-height 200px -> 300px to match .ql-editor
+  (no height jump on mount).
+Perf spot measurements (stability-round-21 harness):
+- Day step with editor mounted: 315ms click->new notes visible,
+  same Quill root node (no remount); stored notes unoverwritten.
+- Evaluation flip, 95 mounted cells at min zoom: animated flips
+  capped 40, 55 instant swaps (was 95 simultaneous 3D layers);
+  frame p95 250.1ms across the toggle+settle probe window
+  (includes the evaluation render itself — structural claim is
+  the 40-layer cap, not the p95).
+- Event lightbox blur: first 5ms sample blurred=true, last
+  blurred=false after the original landed.
+- Cap warning dialog names 20,500 -> 20,000 points on load.
+Verification: vitest 330/330 (319 + 11 new in
+storage-round21.test.js; export-preserve binary test updated to
+exact-shape restore), coverage thresholds pass, lint 0 errors /
+23 warnings (same as round 20), build + verify-dist pass (20
+assets, 4.6.0). Playwright: stability-round-21 4/4;
+day-navigation/notes-images/evaluation/lazy-quill 16/16;
+event-lock-lightbox/event-grid-edit/events-preview/
+backup-roundtrip/export-preserve 14/14; all-years/groups/
+evaluation-cross-year/annotations/datasets 36/36; dist-smoke
+1/1; electron-packaging/stability-round-16 3 passed + 1 skipped
+(Electron launch needs DISPLAY — headless here, named skip).
+Deferred / partial (ledger, by name):
+- B-M5: detail notes/evaluation flip still keeps both faces
+  mounted (Quill + parameter panel, taller-face height).
+- C-M5: still no CI; Electron-launch spec still skips without a
+  display. C-M9: ChartLightbox/EventGrid/ReadOnlyMarks/
+  ErrorBoundary/useDialogTrap/exportChart draw still have no
+  unit coverage gate (Playwright covers them).
+- A-M10: a crafted backup can still mark a corrupt/active-SVG
+  payload unreadable and skip decode (exact-byte preservation is
+  the design; SVG in <img> does not run script) — cross-checks
+  now bound it to image keys only.
+- A-M12: delete snapshot holds row values in memory until the
+  wipe succeeds (Blobs are handles; week-doc text is the cost).
+- B-M9: remarks editor still remounts per modal open; notes
+  swap uses clipboard paste HTML (same normalisation as mount).
+No push, no exe this round (per instruction).
+
+## Final disposition ledger — 2026-12-25 scan, 98 findings (rounds 18–21)
+Status: F = fixed, P = partial/mitigated with named remainder,
+D = deferred by name below. Totals: 39 F, 10 P, 49 D. This is
+NOT "all fixed": half the scan (mostly LOW) remains open by name.
+- Partition A (42): F21 P2 D19.
+  F: H1 H2 H3 H4; M1 M2 M3 M4 M5 M6 M7 M8 M9 M11 M12 M17 M18
+  M19 M20; L1. (21)
+  P: M10 (crafted-unreadable bound, above), M15 (blob: guarded;
+  pasted data: images still not dimension-capped). (2)
+  D: M13 scan/search full-DB costs; M14 import peak + non-atomic
+  write phase; M16 download PNG format fidelity (animated/SVG/
+  16-bit/wide-gamut/EXIF) + main-thread encode; L2 dataURLtoBlob
+  mime parameters; L3 normalizeImageBlob relabel; L4
+  WorkerChannel onmessageerror/queue; L5 retention maps + all
+  plain keys resident; L6 sanitizer DOMParser cost/<picture>
+  unwrap; L7 rules/params shape (duplicate ids, NaN points);
+  L8 search-language silent acceptance + unsearchable tags; L9
+  download-feedback filename matching; L10 comment wrapText cost
+  + sanitize identity-cache mutation assumption; L11 dimension
+  helper timeouts/jsdom derivative; L12 live-reference returns;
+  L13 getTradeById chart-only day; L14 backupParse misc (stored
+  blob: fetch, array-like loop, double SHA); L15 init/stash
+  edges; L16 transient derivative display (by design); L17 event
+  picture fallback decode + delete snapshot memory; L18 silent
+  no-op saves. (19)
+- Partition B (28): F9 P5 D14.
+  F: H1 H2; M2 M3 M4 M6 M7 M8 M9. (9)
+  P: M1 zoom Virtuoso remount per committed step (coalesced +
+  thumb retention; real fix is own windowing); M5 flip threshold
+  (detail flip both faces); M11 cross-year thumb flash (thumb
+  retention landed; chunk/neighbour preload not); L5 grid image
+  (object-contain crop fixed; opacity-90/fetchPriority remain);
+  L10 reduced motion (flip instant; animate-expand flash
+  remains). (5)
+  D: M10 kbNav observer/scans; M12 glass shadow paint +
+  containment gaps; M13 group/all rescan identity + switch
+  races; M14 GoTo silent no-op + search history entries; L1
+  modal backdrop blur; L2 detail crosshair/drag flicker; L3
+  settings progress per-image renders; L4 week-label per-
+  keystroke save; L6 keyboard/a11y residue (nested interactive,
+  tab stops, no typeahead, scroll-margin); L7 notes image resize
+  thrash/mouse-only; L8 Lenis nested scroll/day-step position;
+  L9 chunking (EventGrid+lightbox in journal chunk); L11 row
+  add/insert feedback + native confirm/alert; L12 small bugs
+  (event delete double-click, AddDataset empty submit, menu
+  clamps, autocomplete timers). (14)
+- Partition C (28): F9 P3 D16.
+  F: M1 M2 M3 M4 M6 M7 M8; L1 L16. (9)
+  P: M5 test honesty (no CI, DISPLAY skip); M9 coverage gate
+  (lightboxZoom/eventWindow added; components/draw not gated);
+  L19 flake surface (traces/reuse fixed; 150 fixed waits remain).
+  (3)
+  D: L2 event download object-URL leak/revoke race; L3 download
+  silent no-op + black lightbox on missing Blob; L4 read-only
+  marks fixed-px + no self-sanitize; L5 wheel deltaMode/pinch
+  normalisation + 8x zoom cap; L6 crosshair blend during drags;
+  L7 Escape-mid-drag/second-pointer steal + clear-all timer; L8
+  dialog trap initial focus/late panel/focus-return fallback; L9
+  event search unmounted matches + add-row scroll + silent drop;
+  L10 event scroll layout reads/prefix rebuilds/alt-arrow saves;
+  L11 ErrorBoundary reload-only; L12 Electron crash-record/icon/
+  AppUserModelId; L13 CSP broad file: sources + packagedCsp
+  string replace; L14 verify-dist shallowness; L15 font subset
+  scripts; L17 EventGrid+lightbox chunk; L18 pencil preview
+  O(stroke) per frame. (16)
+Recount: A 21F+2P+19D=42; B 9F+5P+14D=28; C 9F+3P+16D=28.
+Grand total 39 F, 10 P, 49 D = 98. Round residuals from rounds
+18–20 ledgers (sync-edit event-picture upload window, export
+snapshot re-read+hash, no-worker decode fallback, comment
+400ms crash window, zoom commit 100ms delay, route-remount on
+return) remain as ledgered there.

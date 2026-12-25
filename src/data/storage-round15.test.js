@@ -209,7 +209,12 @@ describe('plain-text strip + cache', () => {
 describe('resident thumb cap + group negative cache', () => {
   beforeEach(async () => { await clear(); await initStorage(); });
   it('loadThumbnails knows every thumb but keeps a bounded resident set', async () => {
-    const thumb = new Blob([new Uint8Array([1, 2, 3])], { type: 'image/webp' });
+    // Real PNG bytes: round 18 A-M1 deletes sniff-corrupt tiers,
+    // so the old [1,2,3] fake thumb would (correctly) heal away.
+    const thumb = new Blob(
+      [Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII='), (c) => c.charCodeAt(0))],
+      { type: 'image/png' },
+    );
     for (let i = 0; i < 450; i++) {
       await set(`${P}thumb_week-${i}_Monday`, thumb);
     }

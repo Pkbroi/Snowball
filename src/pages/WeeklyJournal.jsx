@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef, useEffect, useLayoutEffect, memo, useMemo, lazy, Suspense } from 'react';
+import { useState, useCallback, useRef, useEffect, useLayoutEffect, useImperativeHandle, forwardRef, memo, useMemo, lazy, Suspense } from 'react';
 import { useNavigate, useSearchParams, useLocation } from 'react-router-dom';
 import { createPortal } from 'react-dom';
 import { Virtuoso } from 'react-virtuoso';
@@ -10,8 +10,7 @@ import {
   remarksMatchQuery,
 } from '../data/searchQuery.js';
 import {
-  setStoredImg, getStoredImgAsync,
-  getStoredImg, getStoredThumb, revokeThumbUrl,
+  setStoredImg, getStoredThumb,
   getRemarks, setRemarks, getRemarksPreview,
   getWeekLabel, setWeekLabel,
   getExtraWeeks, setExtraWeeks, deleteWeekData,
@@ -21,13 +20,13 @@ import {
   getEvents, createEvent, deleteEvent, renameEvent,
   subscribeThumbs, resolveMediumAsync, getSearchIndex, flushWeekDoc, normalizeRichTextHtml,
   hasStoredThumb, hasThumbBlob, loadThumb, scheduleThumbEviction, cancelThumbEviction,
-  getRuleScores, getParameters, onWeekSaveStatus, setAnnotations, collectIndexTags
+  getRuleScores, getParameters, onWeekSaveStatus, setAnnotations, collectIndexTags, healThumbTier, getSearchDataVersion
 } from '../data/storage.js';
 import EventGrid from './EventGrid.jsx';
 import { scoreParamMap, scoreVerdict } from '../data/rules.js';
 import { idxSlug } from '../utils/slug.js';
 import { handleKbNav, installRovingGrids } from '../utils/kbNav.js';
-import { sanitizeRichTextHtml } from '../data/sanitizeHtml.js';
+import { sanitizeRichTextHtml, inlineBlobImages } from '../data/sanitizeHtml.js';
 import { trackDownload, onDownloadDone } from '../data/downloadFeedback.js';
 import { useDialogTrap, openMenuFromKeyboard, useMenuPattern } from '../components/useDialogTrap.js';
 
@@ -42,11 +41,27 @@ function useAnchorRect(open, ref) {
   const [rect, setRect] = useState(null);
   useLayoutEffect(() => {
     if (!open) { setRect(null); return undefined; }
-    const update = () => { if (ref.current) setRect(ref.current.getBoundingClientRect()); };
-    update();
+    // Round 19 (B-M6): scroll fires per tick and the state lives in
+    // the journal root for groups/autocomplete — unthrottled, every
+    // tick re-rendered the whole page. Coalesce to one update per
+    // frame and bail when the rect is unchanged (grid scroll does
+    // not move a header anchor at all).
+    let raf = 0;
+    const apply = () => {
+      raf = 0;
+      if (!ref.current) return;
+      const next = ref.current.getBoundingClientRect();
+      setRect((prev) => (prev
+        && prev.left === next.left && prev.top === next.top
+        && prev.width === next.width && prev.height === next.height
+        ? prev : next));
+    };
+    const update = () => { if (!raf) raf = requestAnimationFrame(apply); };
+    apply();
     window.addEventListener('resize', update);
     window.addEventListener('scroll', update, true);
     return () => {
+      if (raf) cancelAnimationFrame(raf);
       window.removeEventListener('resize', update);
       window.removeEventListener('scroll', update, true);
     };
@@ -54,11 +69,185 @@ function useAnchorRect(open, ref) {
   return rect;
 }
 
+/* Round 20 (B-M3): the search box owns its draft + autocomplete
+   state. Draft keystrokes used to re-render the whole journal root
+   (header, menus, Virtuoso props) because searchDraft lived there;
+   now only this box re-renders, and the committed query reaches the
+   parent after the same 100ms debounce. The parent mirrors the
+   draft into a ref (for "save current search as group", read when
+   that menu opens) and clears via the imperative handle. */
+const SearchBox = forwardRef(function SearchBox({ committed, onCommit, disabled, draftRef }, ref) {
+  const [draft, setDraft] = useState(committed);
+  const timerRef = useRef(null);
+  const inputRef = useRef(null);
+  const [acTags, setAcTags] = useState([]);
+  const [acOpen, setAcOpen] = useState(false);
+  const [acIndex, setAcIndex] = useState(0);
+  const [acToken, setAcToken] = useState(null); // { start, end, items }
+  const acMenuRect = useAnchorRect(acOpen && !!acToken, inputRef);
+
+  const setDraftBoth = useCallback((val) => {
+    setDraft(val);
+    if (draftRef) draftRef.current = val;
+  }, [draftRef]);
+  const handleChange = useCallback((val) => {
+    setDraftBoth(val);
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      onCommit(val);
+    }, 100);
+  }, [onCommit, setDraftBoth]);
+  const clear = useCallback(() => {
+    if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
+    setDraftBoth('');
+    onCommit('');
+  }, [onCommit, setDraftBoth]);
+  useImperativeHandle(ref, () => ({ clear }), [clear]);
+  // Draft follows the committed query when it changes elsewhere
+  // (back/forward, dataset switch) — unless a commit is pending.
+  useEffect(() => {
+    if (timerRef.current) return;
+    setDraftBoth(committed);
+  }, [committed, setDraftBoth]);
+  useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current); }, []);
+
+  const acLoad = useCallback(() => {
+    collectIndexTags().then(setAcTags).catch(() => {});
+  }, []);
+  const acCompute = useCallback((value, cursor, tags) => {
+    const before = value.slice(0, cursor);
+    const m = before.match(/[^\s+,()]*$/);
+    const token = m ? m[0] : '';
+    const start = cursor - token.length;
+    if (!token) { setAcOpen(false); setAcToken(null); return; }
+    const lower = token.toLowerCase();
+    let items = [];
+    let tokenStart = start;
+    if (lower.startsWith('tag=')) {
+      const prefix = lower.slice(4);
+      tokenStart = start + 4; // picking replaces only the tag part
+      items = tags.filter((x) => x.name.startsWith(prefix));
+    } else if (lower.includes('=')) {
+      setAcOpen(false); setAcToken(null); return; // rem= etc: not tags
+    } else {
+      if ('tag='.startsWith(lower)) items.push({ name: 'tag=', count: null });
+      items = items.concat(tags.filter((x) => x.name.startsWith(lower)));
+    }
+    items = items.slice(0, 8);
+    if (items.length === 0) { setAcOpen(false); setAcToken(null); return; }
+    setAcToken({ start: tokenStart, end: cursor, items });
+    setAcIndex(0);
+    setAcOpen(true);
+  }, []);
+  useEffect(() => {
+    const el = inputRef.current;
+    if (el && document.activeElement === el && draft) {
+      acCompute(draft, el.selectionStart ?? draft.length, acTags);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [acTags]);
+  const acPick = useCallback((item) => {
+    if (!acToken) return;
+    const insert = item.name === 'tag=' ? 'tag=' : `${item.name} `;
+    const next = draft.slice(0, acToken.start) + insert + draft.slice(acToken.end);
+    handleChange(next);
+    if (item.name === 'tag=') {
+      const items = acTags.slice(0, 8);
+      if (items.length) { setAcToken({ start: acToken.start + 4, end: acToken.start + 4, items }); setAcIndex(0); setAcOpen(true); }
+      else { setAcOpen(false); setAcToken(null); }
+    } else { setAcOpen(false); setAcToken(null); }
+    requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (el) { el.focus(); const pos = acToken.start + insert.length; el.setSelectionRange(pos, pos); }
+    });
+  }, [acToken, draft, handleChange, acTags]);
+  const acKeyDown = useCallback((e) => {
+    if (!acOpen || !acToken) return;
+    if (e.key === 'ArrowDown') { e.preventDefault(); setAcIndex((i) => (i + 1) % acToken.items.length); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); setAcIndex((i) => (i - 1 + acToken.items.length) % acToken.items.length); }
+    else if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); acPick(acToken.items[acIndex]); }
+    else if (e.key === 'Escape') { e.preventDefault(); setAcOpen(false); }
+  }, [acOpen, acToken, acIndex, acPick]);
+
+  return (
+    <div className="relative flex items-center w-full max-w-sm min-w-[150px]">
+      <span aria-hidden="true" className="material-symbols-outlined absolute left-3 text-white text-[18px] pointer-events-none">search</span>
+      <input
+        ref={inputRef}
+        type="text"
+        role="combobox" aria-label="Search journal" aria-expanded={acOpen && !!acToken}
+        aria-controls="search-autocomplete-listbox"
+        aria-activedescendant={acOpen && acToken ? `ac-option-${acIndex}` : undefined}
+        aria-autocomplete="list"
+        data-testid="search-input"
+        value={draft}
+        disabled={disabled}
+        title={disabled ? 'Search does not apply inside a saved group' : undefined}
+        onFocus={() => { acLoad(); }}
+        onBlur={() => setTimeout(() => setAcOpen(false), 120)}
+        onKeyDown={acKeyDown}
+        onChange={(e) => { handleChange(e.target.value); acCompute(e.target.value, e.target.selectionStart ?? e.target.value.length, acTags); }}
+        className="w-full bg-black rounded-full border border-black py-1.5 pl-9 pr-8 text-white font-bold placeholder:text-white/50 focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent font-body-md text-body-md text-[13px] disabled:opacity-40"
+        placeholder="Search… tag=(gapup+loss) + loss"
+      />
+      {draft && (
+        <button onClick={clear} aria-label="Clear search"
+          className="absolute right-2 text-white hover:text-primary transition-colors">
+          <span aria-hidden="true" className="material-symbols-outlined text-[16px]">close</span>
+        </button>
+      )}
+      {acOpen && acToken && acMenuRect && createPortal(
+        <div id="search-autocomplete-listbox" role="listbox" aria-label="Tag suggestions" data-testid="search-autocomplete" style={{ position: 'fixed', left: acMenuRect.left, top: acMenuRect.bottom + 6, width: acMenuRect.width }} className="z-50 rounded-lg border border-[#262626] bg-black shadow-2xl py-1 overflow-hidden">
+          {acToken.items.map((item, i) => (
+            <button
+              key={item.name} id={`ac-option-${i}`} role="option" aria-selected={i === acIndex} tabIndex={-1}
+              data-testid={`ac-item-${item.name}`}
+              onMouseDown={(e) => { e.preventDefault(); acPick(item); }}
+              onMouseEnter={() => setAcIndex(i)}
+              className={`flex w-full items-center justify-between px-3 py-1.5 text-left text-[13px] font-bold transition-colors ${i === acIndex ? 'bg-[#2f2f2f] text-white' : 'text-white/80'}`}
+            >
+              <span>{item.name}</span>
+              {item.count !== null && <span className="text-[11px] text-white/60 tabular-nums">{item.count}</span>}
+            </button>
+          ))}
+        </div>, document.body)}
+    </div>
+  );
+});
+
+// Round 19 (B-M2): group / all-years scan results cached at module
+// level so returning from a cell (route remount) paints the same
+// rows immediately instead of rescanning + deep-cloning. Keyed by
+// storage's search-data version: any edit that can change
+// membership bumps it, so a hit is never stale. Result identity is
+// stable, which also keeps row memoisation alive across returns.
+const uiScanCache = new Map(); // key -> { version, promise, result }
+function cachedUiScan(key, run) {
+  const version = getSearchDataVersion();
+  const hit = uiScanCache.get(key);
+  if (hit && hit.version === version) return hit.promise;
+  const entry = { version, result: undefined, promise: null };
+  entry.promise = Promise.resolve().then(run).then((result) => {
+    entry.result = result;
+    return result;
+  });
+  entry.promise.catch(() => { if (uiScanCache.get(key) === entry) uiScanCache.delete(key); });
+  uiScanCache.set(key, entry);
+  if (uiScanCache.size > 4) uiScanCache.delete(uiScanCache.keys().next().value);
+  return entry.promise;
+}
+function peekUiScan(key) {
+  const hit = uiScanCache.get(key);
+  return hit && hit.version === getSearchDataVersion() ? hit.result : undefined;
+}
+
 // Weekday slots in column order. Rows align days BY NAME (round 8
 // LOW33), like the group view already did: a week whose stored days
 // are shuffled or missing one must still put Wednesday under
 // Wednesday, with an empty placeholder in the missing slot.
 const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
+const EMPTY_DAY_SET = new Set(); // stable identity for row memo (B-M4)
 const daysByWeekday = (days, placeholder) =>
   WEEKDAYS.map((name) => (days ?? []).find((d) => d.day === name) ?? placeholder(name));
 
@@ -145,14 +334,36 @@ const EvalReportFace = memo(function EvalReportFace({ scores, params: paramsProp
    faces used to mount in every cell — chart img + report DOM in
    Charts mode, report + hidden img decode in Evaluation). On toggle
    both mount, the rotation starts next frame, and the hidden face
-   unmounts once the 0.6s flip settles. */
+   unmounts once the 0.6s flip settles.
+   Round 21 B-M5: at small zoom a toggle flips 100+ mounted cells —
+   100+ simultaneous preserve-3d layers with glass shadows. Flips
+   starting in the same burst are counted; past FLIP_ANIMATE_MAX
+   the swap is instant (one face, no rotation), so a screenful at
+   normal zoom still flips and a wall of cells at 50% just swaps.
+   Reduced-motion swaps instantly too. */
+const FLIP_ANIMATE_MAX = 40;
+let flipBurst = { at: 0, count: 0 };
 function FlipBox({ evaluation, className, front, back }) {
   const [shown, setShown] = useState(evaluation);
   const [animating, setAnimating] = useState(false);
+  const [instant, setInstant] = useState(false);
   const shownRef = useRef(evaluation);
   const timerRef = useRef(null);
   useEffect(() => {
     if (evaluation === shownRef.current) return undefined;
+    const now = performance.now();
+    if (now - flipBurst.at > 120) flipBurst = { at: now, count: 0 };
+    flipBurst.count++;
+    const reduced = typeof window !== 'undefined'
+      && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (reduced || flipBurst.count > FLIP_ANIMATE_MAX) {
+      shownRef.current = evaluation;
+      setInstant(true);
+      setShown(evaluation);
+      setAnimating(false);
+      return undefined;
+    }
+    setInstant(false);
     setAnimating(true);
     let raf2 = 0;
     const raf1 = requestAnimationFrame(() => {
@@ -169,7 +380,7 @@ function FlipBox({ evaluation, className, front, back }) {
   return (
     <div
       className={className}
-      style={{ transformStyle: 'preserve-3d', transform: shown ? 'rotateY(180deg)' : 'rotateY(0deg)', transition: 'transform 0.6s ease' }}
+      style={{ transformStyle: 'preserve-3d', transform: shown ? 'rotateY(180deg)' : 'rotateY(0deg)', transition: instant ? 'none' : 'transform 0.6s ease' }}
     >
       {(!shown || animating) && front}
       {(shown || animating) && back}
@@ -190,7 +401,11 @@ const RemarksEditor = lazy(() => import('./RemarksEditor.jsx'));
 
 function RemarksModal({ trade, onClose }) {
   const dialogRef = useDialogTrap();
+  // B-M7: uncontrolled editor (like notes) — content is the mount
+  // value only; editorKey remounts it solely when a blob: embed was
+  // inlined to data: and the editor must show the converted HTML.
   const [content, setContent] = useState(() => sanitizeRichTextHtml(getRemarks(trade.id) ?? trade.remarks ?? ''));
+  const [editorKey, setEditorKey] = useState(0);
   const [saveStatus, setSaveStatus] = useState('');
   const timeoutRef = useRef(null);
 
@@ -199,10 +414,46 @@ function RemarksModal({ trade, onClose }) {
   // (plain spaces → &nbsp;) and fires onChange for it, so opening the
   // modal used to rewrite the stored remarks without the user typing.
   // Only persist — and only flash the save status — on a real change.
+  const blobInlineRef = useRef({ converting: false, latest: null });
+  // B-M7: cached stored-side normalisation (see persistNotes).
+  const remarksNormCacheRef = useRef({ raw: null, norm: null });
   const handleChange = (val) => {
-    setContent(val);
-    if (normalizeRichTextHtml(val) === normalizeRichTextHtml(getRemarks(trade.id) ?? '')) return;
-    setRemarks(trade.id, val);
+    const save = (html) => {
+      const storedRaw = getRemarks(trade.id) ?? '';
+      if (html === storedRaw) return;
+      const cache = remarksNormCacheRef.current;
+      if (cache.raw !== storedRaw) { cache.raw = storedRaw; cache.norm = normalizeRichTextHtml(storedRaw); }
+      const norm = normalizeRichTextHtml(html);
+      if (norm === cache.norm) return;
+      setRemarks(trade.id, html);
+      cache.raw = html; cache.norm = norm;
+      flashSaving();
+    };
+    // A-M15: inline live blob: embeds to data: before storage
+    // (stored blob: URLs die on reload); latest value wins.
+    if (/blob:/i.test(val)) {
+      const state = blobInlineRef.current;
+      state.latest = val;
+      if (state.converting) return;
+      state.converting = true;
+      (async () => {
+        try {
+          let current = state.latest;
+          for (;;) {
+            const inlined = await inlineBlobImages(current);
+            if (state.latest === current) { setContent(inlined); setEditorKey((k) => k + 1); save(inlined); break; }
+            current = state.latest;
+          }
+        } finally {
+          state.converting = false;
+          state.latest = null;
+        }
+      })();
+      return;
+    }
+    save(val);
+  };
+  const flashSaving = () => {
 
     setSaveStatus('Saving...');
     if (timeoutRef.current) clearTimeout(timeoutRef.current);
@@ -274,7 +525,7 @@ function RemarksModal({ trade, onClose }) {
         {/* Rich editor */}
         <div className="flex-1 overflow-y-auto p-4 custom-scrollbar">
           <Suspense fallback={<div className="h-full min-h-[350px] text-on-surface-variant px-3 py-2">Loading editor…</div>}>
-            <RemarksEditor value={content} onChange={handleChange} />
+            <RemarksEditor key={editorKey} value={content} onChange={handleChange} />
           </Suspense>
         </div>
       </div>
@@ -299,11 +550,6 @@ const OutcomeBadge = memo(function OutcomeBadge({ outcome }) {
 /* ═══════════════════════════════════════════
    DayCell
 ═══════════════════════════════════════════ */
-// Scan fix #22: navigation epoch shared by every DayCell — a double-click
-// starts an async full-image preload before navigating, and a second
-// double-click on another cell must win. Each cell has its own refs, so
-// the epoch has to live at module level (the journal is a singleton).
-let detailNavEpoch = 0;
 
 
 // Date capsule (2026-12-23, screenshot-approved): black liquid-glass
@@ -343,7 +589,11 @@ function DateCapsule({ iso, belowBadge = false }) {
   );
 }
 
-const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks, search, matchesSearch = false, searchActive = false, thumbsVersion, evaluation = false, rowIndex = 0, colIndex = 0 }) {
+// Round 19 (B-M1 mitigation): thumb URLs already decoded once — a
+// zoom remount reuses the same URL (no revoke on unmount below) and
+// starts opaque instead of fading in from opacity-0 again.
+const loadedThumbUrls = new Set();
+const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks, searchRef, matchesSearch = false, searchActive = false, thumbsVersion, evaluation = false, rowIndex = 0, colIndex = 0 }) {
   const navigate = useNavigate();
   // Synchronous, zero-latency retrieval from pre-cached memory!
   // NOTE: this is intentionally the 480px THUMBNAIL, not the full image.
@@ -351,7 +601,8 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
   // cause in the old lazy-load path). The full image is loaded only when
   // navigating to the detail page — see goToDetail() below.
   const [cellImg, setCellImg] = useState(() => getStoredThumb(weekId, day.day) || day.img || null);
-  const [imgLoaded, setImgLoaded] = useState(false);
+  const healedThumbRef = useRef(null); // A-M1: heal each broken thumb URL at most once
+  const [imgLoaded, setImgLoaded] = useState(() => loadedThumbUrls.has(cellImg));
   const [dragging, setDragging] = useState(false);
   const cellRef = useRef(null);
 
@@ -380,14 +631,18 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
   // memory, and schedule its Blob for eviction after a 30 s grace
   // period. A remount (zoom change, quick scroll-back) cancels the
   // pending eviction, so the image stays instant. Skipped while the
-  // detail page is open: goToDetail may have handed this very URL to
-  // the detail page as its image fallback, and revoking it would blank
+  // detail page is open: goToDetail handed this very URL to the
+  // detail page as its placeholder, and revoking it would blank
   // that image. (HashRouter keeps the route in location.hash: '#/trade/…'.)
   useEffect(() => {
     cancelThumbEviction(weekId, day.day);
     return () => {
       if (!window.location.hash.startsWith('#/trade/')) {
-        revokeThumbUrl(weekId, day.day);
+        // Round 19 (B-M1): do NOT revoke the thumb URL on unmount —
+        // a zoom remount (or quick scroll-back) reuses the same URL
+        // and its decoded bitmap. scheduleThumbEviction still
+        // revokes + drops the Blob after the 30s grace if the cell
+        // stays away, so retention stays bounded.
         scheduleThumbEviction(weekId, day.day);
       }
     };
@@ -446,13 +701,14 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
     setCellImg(getStoredThumb(weekId, day.day) || url);
   }, [weekId, day.day]);
 
-  const goToDetail = useCallback(async () => {
-    // Scan fix #22: two rapid double-clicks on different cells used to
-    // race — the first cell's full-image preload could resolve after
-    // the second cell's navigation and open the WRONG cell. The
-    // navigation epoch (module-level, shared by all cells) makes a
-    // superseded navigation a no-op.
-    const epoch = ++detailNavEpoch;
+  const goToDetail = useCallback(() => {
+    // Round 19 (B-H2): navigate immediately with the thumbnail as
+    // the placeholder. The old path awaited the FULL original from
+    // IndexedDB before navigating, then the detail page decoded it
+    // inline only to downgrade to the 1600px medium — open latency
+    // plus a quality downshift flicker. The medium (hover-preloaded)
+    // upgrades the thumb inline; the original loads only for
+    // fullscreen, as designed.
     const container = document.querySelector('[data-testid="main-scroll-container"]');
     if (container) {
       sessionStorage.setItem('sb_scroll_top', container.scrollTop.toString());
@@ -460,30 +716,19 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
     }
     sessionStorage.setItem('sb_last_week_id', weekId);
     sessionStorage.setItem('sb_last_day', day.day);
-
-    // Pre-load the FULL-RESOLUTION image before navigating. This is the
-    // other half of the zoom fix: getStoredImg() returns null when the
-    // full image was never cached (initStorage only pre-caches thumbs),
-    // so the old code fell back to `cellImg` — the 480px thumbnail —
-    // and the detail page / lightbox could only ever show that thumbnail.
-    // An IndexedDB read + Blob URL is ~10-50ms, invisible next to a
-    // navigation; if it fails we still navigate with the thumbnail.
-    const fullImg = await getStoredImgAsync(weekId, day.day).catch(() => null);
-
-    if (epoch !== detailNavEpoch) return; // superseded by a newer double-click
     navigate(`/trade/${weekId}`, {
       state: {
         weekId,
         weekStart,
         weekEnd,
         remarks,
-        search,
-        day: { ...day, img: fullImg || getStoredImg(weekId, day.day) || cellImg },
+        search: searchRef?.current ?? '',
+        day: { ...day, img: cellImg },
         scrollLeft: container ? container.scrollLeft : undefined,
         scrollTop: container ? container.scrollTop : undefined,
       },
     });
-  }, [navigate, weekId, weekStart, weekEnd, remarks, search, day, cellImg]);
+  }, [navigate, weekId, weekStart, weekEnd, remarks, searchRef, day, cellImg]);
 
   const handleDrop = async (e) => {
     e.preventDefault(); setDragging(false);
@@ -551,10 +796,28 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
           back={<EvalReportFace scores={ruleScores} />}
           front={(
           <div className="absolute inset-0 border border-outline-variant/50 rounded bg-surface-container-lowest overflow-hidden" style={{ backfaceVisibility: 'hidden' }}>
+            {/* object-contain, never cover: cover cropped the chart's
+                left/right edges whenever its aspect was wider than the
+                cell box (user report 2026-12-25). Whole chart visible,
+                letterboxed — same rule as the detail page. */}
             <img alt="" src={cellImg} decoding="async" loading="lazy"
-              fetchPriority="low" draggable={false} onLoad={() => setImgLoaded(true)}
-              onError={() => setImgLoaded(true)}
-              className={`w-full h-full object-cover transition-opacity duration-300 hover:opacity-100 ${imgLoaded ? 'opacity-90' : 'opacity-0'}`} />
+              fetchPriority="low" draggable={false} onLoad={() => {
+                if (loadedThumbUrls.size > 600) loadedThumbUrls.clear();
+                loadedThumbUrls.add(cellImg);
+                setImgLoaded(true);
+              }}
+              onError={() => {
+                setImgLoaded(true);
+                // A-M1: truncated thumb that sniffed clean — drop
+                // + regenerate from the original, once per URL.
+                if (healedThumbRef.current !== cellImg) {
+                  healedThumbRef.current = cellImg;
+                  healThumbTier(weekId, day.day)
+                    .then((url) => { if (url && url !== cellImg) { setImgLoaded(false); setCellImg(url); } })
+                    .catch(() => {});
+                }
+              }}
+              className={`w-full h-full object-contain transition-opacity duration-300 hover:opacity-100 ${imgLoaded ? 'opacity-90' : 'opacity-0'}`} />
             <OutcomeBadge outcome={day.outcome} />
           </div>
           )} />
@@ -632,15 +895,14 @@ function createEmptyWeek() {
   };
 }
 
-const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWeekContextMenu, search, searchActive = false, gridCols, searchHits, remarksVersion, thumbsVersion, evaluation = false, rowIndex = 0 }) {
+const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWeekContextMenu, searchRef, searchActive = false, gridCols, matchedDaysKey = '', remarksMatch = false, remarksVersion, thumbsVersion, evaluation = false, rowIndex = 0 }) {
   const startRef  = useRef(null);
   const endRef    = useRef(null);
 
-  // Search matches for the non-day cells: remarks column and week label.
-  // Same amber outline as DayCell, so every shown row explains itself.
-  // (The week label is no longer searchable — dates are found with the
-  // GoTo date filter — so there is no labelMatch anymore.)
-  const remarksMatch = searchHits ? searchHits.has(`rem:${trade.id}`) : false;
+  // B-M3: primitive search props (matched weekday names as one
+  // string + remarks flag) — a fresh searchHits Set + search string
+  // per commit used to defeat this memo for every mounted row even
+  // when its hits were unchanged (e.g. a trailing space).
 
   // The front-page cell shows the first 5 lines of the remarks in bold
   // white; recompute when this week's remarks modal closes (its
@@ -756,8 +1018,8 @@ const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWe
           weekStart={weekStart}
           weekEnd={weekEnd}
           remarks={trade.remarks}
-          search={search}
-          matchesSearch={searchHits ? searchHits.has(`day:${trade.id}|${day.day}`) : false}
+          searchRef={searchRef}
+          matchesSearch={matchedDaysKey ? matchedDaysKey.split(',').includes(day.day) : false}
           searchActive={searchActive}
           thumbsVersion={thumbsVersion}
           evaluation={evaluation}
@@ -1399,7 +1661,7 @@ const GroupDayCell = memo(function GroupDayCell({ week, day, onOpen, evaluation 
       data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex} tabIndex={0}
       role="button" aria-label={`${day.day}${day.date ? ` ${fmtGroupDate(day.date)}` : ''}${day.tags?.length ? `, tags ${day.tags.join(', ')}` : ''}. Press Enter to open`}
       onClick={(e) => e.currentTarget.focus()}
-      onDoubleClick={() => onOpen(week, day)}
+      onDoubleClick={() => onOpen(week, day, thumb)}
       className="glass-cell relative border border-[#262626] rounded overflow-hidden aspect-[1916/1000] cursor-pointer bg-black hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] transition-shadow"
       title="Double-click to open"
       style={{ perspective: '900px' }}
@@ -1414,7 +1676,7 @@ const GroupDayCell = memo(function GroupDayCell({ week, day, onOpen, evaluation 
         <div className="absolute inset-0 overflow-hidden" style={{ backfaceVisibility: 'hidden' }}>
           {thumb ? (
             <img alt="" src={thumb} decoding="async" loading="lazy" draggable={false}
-              className="w-full h-full object-cover opacity-90" />
+              className="w-full h-full object-contain opacity-90" />
           ) : (
             <div className="w-full h-full flex items-center justify-center">
               <span className="text-white/60 font-label-md text-[calc(11px*var(--tz,1))] uppercase tracking-wide">No Trade</span>
@@ -1443,14 +1705,18 @@ function CrossYearView({ testid, scrollId, title, subtitle, totalText, emptyText
   // Virtualised (2026-12-22): a 200-week group used to render all
   // 1,000 cells / ~10,660 DOM nodes at once. Rows now mount only
   // near the viewport, in the panel's own scroller (header fixed
-  // above it), keyed by zoom so measured heights never go stale.
+  // above it), keyed by zoom: round 19 probe (B-M1) showed
+  // react-virtuoso has no size-tree invalidation — mounted across a
+  // zoom, unmounted rows keep old-zoom sizes and the total drifts.
+  // Mitigation: zoom steps coalesce into one commit (see zoomStep),
+  // so rapid zooming remounts once, not per 0.1 step.
   //
   // Scroll place (round 8 HIGH3): keyed by the group's ID, not its
   // title — renaming a group used to remount the list at the top and
-  // strand the saved position under the old name. Zoom still
-  // remounts Virtuoso, so the position is restored (scaled by the
-  // zoom ratio) with retries while the fresh list measures itself,
-  // and saving is suppressed during the restore so the remount's
+  // strand the saved position under the old name. Zoom remounts
+  // Virtuoso, so the position is restored (scaled by the zoom
+  // ratio) with retries while the fresh list measures itself, and
+  // saving is suppressed during the restore so the remount's
   // scroll-to-0 can never overwrite the saved place. The same
   // restore runs on group switch and on return from a cell.
   const virtuosoRef = useRef(null);
@@ -1615,7 +1881,7 @@ function CrossYearView({ testid, scrollId, title, subtitle, totalText, emptyText
           overscan={{ main: 200, reverse: 200 }}
           increaseViewportBy={{ top: 200, bottom: 200 }}
           onScroll={(e) => {
-            // Suppressed while restoring (the remount's 0 must not
+            // Suppressed while restoring (a transient 0 must not
             // erase the saved place); otherwise rAF-throttled
             // (round 8 LOW30 — was a sessionStorage write per
             // scroll event).
@@ -1715,7 +1981,7 @@ const AllYearDayCell = memo(function AllYearDayCell({ week, day, onOpen, matches
       data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex} tabIndex={0}
       role="button" aria-label={`${day.day}${day.date ? ` ${fmtGroupDate(day.date)}` : ''}, ${day.hasChart ? 'chart' : 'no chart'}. Press Enter to open`}
       onClick={(e) => e.currentTarget.focus()}
-      onDoubleClick={() => onOpen(week, day)}
+      onDoubleClick={() => onOpen(week, day, thumb)}
       title="Double-click to open"
       className={`glass-cell relative border-r border-[#262626] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
       style={{ perspective: '900px' }}
@@ -1726,7 +1992,7 @@ const AllYearDayCell = memo(function AllYearDayCell({ week, day, onOpen, matches
         <div className={`absolute inset-0 rounded border overflow-hidden ${thumb ? 'border-outline-variant/50 bg-surface-container-lowest' : 'border-outline-variant/50 border-dashed bg-surface-container-lowest flex flex-col items-center justify-center gap-[calc(2px*var(--tz))]'}`} style={{ backfaceVisibility: 'hidden' }}>
           {thumb ? (
             <img alt="" src={thumb} decoding="async" loading="lazy" draggable={false}
-              className="w-full h-full object-cover opacity-90 hover:opacity-100 transition-opacity" />
+              className="w-full h-full object-contain opacity-90 hover:opacity-100 transition-opacity" />
           ) : (
             <span className="text-on-surface-variant/70 font-label-md text-[calc(9px*var(--tz))] uppercase tracking-wide text-center px-[calc(4px*var(--tz))]">No Trade</span>
           )}
@@ -1740,8 +2006,10 @@ const AllYearDayCell = memo(function AllYearDayCell({ week, day, onOpen, matches
   && a.searchActive === b.searchActive
   && a.day.hasChart === b.day.hasChart);
 
-const AllYearRow = memo(function AllYearRow({ week, gridCols, parsedQuery, onOpen, onOpenRemarks, evaluation = false, rowIndex = 0 }) {
-  const remarksMatch = parsedQuery ? remarksMatchQuery(parsedQuery, week.remarks) : false;
+// Round 19 (B-M4): matched flags arrive precomputed from the
+// parent's single stack-search pass — the row used to re-run
+// dayOutlineMatchesQuery + tag lowercasing per day on every render.
+const AllYearRow = memo(function AllYearRow({ week, gridCols, matchedDays = null, remarksMatch = false, onOpen, onOpenRemarks, evaluation = false, rowIndex = 0 }) {
   return (
     <div
       className="grid hover:bg-surface-container-high transition-colors group w-full"
@@ -1769,8 +2037,8 @@ const AllYearRow = memo(function AllYearRow({ week, gridCols, parsedQuery, onOpe
           week={week}
           day={day}
           onOpen={onOpen}
-          matchesSearch={parsedQuery ? dayOutlineMatchesQuery(parsedQuery, { tags: day.tags.map((t) => String(t).toLowerCase()), notes: day.notes }) : false}
-          searchActive={!!parsedQuery}
+          matchesSearch={matchedDays ? matchedDays.has(day.day) : false}
+          searchActive={matchedDays !== null}
           evaluation={evaluation}
         />
       ))}
@@ -2076,109 +2344,17 @@ export default function WeeklyJournal() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Debounced search input (perf step 11): the input updates instantly
-  // (the draft is local state), but the URL query — which drives the
-  // searchHits index + row filtering — is written 100ms after the user
-  // stops typing, so a fast typist doesn't pay a full index rebuild +
-  // re-render per keystroke. The results are identical, just ~100ms
-  // later. The × button clears immediately (no debounce on a clear),
-  // and the draft follows the URL when it changes elsewhere (back /
-  // forward navigation, dataset switch) — a switch cancels any pending
-  // commit via clearSearch, so it can no longer land after the switch
-  // and re-apply the old search to the new dataset (bug 9).
-  const [searchDraft, setSearchDraft] = useState(search);
-  const searchTimerRef = useRef(null);
-  const handleSearchChange = useCallback((val) => {
-    setSearchDraft(val);
-    if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
-    searchTimerRef.current = setTimeout(() => {
-      searchTimerRef.current = null;
-      setSearch(val);
-    }, 100);
-  }, [setSearch]);
+  // B-M3: draft + autocomplete live in SearchBox; the parent keeps
+  // only the committed query, a draft mirror ref (save-as-group) and
+  // a stable search ref DayCell reads at click time (memo-safe).
+  const searchDraftRef = useRef(search);
+  const searchBoxRef = useRef(null);
+  const searchRef = useRef(search);
+  searchRef.current = search;
   const clearSearch = useCallback(() => {
-    if (searchTimerRef.current) {
-      clearTimeout(searchTimerRef.current);
-      searchTimerRef.current = null;
-    }
-    setSearchDraft('');
-    setSearch('');
+    if (searchBoxRef.current) searchBoxRef.current.clear();
+    else { searchDraftRef.current = ''; setSearch(''); }
   }, [setSearch]);
-  useEffect(() => {
-    if (searchTimerRef.current) return;
-    setSearchDraft(search);
-  }, [search]);
-  useEffect(() => () => {
-    if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
-  }, []);
-
-  /* ── Search autocomplete (2026-12-20) ──
-     Typing shows existing tags (all years of the index) matching the
-     current phrase; 'tag=' is offered while typing t/ta/tag. Picking
-     inserts the plain tag and a space, so the next phrase starts a
-     fresh list. Same after a typed space / + / , / (. */
-  const searchInputRef = useRef(null);
-  const [acTags, setAcTags] = useState([]);
-  const [acOpen, setAcOpen] = useState(false);
-  const [acIndex, setAcIndex] = useState(0);
-  const [acToken, setAcToken] = useState(null); // { start, end, items }
-  const acLoad = useCallback(() => {
-    collectIndexTags().then(setAcTags).catch(() => {});
-  }, []);
-  const acCompute = useCallback((value, cursor, tags) => {
-    const before = value.slice(0, cursor);
-    const m = before.match(/[^\s+,()]*$/);
-    const token = m ? m[0] : '';
-    const start = cursor - token.length;
-    if (!token) { setAcOpen(false); setAcToken(null); return; }
-    const lower = token.toLowerCase();
-    let items = [];
-    let tokenStart = start;
-    if (lower.startsWith('tag=')) {
-      const prefix = lower.slice(4);
-      tokenStart = start + 4; // picking replaces only the tag part
-      items = tags.filter((x) => x.name.startsWith(prefix));
-    } else if (lower.includes('=')) {
-      setAcOpen(false); setAcToken(null); return; // rem= etc: not tags
-    } else {
-      if ('tag='.startsWith(lower)) items.push({ name: 'tag=', count: null });
-      items = items.concat(tags.filter((x) => x.name.startsWith(lower)));
-    }
-    items = items.slice(0, 8);
-    if (items.length === 0) { setAcOpen(false); setAcToken(null); return; }
-    setAcToken({ start: tokenStart, end: cursor, items });
-    setAcIndex(0);
-    setAcOpen(true);
-  }, []);
-  useEffect(() => {
-    const el = searchInputRef.current;
-    if (el && document.activeElement === el && searchDraft) {
-      acCompute(searchDraft, el.selectionStart ?? searchDraft.length, acTags);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [acTags]);
-  const acPick = useCallback((item) => {
-    if (!acToken) return;
-    const insert = item.name === 'tag=' ? 'tag=' : `${item.name} `;
-    const next = searchDraft.slice(0, acToken.start) + insert + searchDraft.slice(acToken.end);
-    handleSearchChange(next);
-    if (item.name === 'tag=') {
-      const items = acTags.slice(0, 8);
-      if (items.length) { setAcToken({ start: acToken.start + 4, end: acToken.start + 4, items }); setAcIndex(0); setAcOpen(true); }
-      else { setAcOpen(false); setAcToken(null); }
-    } else { setAcOpen(false); setAcToken(null); }
-    requestAnimationFrame(() => {
-      const el = searchInputRef.current;
-      if (el) { el.focus(); const pos = acToken.start + insert.length; el.setSelectionRange(pos, pos); }
-    });
-  }, [acToken, searchDraft, handleSearchChange, acTags]);
-  const acKeyDown = useCallback((e) => {
-    if (!acOpen || !acToken) return;
-    if (e.key === 'ArrowDown') { e.preventDefault(); setAcIndex((i) => (i + 1) % acToken.items.length); }
-    else if (e.key === 'ArrowUp') { e.preventDefault(); setAcIndex((i) => (i - 1 + acToken.items.length) % acToken.items.length); }
-    else if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); acPick(acToken.items[acIndex]); }
-    else if (e.key === 'Escape') { e.preventDefault(); setAcOpen(false); }
-  }, [acOpen, acToken, acIndex, acPick]);
   const [remarksModal, setRemarksModal] = useState(null);  // trade object | null
   // Per-week versions (perf step 10): bumped for ONE week when its
   // remarks modal closes, so only that memoised WeekRow re-reads the
@@ -2231,7 +2407,6 @@ export default function WeeklyJournal() {
     anchorRef: null, menuRef: weekCtxMenuRef,
   });
   const groupsMenuRect = useAnchorRect(groupsOpen, groupsAnchorRef);
-  const acMenuRect = useAnchorRect(acOpen && !!acToken, searchInputRef);
   // Selected group persists in sessionStorage (like All/Evaluation):
   // entering a cell and coming back remounts the journal, and the
   // group must stay selected until the user changes it (reported
@@ -2244,12 +2419,18 @@ export default function WeeklyJournal() {
     if (activeGroupId) sessionStorage.setItem('sb_active_group', activeGroupId);
     else sessionStorage.removeItem('sb_active_group');
   }, [activeGroupId]);
-  const [groupMatches, setGroupMatches] = useState(null); // null = not scanned yet
+  // Round 19 (B-M2): seed from the module scan cache so returning
+  // from a cell paints matches immediately (no Loading flash/rescan)
+  // when nothing changed while away.
+  const [groupMatches, setGroupMatches] = useState(() => {
+    const g = getGroups().find((x) => x.id === activeGroupId);
+    return g ? (peekUiScan(`group|${g.id}|${g.query}`) ?? null) : null;
+  });
   // Which group groupMatches belongs to (round 8 LOW31): switching
   // groups used to show the previous group's matches under the new
   // title until the rescan landed. Render only matches owned by
   // the active group; anything else is "Loading matches…".
-  const [groupMatchesForId, setGroupMatchesForId] = useState(null);
+  const [groupMatchesForId, setGroupMatchesForId] = useState(() => (groupMatches ? activeGroupId : null));
   const [groupCounts, setGroupCounts] = useState({});
   const [showNewGroup, setShowNewGroup] = useState(false);
   const [newGroupName, setNewGroupName] = useState('');
@@ -2267,7 +2448,9 @@ export default function WeeklyJournal() {
   useEffect(() => {
     sessionStorage.setItem('sb_all_years', allYears ? '1' : '0');
   }, [allYears]);
-  const [allYearsStack, setAllYearsStack] = useState(null); // null = not scanned yet
+  const [allYearsStack, setAllYearsStack] = useState(
+    () => peekUiScan(`stack|${getCurrentDataset().index}`) ?? null,
+  ); // null = not scanned yet (round 19: cache-seeded on return)
   const [stackRefresh, setStackRefresh] = useState(0);
 
   const [dateFilter, setDateFilter] = useState(() => {
@@ -2288,6 +2471,8 @@ export default function WeeklyJournal() {
     return !isNaN(parsed) && parsed >= 0.5 && parsed <= 3.0 ? parsed : 1.0;
   });
 
+  const tableZoomRef = useRef(tableZoom);
+  tableZoomRef.current = tableZoom;
   const gridBottomRef = useRef(null);
   const virtuosoRef = useRef(null);
 
@@ -2309,13 +2494,12 @@ export default function WeeklyJournal() {
   const isFirstVirtuosoMount = useRef(true);
   useEffect(() => { isFirstVirtuosoMount.current = false; });
 
-  // Preserve the scroll position across the Virtuoso remount that a zoom
-  // change triggers (key={tableZoom}): unmounting the list briefly
+  // Preserve the scroll position across the Virtuoso remount that a
+  // committed zoom change triggers: unmounting the list briefly
   // empties the container, so the browser clamps scrollTop to 0. The
-  // saved position (captured in zoomIn/zoomOut before the change) is
-  // scaled by the zoom ratio so the same rows stay in view.
-  // useLayoutEffect runs before paint, so there is no flash of the top
-  // of the list.
+  // saved position (captured before the commit) is scaled by the
+  // zoom ratio so the same rows stay in view. useLayoutEffect runs
+  // before paint, so there is no flash of the top of the list.
   const prevZoomRef = useRef(tableZoom);
   useLayoutEffect(() => {
     if (prevZoomRef.current === tableZoom) return;
@@ -2327,10 +2511,10 @@ export default function WeeklyJournal() {
     if (!container || (savedTop <= 0 && savedLeft <= 0)) return;
     const targetTop = savedTop * ratio;
     const targetLeft = savedLeft * ratio;
-    // The fresh Virtuoso instance measures its rows over the next few
-    // frames; until its total height can hold the target, the browser
-    // clamps the assignment. Retry until it sticks (or 10 frames pass,
-    // or another zoom change supersedes this one).
+    // Rows re-measure over the next few frames; until the total
+    // height can hold the target, the browser clamps the assignment.
+    // Retry until it sticks (or 10 frames pass, or another zoom
+    // change supersedes this one).
     let attempts = 0;
     const restore = () => {
       const el = scrollContainerRef.current;
@@ -2463,7 +2647,9 @@ export default function WeeklyJournal() {
     const group = groups.find((g) => g.id === activeGroupId);
     if (!group) { setGroupMatches(null); setGroupMatchesForId(null); return; }
     let cancelled = false;
-    scanGroupMatches(parseSearchQuery(group.query))
+    // Round 19 (B-M2): module-cached by data version — return from a
+    // cell reuses the same result object, no rescan/clone.
+    cachedUiScan(`group|${group.id}|${group.query}`, () => scanGroupMatches(parseSearchQuery(group.query)))
       .then((m) => { if (!cancelled) { setGroupMatches(m); setGroupMatchesForId(activeGroupId); } })
       .catch((e) => { console.warn('Group scan failed:', e); if (!cancelled) { setGroupMatches([]); setGroupMatchesForId(activeGroupId); } });
     return () => { cancelled = true; };
@@ -2484,7 +2670,7 @@ export default function WeeklyJournal() {
     let cancelled = false;
     flushAllWeekDocs()
       .catch(() => {})
-      .then(() => scanIndexStack(currentDataset.index))
+      .then(() => cachedUiScan(`stack|${currentDataset.index}`, () => scanIndexStack(currentDataset.index)))
       .then((m) => { if (!cancelled) setAllYearsStack(m); })
       .catch((e) => { console.warn('All-years scan failed:', e); if (!cancelled) setAllYearsStack([]); });
     return () => { cancelled = true; };
@@ -2529,9 +2715,9 @@ export default function WeeklyJournal() {
   }, [renamingGroupId, renameDraft, refreshGroups]);
   // Open a group cell: the detail page only knows the current dataset,
   // so switch first when the cell lives in another year, then navigate
-  // the way DayCell does (full-res image preloaded).
+  // the way DayCell does (thumbnail placeholder, no full preload).
   const groupNavEpochRef = useRef(0);
-  const openGroupCell = useCallback(async (week, dayEntry) => {
+  const openGroupCell = useCallback(async (week, dayEntry, thumb = null) => {
     const epoch = ++groupNavEpochRef.current;
     const container = document.querySelector('[data-testid="main-scroll-container"]');
     if (container) {
@@ -2545,9 +2731,11 @@ export default function WeeklyJournal() {
       // current dataset is no longer the cell's, navigating would open
       // the detail page in the wrong dataset ("Trade not found") — bail.
       if (getCurrentDataset().id !== week.datasetId) return;
+      if (epoch !== groupNavEpochRef.current) return; // a newer click wins
     }
-    const fullImg = await getStoredImgAsync(week.weekId, dayEntry.day).catch(() => null);
-    if (epoch !== groupNavEpochRef.current) return; // a newer click wins
+    // Round 19 (B-H2): no full-original await — navigate with the
+    // cell's thumbnail as placeholder; medium upgrades inline, the
+    // original loads only for fullscreen.
     sessionStorage.setItem('sb_last_week_id', week.weekId);
     sessionStorage.setItem('sb_last_day', dayEntry.day);
     const [weekStart = '', weekEnd = ''] = (week.label || '').split(' – ');
@@ -2558,11 +2746,10 @@ export default function WeeklyJournal() {
         weekEnd,
         remarks: '',
         search,
-        day: { day: dayEntry.day, img: fullImg || getStoredImg(week.weekId, dayEntry.day) || null },
+        day: { day: dayEntry.day, img: thumb },
       },
     });
   }, [currentDataset.id, handleSwitchDataset, navigate, search]);
-
   // Multi-frame restoration to ensure Virtuoso and layout dimensions have settled
   useEffect(() => {
     if (!scrollParent) return;
@@ -2654,7 +2841,9 @@ export default function WeeklyJournal() {
       }
       // View rendered and position applied, cell simply not in the
       // current filter — stop once loading placeholders are gone.
-      const stillLoading = container.textContent?.includes('Loading matches…') || container.textContent?.includes('Loading all years…');
+      // Round 19 (B-M2): probe the status node, not a textContent
+      // walk of the whole grid every frame.
+      const stillLoading = !!container.querySelector('[data-testid="group-view"] [role="status"], [data-testid="all-years-view"] [role="status"]');
       if (restored && targetWeekId && !stillLoading && attempts >= 30) {
         finishRestore();
         return;
@@ -2669,10 +2858,30 @@ export default function WeeklyJournal() {
       }
     };
 
+    // Round 19 (B-M2): the user grabbing the scroll during restore
+    // wins immediately — the loop used to yank them back for up to
+    // ~0.5s (CrossYearView already cancelled; the main grid did not).
+    const cancelOnInput = (e) => {
+      if (e.type === 'keydown'
+        && !['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(e.key)) return;
+      if (epoch !== restoreEpochRef.current) return;
+      restoreEpochRef.current++;
+      if (animationFrameId) cancelAnimationFrame(animationFrameId);
+      finishRestore();
+    };
+    scrollParent.addEventListener('wheel', cancelOnInput, { passive: true });
+    scrollParent.addEventListener('touchstart', cancelOnInput, { passive: true });
+    scrollParent.addEventListener('pointerdown', cancelOnInput);
+    window.addEventListener('keydown', cancelOnInput);
+
     animationFrameId = requestAnimationFrame(tryRestore);
 
     return () => {
       if (animationFrameId) cancelAnimationFrame(animationFrameId);
+      scrollParent.removeEventListener('wheel', cancelOnInput);
+      scrollParent.removeEventListener('touchstart', cancelOnInput);
+      scrollParent.removeEventListener('pointerdown', cancelOnInput);
+      window.removeEventListener('keydown', cancelOnInput);
     };
   }, [scrollParent, targetWeekId, targetDay]);
 
@@ -2726,19 +2935,51 @@ export default function WeeklyJournal() {
     });
   }, []);
 
-  // Scroll position captured BEFORE a zoom change: the zoom remounts
-  // Virtuoso (key={tableZoom}), the list briefly unmounts, and the
-  // browser clamps scrollTop to 0 — which also overwrites
-  // scrollPos.current via handleScroll. So the pre-zoom position must be
-  // saved here, at the moment the user asks to zoom.
+  // Scroll position captured BEFORE a zoom change: resizing rows
+  // can clamp scrollTop (zoom-out shrinks the total), which would
+  // overwrite scrollPos.current via handleScroll. So the pre-zoom
+  // position must be saved here, at the moment the user zooms.
   const zoomScrollTopRef = useRef(0);
   const zoomScrollLeftRef = useRef(0);
   const captureZoomScroll = useCallback(() => {
     zoomScrollTopRef.current = scrollContainerRef.current?.scrollTop ?? 0;
     zoomScrollLeftRef.current = scrollContainerRef.current?.scrollLeft ?? 0;
   }, []);
-  const zoomIn  = useCallback(() => { captureZoomScroll(); setTableZoom(z => Math.min(3.0, parseFloat((z + 0.1).toFixed(1)))); }, [captureZoomScroll]);
-  const zoomOut = useCallback(() => { captureZoomScroll(); setTableZoom(z => Math.max(0.5, parseFloat((z - 0.1).toFixed(1)))); }, [captureZoomScroll]);
+  // Round 19 (B-M1 mitigation): a committed zoom remounts Virtuoso
+  // (probe above — no size-tree invalidation exists), so rapid
+  // steps coalesce: the label shows the pending zoom immediately,
+  // the layout commits once, 100ms after the last step. Five quick
+  // clicks = one remount, not five. Ctrl+wheel already coalesces
+  // its own ticks and commits immediately via zoomStep(dir, true).
+  const [pendingZoom, setPendingZoom] = useState(null);
+  const pendingZoomRef = useRef(null);
+  const zoomTimerRef = useRef(null);
+  const displayZoom = pendingZoom ?? tableZoom;
+  const zoomStep = useCallback((dir, immediate = false) => {
+    captureZoomScroll();
+    const base = pendingZoomRef.current ?? tableZoomRef.current;
+    const next = Math.max(0.5, Math.min(3.0, parseFloat((base + dir * 0.1).toFixed(1))));
+    if (immediate) {
+      if (zoomTimerRef.current) { clearTimeout(zoomTimerRef.current); zoomTimerRef.current = null; }
+      pendingZoomRef.current = null;
+      setPendingZoom(null);
+      setTableZoom(next);
+      return;
+    }
+    pendingZoomRef.current = next;
+    setPendingZoom(next);
+    if (zoomTimerRef.current) clearTimeout(zoomTimerRef.current);
+    zoomTimerRef.current = setTimeout(() => {
+      zoomTimerRef.current = null;
+      const target = pendingZoomRef.current;
+      pendingZoomRef.current = null;
+      setPendingZoom(null);
+      if (target !== null) setTableZoom(target);
+    }, 100);
+  }, [captureZoomScroll]);
+  const zoomIn = useCallback(() => zoomStep(1), [zoomStep]);
+  const zoomOut = useCallback(() => zoomStep(-1), [zoomStep]);
+  useEffect(() => () => { if (zoomTimerRef.current) clearTimeout(zoomTimerRef.current); }, []);
 
   /* ── Add new row ── */
   const addRow = useCallback(async () => {
@@ -2952,9 +3193,8 @@ export default function WeeklyJournal() {
   /* ── Ctrl+Wheel to Zoom ── */
   useEffect(() => {
     // Scan fix #6: a Ctrl+wheel flick fires many wheel events (one per
-    // tick), and every tick used to change tableZoom — which remounts
-    // the whole virtualised list (key={tableZoom}) and re-runs the zoom
-    // scroll-restore. Coalesce into at most one 0.1 step per 120ms,
+    // tick), and every tick used to change tableZoom and re-run the
+    // zoom scroll-restore. Coalesce into at most one 0.1 step per 120ms,
     // accumulating the direction of the ticks in between.
     let lastStepAt = 0;
     let pendingDir = 0;
@@ -2964,8 +3204,8 @@ export default function WeeklyJournal() {
       lastStepAt = performance.now();
       const dir = pendingDir;
       pendingDir = 0;
-      if (dir > 0) zoomOut();
-      else if (dir < 0) zoomIn();
+      if (dir > 0) zoomStep(-1, true);
+      else if (dir < 0) zoomStep(1, true);
     };
     const handleWheel = (e) => {
       if (e.ctrlKey) {
@@ -2986,7 +3226,7 @@ export default function WeeklyJournal() {
       window.removeEventListener('wheel', handleWheel);
       if (timer) clearTimeout(timer);
     };
-  }, [zoomIn, zoomOut, showSettings, remarksModal, showGoTo, showAddDataset, showNewEvent, showNewGroup]);
+  }, [zoomStep, showSettings, remarksModal, showGoTo, showAddDataset, showNewEvent, showNewGroup]);
 
   /* ── Search filter & Date filter (Memoized for high performance) ── */
   // Lowercased search index (round-2 improvement 2): built once per data
@@ -3003,105 +3243,97 @@ export default function WeeklyJournal() {
   // query is empty or has no terms — then search filters nothing.
   const parsedQuery = useMemo(() => parseSearchQuery(search), [search]);
 
-  const filtered = useMemo(() => {
-    return allTrades.filter((t, i) => {
-      // 1. Date Filter Logic
+  // Round 20 (B-M3): ONE pass over weeks x days computes the shown
+  // rows, each week's matched days + remarks flag (primitive props
+  // for WeekRow memo), and the header matched-day count. This was
+  // three full passes (filtered / searchHits / matchedDayCount),
+  // each re-evaluating the parsed query over every day.
+  const journalSearch = useMemo(() => {
+    const matchedByWeek = new Map();
+    const remarksByWeek = new Map();
+    const filtered = [];
+    let count = 0;
+    const active = !!(search.trim() && parsedQuery && searchIndex);
+    for (let i = 0; i < allTrades.length; i++) {
+      const t = allTrades[i];
       if (dateFilter) {
-        let passesDateFilter = false;
-        const cellDates = t.days
-          .map(d => getTradeDate(t.id, d.day))
-          .filter(d => d !== '');
-
-        if (cellDates.length > 0) {
-          if (dateFilter.type === 'date') {
-            if (cellDates.some(d => d >= dateFilter.date)) passesDateFilter = true;
-          } else if (dateFilter.type === 'range') {
-            if (cellDates.some(d => d >= dateFilter.from && d <= dateFilter.to)) passesDateFilter = true;
-          }
-        }
-        if (!passesDateFilter) return false;
+        const cellDates = t.days.map((d) => getTradeDate(t.id, d.day)).filter((d) => d !== '');
+        const passes = cellDates.length > 0 && (dateFilter.type === 'date'
+          ? cellDates.some((d) => d >= dateFilter.date)
+          : cellDates.some((d) => d >= dateFilter.from && d <= dateFilter.to));
+        if (!passes) continue;
       }
-
-      // 2. Search Logic — the parsed query is evaluated per day against
-      // the lowercased index (tags exact, notes/remarks substrings), so
-      // search stays fully case-insensitive. A week is shown when any of
-      // its days matches the whole query; a 'rem=' term reads the week's
-      // remarks and is true for every day of a matching week.
-      if (!search.trim() || !parsedQuery) return true;
+      if (!active) { filtered.push(t); continue; }
       const e = searchIndex[i];
-      return t.days.some((d) => {
-        const de = e.days[d.day];
-        return dayMatchesQuery(parsedQuery, { tags: de.tags, notes: de.notes, remarks: e.remarks });
-      });
-    });
-  }, [allTrades, dateFilter, search, searchIndex, parsedQuery]);
-
-  // Search index: the precomputed lowercase index (round-2 improvement
-  // 2), so the highlights cost the same cheap scan as the row filter
-  // instead of a second full pass over the raw data. A day cell is
-  // outlined only when it matches the query's day-level terms (a rem-only
-  // query outlines the remarks cell, not the day cells); the remarks
-  // cell is outlined when a rem= term matches the week's remarks. Week
-  // labels are no longer searched — dates are found with GoTo — so no
-  // 'lbl:' hits are produced anymore.
-  const searchHits = useMemo(() => {
-    const hits = new Set();
-    if (!search.trim() || !searchIndex || !parsedQuery) return hits;
-    for (const e of searchIndex) {
-      if (remarksMatchQuery(parsedQuery, e.remarks)) hits.add(`rem:${e.id}`);
+      if (!e) continue;
+      const matched = [];
+      let anyFull = false;
       for (const [dayName, de] of Object.entries(e.days)) {
-        if (dayOutlineMatchesQuery(parsedQuery, { tags: de.tags, notes: de.notes })) hits.add(`day:${e.id}|${dayName}`);
+        const entry = { tags: de.tags, notes: de.notes, remarks: e.remarks };
+        if (dayMatchesQuery(parsedQuery, entry)) anyFull = true;
+        if (dayOutlineMatchesQuery(parsedQuery, entry)) matched.push(dayName);
       }
+      if (!anyFull) continue;
+      filtered.push(t);
+      if (matched.length) matchedByWeek.set(t.id, matched.join(','));
+      const rem = remarksMatchQuery(parsedQuery, e.remarks);
+      if (rem) remarksByWeek.set(t.id, true);
+      count += matched.length > 0 ? matched.length : (rem ? 1 : 0);
     }
-    return hits;
-  }, [search, searchIndex, parsedQuery]);
+    return { filtered, matchedByWeek, remarksByWeek, count };
+  }, [allTrades, dateFilter, search, searchIndex, parsedQuery]);
+  const filtered = journalSearch.filtered;
 
   // All-years stack filtered by the search, exactly like the
   // single-year grid: a week row shows when any of its days matches
-  // the whole query (rem= reads the week's remarks).
-  const filteredStack = useMemo(() => {
-    if (!allYearsStack) return null;
-    if (!search.trim() || !parsedQuery) return allYearsStack;
-    return allYearsStack.filter((w) => w.days.some((d) => dayMatchesQuery(parsedQuery, {
-      tags: d.tags.map((t) => String(t).toLowerCase()), notes: d.notes, remarks: w.remarks,
-    })));
-  }, [allYearsStack, search, parsedQuery]);
-
-  // Header matched count in DAYS (MED11 — was weeks here, days in
-  // groups), over the rows actually shown: a day counts when it
-  // matches the whole query, rem= included, same as groups.
-  const matchedDayCount = useMemo(() => {
-    // Round 12 semantics, same as groups: day-outline matches, plus
-    // one per week matched only by a rem= branch (gap row).
-    if (!search.trim() || !parsedQuery) return 0;
-    if (allYears) {
-      let n = 0;
-      for (const w of filteredStack ?? []) {
-        let days = 0;
-        for (const d of w.days) {
-          if (dayOutlineMatchesQuery(parsedQuery, {
-            tags: d.tags.map((t) => String(t).toLowerCase()), notes: d.notes, remarks: w.remarks,
-          })) days++;
-        }
-        n += days > 0 ? days : (remarksMatchQuery(parsedQuery, w.remarks) ? 1 : 0);
-      }
-      return n;
+  // the whole query (rem= reads the week's remarks). Round 19
+  // (B-M4): ONE pass also precomputes each shown week's matched
+  // days, remarks flag and the header count — rows and the count
+  // used to each re-run the matching (with tag lowercasing) on
+  // every render/commit.
+  const stackSearch = useMemo(() => {
+    if (!allYearsStack) return { weeks: null, matchedByWeek: null, remarksByWeek: null, count: 0 };
+    if (!search.trim() || !parsedQuery) {
+      return { weeks: allYearsStack, matchedByWeek: null, remarksByWeek: null, count: 0 };
     }
-    if (!searchIndex) return 0;
-    const shown = new Set(filtered);
-    let n = 0;
-    allTrades.forEach((t, i) => {
-      if (!shown.has(t)) return;
-      const e = searchIndex[i];
-      if (!e) return;
-      let days = 0;
-      for (const de of Object.values(e.days)) {
-        if (dayOutlineMatchesQuery(parsedQuery, { tags: de.tags, notes: de.notes, remarks: e.remarks })) days++;
+    const weeks = [];
+    const matchedByWeek = new Map();
+    const remarksByWeek = new Map();
+    let count = 0;
+    for (const w of allYearsStack) {
+      const key = `${w.datasetId}|${w.weekId}`;
+      const matched = new Set();
+      let anyFull = false;
+      for (const d of w.days) {
+        const entry = {
+          tags: d.tags.map((t) => String(t).toLowerCase()), notes: d.notes, remarks: w.remarks,
+        };
+        if (dayMatchesQuery(parsedQuery, entry)) anyFull = true;
+        if (dayOutlineMatchesQuery(parsedQuery, entry)) matched.add(d.day);
       }
-      n += days > 0 ? days : (remarksMatchQuery(parsedQuery, e.remarks) ? 1 : 0);
-    });
-    return n;
-  }, [search, parsedQuery, allYears, filteredStack, searchIndex, filtered, allTrades]);
+      if (!anyFull) continue;
+      weeks.push(w);
+      matchedByWeek.set(key, matched);
+      const rem = remarksMatchQuery(parsedQuery, w.remarks);
+      remarksByWeek.set(key, rem);
+      count += matched.size > 0 ? matched.size : (rem ? 1 : 0);
+    }
+    return { weeks, matchedByWeek, remarksByWeek, count };
+  }, [allYearsStack, search, parsedQuery]);
+  const filteredStack = stackSearch.weeks;
+
+  // Header matched count in DAYS (MED11), from the one pass above
+  // (all-years: the stack pass). Day-outline matches, plus one per
+  // week matched only by a rem= branch (gap row).
+  const matchedDayCount = allYears ? stackSearch.count : journalSearch.count;
+
+  // Round 19 (B-M4): group header count memoised — it was computed
+  // inline in JSX (parse + O(weeks x days) with tag lowercasing) on
+  // EVERY root render (zoom, thumb batches, menu hover...).
+  const groupMatchedCount = useMemo(
+    () => (activeGroup ? countGroupMatchedDays(visibleGroupMatches, parseSearchQuery(activeGroup.query)) : 0),
+    [visibleGroupMatches, activeGroup],
+  );
 
   // Remarks click in the stack: switch to that week’s year first (the
   // modal edits the current dataset), then open. The stack rescans on
@@ -3190,48 +3422,7 @@ export default function WeeklyJournal() {
               <span className="font-headline-lg text-headline-lg font-bold text-primary shrink-0 max-[1150px]:hidden">Snowball</span>
 
               {/* Inline search bar — matte black with bold white text, like the header buttons */}
-              <div className="relative flex items-center w-full max-w-sm min-w-[150px]">
-                <span aria-hidden="true" className="material-symbols-outlined absolute left-3 text-white text-[18px] pointer-events-none">search</span>
-                <input
-                  ref={searchInputRef}
-                  type="text"
-                  role="combobox" aria-label="Search journal" aria-expanded={acOpen && !!acToken}
-                  aria-controls="search-autocomplete-listbox"
-                  aria-activedescendant={acOpen && acToken ? `ac-option-${acIndex}` : undefined}
-                  aria-autocomplete="list"
-                  data-testid="search-input"
-                  value={searchDraft}
-                  disabled={!!activeGroup}
-                  title={activeGroup ? 'Search does not apply inside a saved group' : undefined}
-                  onFocus={() => { acLoad(); }}
-                  onBlur={() => setTimeout(() => setAcOpen(false), 120)}
-                  onKeyDown={acKeyDown}
-                  onChange={(e) => { handleSearchChange(e.target.value); acCompute(e.target.value, e.target.selectionStart ?? e.target.value.length, acTags); }}
-                  className="w-full bg-black rounded-full border border-black py-1.5 pl-9 pr-8 text-white font-bold placeholder:text-white/50 focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent font-body-md text-body-md text-[13px] disabled:opacity-40"
-                  placeholder="Search… tag=(gapup+loss) + loss"
-                />
-                {searchDraft && (
-                  <button onClick={clearSearch} aria-label="Clear search"
-                    className="absolute right-2 text-white hover:text-primary transition-colors">
-                    <span aria-hidden="true" className="material-symbols-outlined text-[16px]">close</span>
-                  </button>
-                )}
-                {acOpen && acToken && acMenuRect && createPortal(
-                  <div id="search-autocomplete-listbox" role="listbox" aria-label="Tag suggestions" data-testid="search-autocomplete" style={{ position: 'fixed', left: acMenuRect.left, top: acMenuRect.bottom + 6, width: acMenuRect.width }} className="z-50 rounded-lg border border-[#262626] bg-black shadow-2xl py-1 overflow-hidden">
-                    {acToken.items.map((item, i) => (
-                      <button
-                        key={item.name} id={`ac-option-${i}`} role="option" aria-selected={i === acIndex} tabIndex={-1}
-                        data-testid={`ac-item-${item.name}`}
-                        onMouseDown={(e) => { e.preventDefault(); acPick(item); }}
-                        onMouseEnter={() => setAcIndex(i)}
-                        className={`flex w-full items-center justify-between px-3 py-1.5 text-left text-[13px] font-bold transition-colors ${i === acIndex ? 'bg-[#2f2f2f] text-white' : 'text-white/80'}`}
-                      >
-                        <span>{item.name}</span>
-                        {item.count !== null && <span className="text-[11px] text-white/60 tabular-nums">{item.count}</span>}
-                      </button>
-                    ))}
-                  </div>, document.body)}
-              </div>
+              <SearchBox ref={searchBoxRef} committed={search} onCommit={setSearch} disabled={!!activeGroup} draftRef={searchDraftRef} />
               {search && !eventMode && !activeGroup && (
                 <span aria-live="polite" data-testid="search-matched-count" className="text-[11px] font-label-sm text-on-surface-variant shrink-0 whitespace-nowrap">
                   {matchedDayCount} matched
@@ -3393,10 +3584,10 @@ export default function WeeklyJournal() {
                       </div>
                     ))}
                     <div className="mx-2 my-1 h-px bg-[#262626]" />
-                    {searchDraft.trim() && (
+                    {searchDraftRef.current.trim() && (
                       <button
                         data-menu-item data-testid="groups-save-search"
-                        onClick={() => { setNewGroupQuery(searchDraft.trim()); setShowNewGroup(true); }}
+                        onClick={() => { setNewGroupQuery(searchDraftRef.current.trim()); setShowNewGroup(true); }}
                         className="flex w-full items-center px-3 py-2 text-left text-[13px] font-bold text-white hover:bg-[#2f2f2f] transition-colors"
                       >
                         Save current search as group
@@ -3404,7 +3595,7 @@ export default function WeeklyJournal() {
                     )}
                     <button
                       data-menu-item data-testid="groups-new"
-                      onClick={() => { setNewGroupQuery(searchDraft.trim()); setShowNewGroup(true); }}
+                      onClick={() => { setNewGroupQuery(searchDraftRef.current.trim()); setShowNewGroup(true); }}
                       className="flex w-full items-center px-3 py-2 text-left text-[13px] font-bold text-white hover:bg-[#2f2f2f] transition-colors"
                     >
                       + New group
@@ -3477,24 +3668,24 @@ export default function WeeklyJournal() {
                 <button
                   onClick={zoomOut}
                   data-testid="zoom-out-btn"
-                  aria-label={`Zoom out, currently ${Math.round(tableZoom * 100)} percent`}
-                  disabled={tableZoom <= 0.5}
+                  aria-label={`Zoom out, currently ${Math.round(displayZoom * 100)} percent`}
+                  disabled={displayZoom <= 0.5}
                   className="w-8 h-8 flex items-center justify-center rounded text-white font-bold leading-none hover:bg-surface-bright transition-colors disabled:opacity-30 disabled:cursor-not-allowed select-none"
-                  title={`Zoom out (${Math.round(tableZoom * 100)}%)`}
+                  title={`Zoom out (${Math.round(displayZoom * 100)}%)`}
                   style={{ fontSize: '22px', fontWeight: 900 }}
                 >
                   −
                 </button>
                 <span aria-hidden="true" className="text-[11px] font-bold text-white w-9 text-center select-none tabular-nums">
-                  {Math.round(tableZoom * 100)}%
+                  {Math.round(displayZoom * 100)}%
                 </span>
                 <button
                   onClick={zoomIn}
                   data-testid="zoom-in-btn"
-                  aria-label={`Zoom in, currently ${Math.round(tableZoom * 100)} percent`}
-                  disabled={tableZoom >= 3.0}
+                  aria-label={`Zoom in, currently ${Math.round(displayZoom * 100)} percent`}
+                  disabled={displayZoom >= 3.0}
                   className="w-8 h-8 flex items-center justify-center rounded text-white font-bold leading-none hover:bg-surface-bright transition-colors disabled:opacity-30 disabled:cursor-not-allowed select-none"
-                  title={`Zoom in (${Math.round(tableZoom * 100)}%)`}
+                  title={`Zoom in (${Math.round(displayZoom * 100)}%)`}
                   style={{ fontSize: '22px', fontWeight: 900 }}
                 >
                   +
@@ -3539,7 +3730,7 @@ export default function WeeklyJournal() {
                   scrollId={activeGroup.id}
                   title={activeGroup.name}
                   subtitle={activeGroup.query}
-                  totalText={`${countGroupMatchedDays(visibleGroupMatches, parseSearchQuery(activeGroup.query))} matched`}
+                  totalText={`${groupMatchedCount} matched`}
                   emptyText={`No days match “${activeGroup.query}” yet`}
                   weeks={visibleGroupMatches}
                   onOpen={openGroupCell}
@@ -3608,15 +3799,19 @@ export default function WeeklyJournal() {
                       ) : (allYears ? filteredStack.length : filtered.length) > 0 ? (
                         <Virtuoso
                           ref={virtuosoRef}
-                          // Remount on zoom change: Virtuoso caches measured
-                          // row heights per index, and sizes measured at the
-                          // old zoom are wrong at the new one — the cached
-                          // total stays short, the window is computed from
-                          // it, and rows vanish while scrolling. A fresh
-                          // instance measures everything at the new zoom.
-                          // The scroll container itself is not remounted,
-                          // so scrollTop survives; only the first mount
-                          // takes initialTopMostItemIndex.
+                          // Round 19 (B-M1) probe: keeping Virtuoso
+                          // mounted across zoom does NOT work with
+                          // react-virtuoso 4.18 — unmounted rows keep
+                          // sizes measured at the old zoom, so the
+                          // total height drifts as you scroll
+                          // (measured 352px over 30 rows at 150%;
+                          // fixedItemHeight/heightEstimates updates
+                          // and data-identity changes do not reset
+                          // its size tree). Remount per COMMITTED
+                          // zoom stays; the mitigation is coalescing
+                          // rapid steps into one commit (zoomStep
+                          // below) + thumb-URL retention across the
+                          // remount (DayCell). Ledgered in BUG-REPORT.
                           key={`${tableZoom}-${allYears ? 'all' : 'year'}`}
                           customScrollParent={scrollParent}
                           data={allYears ? filteredStack : filtered}
@@ -3634,7 +3829,8 @@ export default function WeeklyJournal() {
                               key={`${trade.datasetId}|${trade.weekId}`}
                               week={trade}
                               gridCols={gridTemplateColumns}
-                              parsedQuery={search.trim() ? parsedQuery : null}
+                              matchedDays={stackSearch.matchedByWeek ? (stackSearch.matchedByWeek.get(`${trade.datasetId}|${trade.weekId}`) ?? EMPTY_DAY_SET) : null}
+                              remarksMatch={stackSearch.remarksByWeek?.get(`${trade.datasetId}|${trade.weekId}`) ?? false}
                               onOpen={openGroupCell}
                               onOpenRemarks={openStackRemarks}
                               evaluation={evaluation}
@@ -3647,10 +3843,11 @@ export default function WeeklyJournal() {
                               onOpenRemarks={setRemarksModal} 
                               onDeleteWeek={deleteRow} 
                               onWeekContextMenu={handleWeekContextMenu}
-                              search={search}
+                              searchRef={searchRef}
                               searchActive={!!(search.trim() && parsedQuery)}
                               gridCols={gridTemplateColumns}
-                              searchHits={searchHits}
+                              matchedDaysKey={journalSearch.matchedByWeek.get(trade.id) ?? ''}
+                              remarksMatch={journalSearch.remarksByWeek.get(trade.id) ?? false}
                               remarksVersion={remarksVersions[trade.id] ?? 0}
                               thumbsVersion={thumbsVersions[trade.id] ?? 0}
                               evaluation={evaluation}

@@ -1,15 +1,15 @@
-import { useRef, useState, useCallback, useEffect, useMemo, lazy, Suspense } from 'react';
+import { useRef, useState, useCallback, useEffect, useMemo, useImperativeHandle, forwardRef, lazy, Suspense } from 'react';
 import { useLenis } from '../hooks/useLenis.js';
 import { useNavigate, useParams, useLocation } from 'react-router-dom';
 import { getTradeById, DAYS } from '../data/trades.js';
-import { resolveImg, getStoredImgAsync, reloadStoredImg, resolveMediumAsync, getImageMeta, formatBytes, preloadNeighbourImages, setStoredImg, fileToDataUrl, getNotes, setNotes, normalizeRichTextHtml, getTags, setTags, getTradeDate, setTradeDate, getAnnotations, setAnnotations, getRuleScores, setRuleScores, getParameters, setParameters, flushAllWeekDocs, flushWeekDoc, evictDetailImageUrls, getExtraWeeks, onWeekSaveStatus, isValidTradeDate } from '../data/storage.js';
+import { getStoredThumb, getStoredImgAsync, reloadStoredImg, resolveMediumAsync, getImageMeta, formatBytes, preloadNeighbourImages, setStoredImg, fileToDataUrl, getNotes, setNotes, normalizeRichTextHtml, getTags, setTags, getTradeDate, setTradeDate, getAnnotations, setAnnotations, getRuleScores, setRuleScores, getParameters, setParameters, flushAllWeekDocs, flushWeekDoc, evictDetailImageUrls, getExtraWeeks, onWeekSaveStatus, isValidTradeDate, healMediumTier } from '../data/storage.js';
 import { openMenuFromKeyboard, useMenuPattern } from '../components/useDialogTrap.js';
 import { scoreParamMap, scoreVerdict } from '../data/rules.js';
 import ErrorBoundary from '../components/ErrorBoundary.jsx';
-import { validateDecodableImage, sanitizeAnnotations } from '../data/exportChart.js';
+import { validateDecodableImage, sanitizeAnnotations, drainTruncationWarnings } from '../data/exportChart.js';
 import ChartLightbox from '../components/ChartLightbox.jsx';
 import ReadOnlyMarks from '../components/ReadOnlyMarks.jsx';
-import { sanitizeRichTextHtml } from '../data/sanitizeHtml.js';
+import { sanitizeRichTextHtml, inlineBlobImages } from '../data/sanitizeHtml.js';
 
 // The Quill editor (~200KB) loads only when the notes section is needed
 // (perf step 8) — see the mount logic in TradeDetail below. TradeDetail
@@ -35,7 +35,7 @@ function NotesPlaceholder({ value, onMount }) {
         tabIndex={0}
         onPointerDown={onMount}
         onFocus={onMount}
-        className="flex-1 text-on-surface font-bold min-h-[200px] cursor-text px-3 py-2 [&_img]:max-w-full"
+        className="flex-1 text-on-surface font-bold min-h-[300px] cursor-text px-3 py-2 [&_img]:max-w-full"
         dangerouslySetInnerHTML={{ __html: sanitizeRichTextHtml(value) }}
       />
     );
@@ -46,7 +46,7 @@ function NotesPlaceholder({ value, onMount }) {
       tabIndex={0}
       onPointerDown={onMount}
       onFocus={onMount}
-      className="flex-1 text-on-surface min-h-[200px] cursor-text px-3 py-2"
+      className="flex-1 text-on-surface min-h-[300px] cursor-text px-3 py-2"
     >
       <span className="text-on-surface-variant/70 font-normal">Type notes here… Drag &amp; drop or paste images anytime.</span>
     </div>
@@ -64,6 +64,136 @@ function NotesPlaceholder({ value, onMount }) {
    whole detail page (chart, tags, notes editor tree re-rendered per
    frame). The lightbox reads its own preview copy; persist still
    goes through the parent so the inline marks + storage update. */
+/* Round 20 (B-M8): small inputs own their state. Typing a tag or a
+   parameter, and the save-status flash, used to re-render the whole
+   detail page (chart, marks overlay, tags, Quill subtree) per
+   keystroke/timer tick because the state lived in the page root. */
+const SaveIndicator = forwardRef(function SaveIndicator(_, ref) {
+  const [saveStatus, setSaveStatus] = useState('');
+  const timeoutRef = useRef(null);
+  useImperativeHandle(ref, () => ({
+    trigger() {
+      setSaveStatus('Saving...');
+      if (timeoutRef.current) clearTimeout(timeoutRef.current);
+      timeoutRef.current = setTimeout(() => {
+        setSaveStatus('Saved ✓');
+        timeoutRef.current = setTimeout(() => setSaveStatus(''), 2000);
+      }, 500);
+    },
+  }), []);
+  // Scan fix #3: a failed week-doc write shows "Save failed" (red)
+  // until a later write succeeds.
+  useEffect(() => onWeekSaveStatus((failed) => {
+    if (failed.length > 0) {
+      if (timeoutRef.current) clearTimeout(timeoutRef.current);
+      setSaveStatus('Save failed');
+    } else {
+      setSaveStatus((prev) => (prev === 'Save failed' ? '' : prev));
+    }
+  }), []);
+  useEffect(() => () => { if (timeoutRef.current) clearTimeout(timeoutRef.current); }, []);
+  return (
+    <span aria-live="polite" className={`text-[11px] font-label-md transition-opacity duration-300 ${saveStatus === 'Save failed' ? 'text-[#dc2626]' : saveStatus === 'Saving...' ? 'text-on-surface-variant' : 'text-primary'}`}>
+      {saveStatus}
+    </span>
+  );
+});
+
+function TagAddInput({ onAdd }) {
+  const [value, setValue] = useState('');
+  return (
+    <input
+      type="text" aria-label="Add tag"
+      placeholder="Add tag..."
+      value={value}
+      onChange={(e) => setValue(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' && value.trim()) { e.preventDefault(); onAdd(value.trim()); setValue(''); }
+      }}
+      className="bg-transparent border-none p-0 text-[12px] text-white font-bold focus:outline-none focus:ring-0 placeholder-on-surface-variant w-24"
+    />
+  );
+}
+
+function TagEditInput({ tag, onCommit, onCancel }) {
+  const [value, setValue] = useState(tag);
+  return (
+    <input
+      ref={(el) => { if (el && document.activeElement !== el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } }}
+      aria-label={`Edit tag ${tag}`}
+      type="text"
+      data-testid="tag-edit-input"
+      value={value}
+      onChange={(e) => setValue(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') { e.preventDefault(); onCommit(value); }
+        else if (e.key === 'Escape') { e.preventDefault(); onCancel(); }
+      }}
+      onBlur={() => onCommit(value)}
+      className="bg-transparent border-none p-0 text-[12px] text-white font-bold focus:outline-none focus:ring-0"
+      style={{ width: `${Math.max(value.length, 3) + 1}ch` }}
+    />
+  );
+}
+
+function ParamPointsInput({ param, onCommit }) {
+  const [draft, setDraft] = useState(null);
+  return (
+    <input
+      type="number" min={1} max={99}
+      value={draft ?? String(param.points)}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={() => { const d = draft; setDraft(null); if (d != null && String(d).trim() !== '') onCommit(param.id, d); }}
+      onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+      data-testid={`param-points-${param.id}`} aria-label={`Points for ${param.label}`}
+      title="Points for this parameter"
+      className="w-12 bg-black border border-[#262626] rounded-full px-2 py-1 text-[11px] font-bold text-white text-center focus:outline-none"
+    />
+  );
+}
+
+function ParamAddForm({ onAdd }) {
+  const [name, setName] = useState('');
+  const [points, setPoints] = useState('1');
+  const submit = () => { if (!name.trim()) return; onAdd(name, points); setName(''); setPoints('1'); };
+  return (
+    <div className="flex items-center gap-2 mt-3" data-testid="param-add-row">
+      <input type="text" placeholder="Add parameter..." value={name}
+        onChange={(e) => setName(e.target.value)}
+        onKeyDown={(e) => { if (e.key === 'Enter') submit(); }}
+        data-testid="param-add-name" aria-label="New parameter name"
+        className="flex-1 bg-black border border-[#262626] rounded-full px-3 py-1.5 text-[12px] font-bold text-white placeholder:text-white/60 focus:outline-none" />
+      <input type="number" min={1} max={99} value={points}
+        onChange={(e) => setPoints(e.target.value)}
+        data-testid="param-add-points" aria-label="New parameter points" title="Points"
+        className="w-16 bg-black border border-[#262626] rounded-full px-2 py-1.5 text-[12px] font-bold text-white text-center focus:outline-none" />
+      <button onClick={submit} disabled={!name.trim()} data-testid="param-add-btn" className="bg-white text-black text-[12px] font-bold rounded-full px-3 py-1.5 disabled:opacity-40 disabled:cursor-not-allowed">Add</button>
+    </div>
+  );
+}
+
+function ParamEditForm({ param, onSave, onCancel }) {
+  const [name, setName] = useState(param.label);
+  const [points, setPoints] = useState(String(param.points));
+  return (
+    <div className="flex items-center gap-2" data-testid={`param-edit-${param.id}`}>
+      <input type="text" value={name}
+        onChange={(e) => setName(e.target.value)}
+        onKeyDown={(e) => { if (e.key === 'Enter') onSave(name, points); else if (e.key === 'Escape') onCancel(); }}
+        ref={(el) => { if (el && document.activeElement !== el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } }}
+        data-testid="param-edit-name" aria-label="Parameter name"
+        className="flex-1 bg-black border border-[#262626] rounded-full px-3 py-1.5 text-[12px] font-bold text-white placeholder:text-white/60 focus:outline-none" />
+      <input type="number" min={1} max={99} value={points}
+        onChange={(e) => setPoints(e.target.value)}
+        onKeyDown={(e) => { if (e.key === 'Enter') onSave(name, points); else if (e.key === 'Escape') onCancel(); }}
+        data-testid="param-edit-points" aria-label="Parameter points" title="Points"
+        className="w-16 bg-black border border-[#262626] rounded-full px-2 py-1.5 text-[12px] font-bold text-white text-center focus:outline-none" />
+      <button onClick={() => onSave(name, points)} disabled={!name.trim()} data-testid="param-edit-save" className="bg-white text-black text-[12px] font-bold rounded-full px-3 py-1.5 disabled:opacity-40 disabled:cursor-not-allowed">Save</button>
+      <button onClick={onCancel} data-testid="param-edit-cancel" className="bg-black text-white/60 border border-[#262626] text-[12px] font-bold rounded-full px-3 py-1.5">Cancel</button>
+    </div>
+  );
+}
+
 function DetailLightbox({ annotations, onPersistAnnotations, ...rest }) {
   const [preview, setPreview] = useState(null);
   return (
@@ -125,30 +255,8 @@ export default function TradeDetail() {
 
   const [expanded, setExpanded] = useState(false);
 
-  const [saveStatus, setSaveStatus] = useState('');
-  const timeoutRef = useRef(null);
-
-  const triggerSaveIndicator = useCallback(() => {
-    setSaveStatus('Saving...');
-    if (timeoutRef.current) clearTimeout(timeoutRef.current);
-    timeoutRef.current = setTimeout(() => {
-      setSaveStatus('Saved ✓');
-      timeoutRef.current = setTimeout(() => setSaveStatus(''), 2000);
-    }, 500);
-  }, []);
-
-  // Scan fix #3: a failed week-doc write shows "Save failed" in the
-  // header (red) until a later write succeeds — the old code only ever
-  // flashed "Saved ✓", even when the write had failed. Clearing the
-  // pending timer stops it overwriting the warning with "Saved ✓".
-  useEffect(() => onWeekSaveStatus((failed) => {
-    if (failed.length > 0) {
-      if (timeoutRef.current) clearTimeout(timeoutRef.current);
-      setSaveStatus('Save failed');
-    } else {
-      setSaveStatus((prev) => (prev === 'Save failed' ? '' : prev));
-    }
-  }), []);
+  const saveIndicatorRef = useRef(null);
+  const triggerSaveIndicator = useCallback(() => saveIndicatorRef.current?.trigger(), []);
 
   // Resolve the main chart: localStorage > router state img > static day.img
   const weekId  = trade?.weekId  ?? id;
@@ -223,11 +331,14 @@ export default function TradeDetail() {
     return () => window.removeEventListener('keydown', fn);
   }, [goToDay, prevDay, nextDay]);
 
-  // chartImg is the fast placeholder (thumbnail / router-state image).
-  // fullImg is the original, uncompressed chart, loaded lazily below.
-  // The lightbox MUST use fullImg — showing the 480px thumbnail at
-  // 95vw was the zoom regression (see storage.js / BUG-REPORT.md).
-  const [chartImg, setChartImg] = useState(() => resolveImg(weekId, dayName, trade?.day?.img));
+  // chartImg is the fast placeholder: the thumbnail handed over by
+  // the journal (or the cached thumb on reload/day-step). Round 19
+  // (B-H2): never the full original — the old path awaited it before
+  // navigating and decoded it inline, then downgraded to medium
+  // (latency + flicker). fullImg is the original, loaded only when
+  // fullscreen opens; the lightbox MUST use it — showing the 480px
+  // thumbnail at 95vw was the zoom regression (BUG-REPORT.md).
+  const [chartImg, setChartImg] = useState(() => trade?.day?.img || getStoredThumb(weekId, dayName) || null);
   const [fullImg, setFullImg] = useState(null);
   const [fullLoaded, setFullLoaded] = useState(false);
   // Medium (1600px) is what the inline chart shows: decoding a 2560px+
@@ -262,7 +373,6 @@ export default function TradeDetail() {
   const hasChart = Boolean(chartImg || mediumImg || fullImg);
   const [imgMeta, setImgMeta] = useState(() => getImageMeta(weekId, dayName));
   const [tags, setTagsState] = useState(() => getTags(weekId, dayName));
-  const [tagInput, setTagInput] = useState('');
   // Right-click a tag chip -> Edit menu; Edit turns the chip into an
   // inline input (same pattern as the Evaluation parameter rows). Both
   // carry the week/day they belong to: the component stays mounted
@@ -270,7 +380,6 @@ export default function TradeDetail() {
   // the previous day's tag.
   const [tagMenu, setTagMenu] = useState(null); // { tag, x, y, weekId, dayName }
   const [editingTag, setEditingTag] = useState(null); // { tag, weekId, dayName }
-  const [editTagValue, setEditTagValue] = useState('');
   const tagsRowRef = useRef(null);
   const tagMenuRef = useRef(null);
   // Round 17 menu pattern (Escape/arrows/focus-return) for both
@@ -293,8 +402,14 @@ export default function TradeDetail() {
   // (nulls, duplicate ids, huge comment boxes from a damaged import
   // crashed the inline overlay / lightbox / export).
   const [annotations, setAnnotationsState] = useState(() => sanitizeAnnotations(getAnnotations(weekId, dayName)));
+  // C-M8: surface queued pencil-truncation warnings once per day
+  // load (the sanitize that detected the cut ran during render).
+  useEffect(() => {
+    const warnings = drainTruncationWarnings();
+    if (warnings.length) alert(warnings.join('\n\n'));
+  }, [weekId, dayName]);
   const persistAnnotations = useCallback(async (next) => {
-    const clean = sanitizeAnnotations(next);
+    const clean = sanitizeAnnotations(next, (m) => alert(m));
     setAnnotationsState(clean);
     // Awaited: a mark placed then a reload in the same instant used to
     // lose the mark. This fires once per gesture (place / drag end /
@@ -324,20 +439,28 @@ export default function TradeDetail() {
     return { left: (r.width - w) / 2, top: (r.height - h) / 2, width: w, height: h };
   }, []);
 
+  // B-M8: equality bail (a resize tick that doesn't move the picture
+  // rect must not re-render the page), one ResizeObserver per chart
+  // presence (the old effect rebuilt it on every tier swap and added
+  // a duplicate window resize listener — the container RO covers it).
+  const updateInlinePicRect = useCallback(() => {
+    const next = computeInlinePicRect();
+    setInlinePicRect((prev) => (prev && next
+      && prev.left === next.left && prev.top === next.top
+      && prev.width === next.width && prev.height === next.height ? prev : next));
+  }, [computeInlinePicRect]);
   useEffect(() => {
-    const update = () => setInlinePicRect(computeInlinePicRect());
-    update();
+    updateInlinePicRect();
     const cont = inlineContainerRef.current;
-    const ro = cont ? new ResizeObserver(update) : null;
+    const ro = cont && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateInlinePicRect) : null;
     ro?.observe(cont);
-    window.addEventListener('resize', update);
-    return () => { ro?.disconnect(); window.removeEventListener('resize', update); };
-  }, [computeInlinePicRect, chartImg, mediumImg, fullImg]);
+    return () => ro?.disconnect();
+  }, [updateInlinePicRect, hasChart]);
 
 
   useEffect(() => {
     if (trade) {
-      setChartImg(resolveImg(weekId, dayName, trade.day?.img));
+      setChartImg(trade.day?.img || getStoredThumb(weekId, dayName) || null);
       setTagsState(getTags(weekId, dayName));
       setAnnotationsState(sanitizeAnnotations(getAnnotations(weekId, dayName)));
 
@@ -365,9 +488,9 @@ export default function TradeDetail() {
     setMediumImg(null);
     setMediumLoaded(false);
     setImgMeta(getImageMeta(weekId, dayName));
-    const placeholder = resolveImg(weekId, dayName, trade?.day?.img);
+    const placeholder = trade?.day?.img || getStoredThumb(weekId, dayName) || null;
 
-    const preload = (url, onReady) => {
+    const preload = (url, onReady, onError) => {
       const img = new Image();
       img.decoding = 'async';
       img.onload = () => {
@@ -384,7 +507,7 @@ export default function TradeDetail() {
         if (typeof img.decode === 'function') img.decode().then(done).catch(done);
         else done();
       };
-      img.onerror = () => { /* keep the placeholder / lower tier */ };
+      img.onerror = () => { if (onError) onError(); /* else keep placeholder / lower tier */ };
       img.src = url;
     };
 
@@ -397,7 +520,15 @@ export default function TradeDetail() {
         preloadNeighbourImages(weekId, dayName);
       };
       if (medUrl === placeholder) { ready(medUrl); return; }
-      preload(medUrl, ready);
+      // A-M1: a medium that sniffs clean but fails to decode
+      // (truncated) heals once — tier dropped + regenerated from
+      // the original — instead of placeholder forever.
+      preload(medUrl, ready, () => {
+        healMediumTier(weekId, dayName).then((healed) => {
+          if (cancelled || gen !== imgGenRef.current || !healed || healed === medUrl) return;
+          preload(healed, ready);
+        }).catch(() => {});
+      });
     }).catch(() => {});
 
     // Round 11 lazy full image: the original is NOT decoded on page
@@ -444,12 +575,10 @@ export default function TradeDetail() {
     // file now leaves chart + marks exactly as they were.
     const seq = ++uploadSeqRef.current;
     const startDayKey = dayKeyRef.current;
-    const valid = await validateDecodableImage(fileOrDataUrl).catch(() => false);
-    if (seq !== uploadSeqRef.current) return; // superseded by a newer upload/delete
-    if (!valid) {
-      alert('That file is not a valid image. Please choose another file.');
-      return;
-    }
+    // A-M5: no caller decode here — setStoredImg validates as part
+    // of deriving (one decode total) and throws before mutating on
+    // an unreadable file, so chart + marks stay untouched. This
+    // used to decode three times (here, storage assert, worker).
     // Scan fix #4: bump the image generation before storing, like
     // deleteChart does — a replacement used to leave the epoch
     // unchanged, so the OLD chart's tier preload (already fetching)
@@ -468,7 +597,9 @@ export default function TradeDetail() {
     // Blob losslessly. Do NOT run them through fileToDataUrl() first:
     // that used to compress them (max 1920px / 1MB) before storage.
     const applyUpload = (url) => {
-      setChartImg(url); setFullImg(url); setFullLoaded(true); setMediumImg(null); setMediumLoaded(false); setImgMeta(getImageMeta(weekId, dayName));
+      // Placeholder is the thumb when it exists (B-H2: no full ->
+      // medium downgrade flicker inline); full stays for fullscreen.
+      setChartImg(getStoredThumb(weekId, dayName) || url); setFullImg(url); setFullLoaded(true); setMediumImg(null); setMediumLoaded(false); setImgMeta(getImageMeta(weekId, dayName));
       // Swap the inline chart to the 1600px medium once it exists (it is
       // generated in the background by setStoredImg, or on demand here).
       // Without this the inline chart stayed on the full 2560px image
@@ -487,9 +618,12 @@ export default function TradeDetail() {
       url = await setStoredImg(weekId, dayName, fileOrDataUrl);
     } catch (e) {
       console.warn('Chart upload failed:', e);
-      alert('Could not save the chart. Please try again.');
+      alert(/not a readable image|Empty image/.test(e?.message ?? '')
+        ? 'That file is not a valid image. Please choose another file.'
+        : 'Could not save the chart. Please try again.');
       return;
     }
+    if (seq !== uploadSeqRef.current && !url) return; // superseded, nothing stored
     if (gen !== imgGenRef.current) {
       // Day changed mid-upload: the new chart is stored, so its old
       // marks must still be cleared for that day.
@@ -559,7 +693,7 @@ export default function TradeDetail() {
       const backOnDay = dayKeyRef.current === `${weekId}|${dayName}`;
       if (deleteGen !== imgGenRef.current && !backOnDay) return;
       if (url) {
-        setChartImg(url); setFullImg(url); setFullLoaded(true);
+        setChartImg(getStoredThumb(weekId, dayName) || url); setFullImg(url); setFullLoaded(true);
         setImgMeta(getImageMeta(weekId, dayName));
         setAnnotationsState(sanitizeAnnotations(prevAnnotations));
       }
@@ -597,13 +731,29 @@ export default function TradeDetail() {
     }
   };
 
-  /* ── Init Notes ── */
-  const [notesContent, setNotesContent] = useState('');
-  useEffect(() => {
-    if (trade) {
-      setNotesContent(sanitizeRichTextHtml(getNotes(weekId, dayName) ?? trade.day?.notes ?? ''));
-    }
-  }, [weekId, dayName, trade]);
+  /* ── Notes content (round 18 B-H1) ──
+     Derived SYNCHRONOUSLY for the day being rendered. The old
+     passive-effect state lagged one render behind a day step:
+     the editor remounts keyed by day, so it mounted with the
+     PREVIOUS day's notes as its uncontrolled defaultValue,
+     which react-quill then ignored corrections to — Thursday
+     showed Wednesday's notes, and the mount echo could write
+     them over Thursday's. Sanitising is cached by raw value so
+     re-renders don't re-parse (notes can embed MB data URLs);
+     notesTick only forces a re-read after a drop-fallback
+     persist while the editor is unmounted. */
+  const [notesTick, setNotesTick] = useState(0);
+  // Stable per day: recomputing when rawNotes changes within the
+  // same day (the mount-echo save) fed ReactQuill a new
+  // defaultValue on every save-indicator render and it recreated
+  // the editor root (losing data-testid/focus). The mounted editor
+  // owns same-day content; notesTick covers the unmounted
+  // drop-fallback persist.
+  const notesContent = useMemo(
+    () => sanitizeRichTextHtml(trade ? (getNotes(weekId, dayName) ?? trade.day?.notes ?? '') : ''),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [weekId, dayName, notesTick],
+  );
 
   /* ── Rule check (adherence point system) ──
      One score per parameter for this day: followed (+points), broke
@@ -660,20 +810,9 @@ export default function TradeDetail() {
   // keystroke re-clamped through setParameterPoints ('' → 1). Hold the
   // text locally and commit on blur/Enter; clearing and leaving the
   // field keeps the old value.
-  const [pointsDraft, setPointsDraft] = useState({});
-  const commitPoints = (paramId) => {
-    const draft = pointsDraft[paramId];
-    setPointsDraft((d) => { const n = { ...d }; delete n[paramId]; return n; });
-    if (draft == null || String(draft).trim() === '') return;
-    setParameterPoints(paramId, draft);
-  };
-  const [newParamName, setNewParamName] = useState('');
-  const [newParamPoints, setNewParamPoints] = useState('1');
-  const addCurrentParameter = () => {
-    if (!newParamName.trim()) return;
-    addParameter(newParamName, newParamPoints);
-    setNewParamName('');
-    setNewParamPoints('1');
+  const addCurrentParameter = (name, points) => {
+    if (!name.trim()) return;
+    addParameter(name, points);
     setAddOpen(false); // the add line goes away after adding; '+' opens it again
   };
   const ruleSummary = scoreParamMap(evalParams, ruleScores);
@@ -687,8 +826,6 @@ export default function TradeDetail() {
   const [addOpen, setAddOpen] = useState(false);
   const [ctxMenu, setCtxMenu] = useState(null); // { paramId, x, y } in eval-face coords
   const [editingParamId, setEditingParamId] = useState(null);
-  const [editName, setEditName] = useState('');
-  const [editPoints, setEditPoints] = useState('1');
   const evalFaceRef = useRef(null);
   const ctxMenuRef = useRef(null);
   const { closeAndReturn: closeParamMenuAndReturn } = useMenuPattern({
@@ -721,23 +858,17 @@ export default function TradeDetail() {
   const startEditParameter = (param) => {
     setCtxMenu(null);
     setEditingParamId(param.id);
-    setEditName(param.label);
-    setEditPoints(String(param.points));
   };
-  const saveEditParameter = useCallback(async () => {
-    const trimmed = (editName || '').trim();
+  const saveEditParameter = useCallback(async (name, points) => {
+    const trimmed = (name || '').trim();
     if (!trimmed || !editingParamId) return;
-    const pts = Math.max(1, Math.min(99, Number(editPoints) || 1));
+    const pts = Math.max(1, Math.min(99, Number(points) || 1));
     let next;
     setEvalParams((prev) => { next = prev.map((p) => (p.id === editingParamId ? { ...p, label: trimmed, short: trimmed.slice(0, 12), points: pts } : p)); return next; });
     await setParameters(next);
     setEditingParamId(null);
-  }, [editName, editPoints, editingParamId]);
+  }, [editingParamId]);
   const cancelEditParameter = useCallback(() => setEditingParamId(null), []);
-  // Focus once when the edit form mounts, cursor at the end of the filled name.
-  const focusEditName = useCallback((el) => {
-    if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
-  }, []);
 
   // Lazy editor mount (perf step 8): the notes section starts as a
   // read-only placeholder; the real Quill editor mounts when the section
@@ -776,15 +907,58 @@ export default function TradeDetail() {
   // changed, compared after entity/whitespace normalisation — so a
   // format-only edit (bolding a word) still saves, while the mount
   // echo does not, and the "Saved ✓" flash only fires on a real save.
+  const blobInlineRef = useRef({ converting: false, latest: null });
+  // B-M7: cache the stored value's normalised form — normalising
+  // BOTH sides per keystroke is string work over megabytes when
+  // notes embed data-URL images. The stored side only changes when
+  // we save (cache updated then) or the day changes (raw differs).
+  const notesNormCacheRef = useRef({ raw: null, norm: null });
   const persistNotes = useCallback((val) => {
-    // Round 11 re-render split: editor is uncontrolled; only the
-    // placeholder/drop-fallback path needs the state copy. Typing
-    // must not re-render the chart/header tree per keystroke.
-    if (!editorMountedRef.current) setNotesContent(val);
-    if (normalizeRichTextHtml(val) !== normalizeRichTextHtml(getNotes(weekId, dayName) ?? '')) {
-      setNotes(weekId, dayName, val);
-      triggerSaveIndicator();
+    const save = (html) => {
+      const storedRaw = getNotes(weekId, dayName) ?? '';
+      if (html !== storedRaw) {
+        const cache = notesNormCacheRef.current;
+        if (cache.raw !== storedRaw) { cache.raw = storedRaw; cache.norm = normalizeRichTextHtml(storedRaw); }
+        const norm = normalizeRichTextHtml(html);
+        if (norm !== cache.norm) {
+          setNotes(weekId, dayName, html);
+          cache.raw = html; cache.norm = norm;
+          triggerSaveIndicator();
+        }
+      }
+      // Placeholder/drop-fallback path re-reads stored notes.
+      if (!editorMountedRef.current) setNotesTick((t) => t + 1);
+    };
+    // A-M15: a live blob: embed (picture copied from inside the
+    // app) is inlined to a data: URL before storage — stored
+    // blob: URLs die on reload. Conversion is async; keep only
+    // the latest value so typing during it is never overwritten,
+    // and drop the result if the day changed meanwhile.
+    if (/blob:/i.test(val)) {
+      const state = blobInlineRef.current;
+      state.latest = val;
+      if (state.converting) return;
+      state.converting = true;
+      const startDayKey = dayKeyRef.current;
+      (async () => {
+        try {
+          let current = state.latest;
+          for (;;) {
+            const inlined = await inlineBlobImages(current);
+            if (state.latest === current) {
+              if (dayKeyRef.current === startDayKey) save(inlined);
+              break;
+            }
+            current = state.latest; // typed more during conversion
+          }
+        } finally {
+          state.converting = false;
+          state.latest = null;
+        }
+      })();
+      return;
     }
+    save(val);
   }, [weekId, dayName, triggerSaveIndicator]);
 
   /* ── Trade Date ── */
@@ -801,24 +975,16 @@ export default function TradeDetail() {
   const displayDate = isValidTradeDate(tradeDate) ? tradeDate.split('-').reverse().join('-') : 'Select date';
 
   /* ── Tags Handling ── */
-  const addTag = (e) => {
-    if (e.key === 'Enter' && tagInput.trim()) {
-      e.preventDefault();
-      const tag = tagInput.trim();
+  const addTag = (tag) => {
       // Bug 11: ignore a tag that already exists (case-insensitive) —
       // "gapup" then "GapUp" used to land as two chips, and removeTag
       // then removed all matches at once. Still clear the input, so
       // the user isn't left holding the rejected text.
-      if (tags.some((t) => t.toLowerCase() === tag.toLowerCase())) {
-        setTagInput('');
-        return;
-      }
+      if (tags.some((t) => t.toLowerCase() === tag.toLowerCase())) return;
       const newTags = [...tags, tag];
       setTagsState(newTags);
       setTags(weekId, dayName, newTags);
-      setTagInput('');
       triggerSaveIndicator();
-    }
   };
 
   const removeTag = (tagToRemove) => {
@@ -860,16 +1026,15 @@ export default function TradeDetail() {
     setTagMenu(null);
     editingTagRef.current = { tag, weekId, dayName };
     setEditingTag({ tag, weekId, dayName });
-    setEditTagValue(tag);
   };
-  const commitEditTag = () => {
+  const commitEditTag = (value) => {
     const ed = editingTagRef.current;
     if (!ed) return;
     editingTagRef.current = null;
     setEditingTag(null);
     if (ed.weekId !== weekId || ed.dayName !== dayName) return;
     const original = ed.tag;
-    const next = editTagValue.trim();
+    const next = (value ?? '').trim();
     if (next === original) return;
     let newTags;
     if (!next || tags.some((t) => t !== original && t.toLowerCase() === next.toLowerCase())) {
@@ -885,10 +1050,6 @@ export default function TradeDetail() {
     editingTagRef.current = null;
     setEditingTag(null);
   };
-  // Focus once when the edit input mounts, cursor at the end of the tag.
-  const focusEditTag = useCallback((el) => {
-    if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
-  }, []);
 
 
 
@@ -1015,9 +1176,7 @@ export default function TradeDetail() {
               <span className="font-label-md text-label-md text-white font-bold">{day.day}</span>
               </div>
               <div className="ml-2 w-16 text-left">
-                <span aria-live="polite" className={`text-[11px] font-label-md transition-opacity duration-300 ${saveStatus === 'Save failed' ? 'text-[#dc2626]' : saveStatus === 'Saving...' ? 'text-on-surface-variant' : 'text-primary'}`}>
-                  {saveStatus}
-                </span>
+                <SaveIndicator ref={saveIndicatorRef} />
               </div>
             </div>
             {/* Notes / Evaluation switch — same flip control as the front page */}
@@ -1085,12 +1244,14 @@ export default function TradeDetail() {
 
               <img
                 ref={inlineImgRef}
-                src={mediumImg || fullImg || chartImg}
+                // Medium, else thumb placeholder (full only if neither
+                // exists yet — never a full -> medium downgrade, B-H2).
+                src={mediumImg || chartImg || fullImg}
                 alt={`${day.day} chart`}
                 decoding="async"
                 fetchPriority="high"
                 draggable={false}
-                onLoad={() => setInlinePicRect(computeInlinePicRect())}
+                onLoad={updateInlinePicRect}
                 className={`w-full h-full object-contain pointer-events-none transition-opacity duration-300 ${mediumLoaded || fullLoaded ? 'opacity-100' : 'opacity-70'}`}
               />
               {/* Read-only marks over the inline chart — the same arrows,
@@ -1171,20 +1332,7 @@ export default function TradeDetail() {
         <div ref={tagsRowRef} className="relative flex items-center gap-2 flex-wrap text-sm" data-testid="tags-row">
           {tags.map(tag => (editingTag && editingTag.tag === tag && editingTag.weekId === weekId && editingTag.dayName === dayName ? (
             <span key={tag} className="flex items-center gap-1 bg-[#000000] text-white font-bold border border-[#2962ff] px-2 py-0.5 rounded-md text-[12px]">
-              <input
-                ref={focusEditTag} aria-label={`Edit tag ${tag}`}
-                type="text"
-                data-testid="tag-edit-input"
-                value={editTagValue}
-                onChange={(e) => setEditTagValue(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') { e.preventDefault(); commitEditTag(); }
-                  else if (e.key === 'Escape') { e.preventDefault(); cancelEditTag(); }
-                }}
-                onBlur={commitEditTag}
-                className="bg-transparent border-none p-0 text-[12px] text-white font-bold focus:outline-none focus:ring-0"
-                style={{ width: `${Math.max(editTagValue.length, 3) + 1}ch` }}
-              />
+              <TagEditInput tag={tag} onCommit={commitEditTag} onCancel={cancelEditTag} />
             </span>
           ) : (
             <span key={tag} data-testid="tag-chip" tabIndex={0} role="button" aria-label={`Tag ${tag}. Shift+F10 to edit`} onContextMenu={(e) => openTagMenu(e, tag)} onKeyDown={(e) => { if (!openMenuFromKeyboard(e, (ev) => openTagMenu(ev, tag)) && e.key === 'Enter') { e.preventDefault(); startEditTag(tag); } }} className="glass-capsule flex items-center gap-1 text-white font-bold px-2.5 py-0.5 text-[12px]">
@@ -1194,14 +1342,7 @@ export default function TradeDetail() {
               </button>
             </span>
           )))}
-          <input
-            type="text" aria-label="Add tag"
-            placeholder="Add tag..."
-            value={tagInput}
-            onChange={(e) => setTagInput(e.target.value)}
-            onKeyDown={addTag}
-            className="bg-transparent border-none p-0 text-[12px] text-white font-bold focus:outline-none focus:ring-0 placeholder-on-surface-variant w-24"
-          />
+          <TagAddInput onAdd={addTag} />
           {tagMenu && tagMenu.weekId === weekId && tagMenu.dayName === dayName && (
             <div ref={tagMenuRef} role="menu" aria-label="Tag options" data-testid="tag-ctx-menu" className="absolute z-50 bg-black border border-[#262626] rounded-lg p-1.5 flex flex-col gap-1 shadow-lg" style={{ left: tagMenu.x, top: tagMenu.y }}>
               <button
@@ -1267,7 +1408,7 @@ export default function TradeDetail() {
               {editorMounted ? (
                 <ErrorBoundary compact message="The notes editor could not load.">
                   <Suspense fallback={<NotesPlaceholder value={notesContent} onMount={() => mountEditor(true)} />}>
-                    <NotesEditor key={`${weekId}|${dayName}`} quillRef={quillRef} value={notesContent} onChange={persistNotes} autoFocus={editorAutoFocus} />
+                    <NotesEditor dayKey={`${weekId}|${dayName}`} quillRef={quillRef} value={notesContent} onChange={persistNotes} autoFocus={editorAutoFocus} />
                   </Suspense>
                 </ErrorBoundary>
               ) : (
@@ -1306,54 +1447,14 @@ export default function TradeDetail() {
                   {evalParams.map((param) => {
                     const v = ruleScores[param.id] ?? 0;
                     if (editingParamId === param.id) {
-                      return (
-                        <div key={param.id} className="flex items-center gap-2" data-testid={`param-edit-${param.id}`}>
-                          <input
-                            type="text"
-                            value={editName}
-                            onChange={(e) => setEditName(e.target.value)}
-                            onKeyDown={(e) => { if (e.key === 'Enter') saveEditParameter(); else if (e.key === 'Escape') cancelEditParameter(); }}
-                            ref={focusEditName}
-                            data-testid="param-edit-name" aria-label="Parameter name"
-                            className="flex-1 bg-black border border-[#262626] rounded-full px-3 py-1.5 text-[12px] font-bold text-white placeholder:text-white/60 focus:outline-none"
-                          />
-                          <input
-                            type="number"
-                            min={1}
-                            max={99}
-                            value={editPoints}
-                            onChange={(e) => setEditPoints(e.target.value)}
-                            onKeyDown={(e) => { if (e.key === 'Enter') saveEditParameter(); else if (e.key === 'Escape') cancelEditParameter(); }}
-                            data-testid="param-edit-points" aria-label="Parameter points"
-                            title="Points"
-                            className="w-16 bg-black border border-[#262626] rounded-full px-2 py-1.5 text-[12px] font-bold text-white text-center focus:outline-none"
-                          />
-                          {/* Scan fix #19: Save with an empty name used
-                              to silently do nothing (saveEditParameter
-                              early-returns). Disable it while the name
-                              is empty instead. */}
-                          <button onClick={saveEditParameter} disabled={!editName.trim()} data-testid="param-edit-save" className="bg-white text-black text-[12px] font-bold rounded-full px-3 py-1.5 disabled:opacity-40 disabled:cursor-not-allowed">Save</button>
-                          <button onClick={cancelEditParameter} data-testid="param-edit-cancel" className="bg-black text-white/60 border border-[#262626] text-[12px] font-bold rounded-full px-3 py-1.5">Cancel</button>
-                        </div>
-                      );
+                      return <ParamEditForm key={param.id} param={param} onSave={saveEditParameter} onCancel={cancelEditParameter} />;
                     }
                     return (
                       <div key={param.id} data-testid={`param-row-${param.id}`} tabIndex={0} aria-label={`${param.label}. Shift+F10 for edit or delete`} onContextMenu={(e) => openParamMenu(e, param.id)} onKeyDown={(e) => openMenuFromKeyboard(e, (ev) => openParamMenu(ev, param.id))} className="flex items-center justify-between gap-3">
                         <span className="font-bold text-white text-[13px]">{param.label}</span>
                         <span className="flex items-center gap-1 shrink-0" data-testid={`param-${param.id}`}>
                           <span className="flex items-center gap-1 mr-1">
-                            <input
-                              type="number"
-                              min={1}
-                              max={99}
-                              value={pointsDraft[param.id] ?? String(param.points)}
-                              onChange={(e) => setPointsDraft((d) => ({ ...d, [param.id]: e.target.value }))}
-                              onBlur={() => commitPoints(param.id)}
-                              onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }}
-                              data-testid={`param-points-${param.id}`} aria-label={`Points for ${param.label}`}
-                              title="Points for this parameter"
-                              className="w-12 bg-black border border-[#262626] rounded-full px-2 py-1 text-[11px] font-bold text-white text-center focus:outline-none"
-                            />
+                            <ParamPointsInput param={param} onCommit={setParameterPoints} />
                             <span className="text-[11px] text-white/50">pts</span>
                           </span>
                           <button aria-pressed={v === 1} aria-label={`${param.label}: followed, plus ${param.points} points`}
@@ -1380,32 +1481,7 @@ export default function TradeDetail() {
                   })}
                 </div>
                 {/* Add a parameter — opens under the list from the '+' button above */}
-                {addOpen && (
-                <div className="flex items-center gap-2 mt-3" data-testid="param-add-row">
-                  <input
-                    type="text"
-                    placeholder="Add parameter..."
-                    value={newParamName}
-                    onChange={(e) => setNewParamName(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === 'Enter') addCurrentParameter(); }}
-                    data-testid="param-add-name" aria-label="New parameter name"
-                    className="flex-1 bg-black border border-[#262626] rounded-full px-3 py-1.5 text-[12px] font-bold text-white placeholder:text-white/60 focus:outline-none"
-                  />
-                  <input
-                    type="number"
-                    min={1}
-                    max={99}
-                    value={newParamPoints}
-                    onChange={(e) => setNewParamPoints(e.target.value)}
-                    data-testid="param-add-points" aria-label="New parameter points"
-                    title="Points"
-                    className="w-16 bg-black border border-[#262626] rounded-full px-2 py-1.5 text-[12px] font-bold text-white text-center focus:outline-none"
-                  />
-                  {/* Scan fix #19: same as Save — Add with an empty name
-                      used to silently do nothing. Disable it instead. */}
-                  <button onClick={addCurrentParameter} disabled={!newParamName.trim()} data-testid="param-add-btn" className="bg-white text-black text-[12px] font-bold rounded-full px-3 py-1.5 disabled:opacity-40 disabled:cursor-not-allowed">Add</button>
-                </div>
-                )}
+                {addOpen && <ParamAddForm onAdd={addCurrentParameter} />}
                 <p className="text-[11px] text-white/60 mt-2">Right-click a parameter to edit or delete.</p>
               </div>
               {/* Right-click menu — Edit / Delete for one parameter */}

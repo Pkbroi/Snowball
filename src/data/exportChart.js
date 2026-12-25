@@ -1,3 +1,5 @@
+import { MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS, isImageSizeAllowed } from './backupParse.js';
+
 // Full-quality chart export: the stored original image plus the annotation
 // marks, composited on a canvas at the image's NATIVE size and saved as a
 // lossless PNG.
@@ -62,7 +64,21 @@ const ANN_TYPES = new Set([
 // lets the lightbox memoise per mark. WeakMap: no retention leak.
 const sanitizeCache = new WeakMap();
 
-export function sanitizeAnnotations(input) {
+// Round 21 C-M8: the 20,000-point pencil cap is right, silence was
+// not — a longer imported stroke was cut on load and the next save
+// persisted the cut with no word. Each mark id warns once per
+// session (sanitize also runs per preview frame, where an alert per
+// frame would be worse than the truncation). Callers at load points
+// may pass `onTruncate(message)` for immediate delivery; otherwise
+// the message queues and the next drainTruncationWarnings() (detail
+// / event load effects) surfaces it — the first sanitize often runs
+// during render, where alerting is not an option.
+export const MAX_PENCIL_POINTS = 20000;
+const warnedTruncationIds = new Set();
+const queuedTruncationWarnings = [];
+export const drainTruncationWarnings = () => queuedTruncationWarnings.splice(0);
+
+export function sanitizeAnnotations(input, onTruncate = null) {
   if (!Array.isArray(input)) return [];
   const seen = new Set();
   const out = [];
@@ -101,9 +117,15 @@ export function sanitizeAnnotations(input) {
       if ([x1, y1, x2, y2].some((v) => v == null)) { if (cacheable) sanitizeCache.set(raw, null); return; }
       out.push({ id, type: 'trendline', x1, y1, x2, y2 });
     } else if (raw.type === 'pencil') {
-      const points = (Array.isArray(raw.points) ? raw.points : [])
-        .filter((pt) => Array.isArray(pt) && Number.isFinite(pt[0]) && Number.isFinite(pt[1]))
-        .slice(0, 20000)
+      const valid = (Array.isArray(raw.points) ? raw.points : [])
+        .filter((pt) => Array.isArray(pt) && Number.isFinite(pt[0]) && Number.isFinite(pt[1]));
+      if (valid.length > MAX_PENCIL_POINTS && !warnedTruncationIds.has(id)) {
+        warnedTruncationIds.add(id);
+        const msg = `A pencil mark had ${valid.length.toLocaleString()} points, over the ${MAX_PENCIL_POINTS.toLocaleString()}-point limit, so it was shortened to the first ${MAX_PENCIL_POINTS.toLocaleString()} points. The rest of that stroke could not be kept.`;
+        if (onTruncate) onTruncate(msg); else queuedTruncationWarnings.push(msg);
+      }
+      const points = valid
+        .slice(0, MAX_PENCIL_POINTS)
         .map(([px, py]) => [clampPct(px), clampPct(py)]);
       if (!points.length) { if (cacheable) sanitizeCache.set(raw, null); return; }
       out.push({ id, type: 'pencil', points });
@@ -136,14 +158,12 @@ export function sanitizeAnnotations(input) {
    dimensions (a 20000x20000 PNG compresses to almost nothing and
    expands to >1GB decoded). Charts are screenshots — 16384px a side
    / 100MP total is far beyond any real one, and anything past it is
-   rejected at intake instead of OOM-ing the renderer on display. */
-export const MAX_IMAGE_DIMENSION = 16384;
-export const MAX_IMAGE_PIXELS = 100_000_000;
-export const isImageSizeAllowed = (width, height) =>
-  Number.isFinite(width) && Number.isFinite(height)
-  && width > 0 && height > 0
-  && width <= MAX_IMAGE_DIMENSION && height <= MAX_IMAGE_DIMENSION
-  && width * height <= MAX_IMAGE_PIXELS;
+   rejected at intake instead of OOM-ing the renderer on display.
+   Round 18 A-H1: the constants/predicate moved to backupParse.js
+   (the pure module import/export validation runs in) and are
+   re-exported here, so upload, import, export and download all
+   enforce exactly the same cap. */
+export { MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS, isImageSizeAllowed };
 
 /** Decode-validate an image BEFORE anything is mutated (HIGH 1).
  *  A MIME type alone proves nothing: a corrupt PNG, a TIFF or a HEIC
@@ -398,6 +418,13 @@ export function drawAnnotation(ctx, rawAnn, W, H, scale) {
 export function exportChartPng(img, annotations, displayedWidth) {
   if (!img?.naturalWidth || !img?.naturalHeight) {
     return Promise.reject(new Error('PNG export failed: image not decoded'));
+  }
+  // Round 18 A-H1: same cap as upload/import — a stored oversize
+  // chart (preserved in backups, never rejected there) must not
+  // allocate a native-size canvas that OOMs the renderer. The
+  // original bytes stay untouched in storage/backup.
+  if (!isImageSizeAllowed(img.naturalWidth, img.naturalHeight)) {
+    return Promise.reject(new Error(`PNG export failed: this chart is ${img.naturalWidth}x${img.naturalHeight}, over the ${MAX_IMAGE_DIMENSION}px / ${MAX_IMAGE_PIXELS / 1_000_000}MP limit, so it cannot be rendered to a PNG here. The stored original is unchanged.`));
   }
   const canvas = document.createElement('canvas');
   canvas.width = img.naturalWidth;

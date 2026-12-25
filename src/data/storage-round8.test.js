@@ -36,7 +36,9 @@ import { parseBackup } from './backupParse.js';
 import { parseSearchQuery } from './searchQuery.js';
 
 const P = 'sb_ds_nifty-50_2026__';
-const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+// Header dims 2000x1000 (round 20 A-M2: a 1x1 chart fits every
+// tier and stores no thumb/medium; tier tests need a big chart).
+const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAB9AAAAPoCAYAAACGXmWqAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 const pngFile = () => new File(
   [Uint8Array.from(atob(PNG.split(',')[1]), (c) => c.charCodeAt(0))],
   'chart.png', { type: 'image/png' },

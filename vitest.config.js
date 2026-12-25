@@ -14,7 +14,7 @@ export default defineConfig({
     // regression fails the run instead of drifting silently.
     coverage: {
       provider: 'v8',
-      include: ['src/data/**/*.js', 'src/components/annMarks.js', 'src/utils/*.js'],
+      include: ['src/data/**/*.js', 'src/components/annMarks.js', 'src/components/lightboxZoom.js', 'src/pages/eventWindow.js', 'src/utils/*.js'],
       exclude: ['src/**/*.test.js'],
       reporter: ['text', 'json-summary'],
       thresholds: { lines: 75, functions: 75, branches: 60, statements: 70 },

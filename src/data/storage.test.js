@@ -41,7 +41,7 @@ describe('Storage utility (Image quality — regression tests)', () => {
   });
 
   // 1x1 red PNG, used as a stand-in for an uploaded chart.
-  const redPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const redPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAB9AAAAPoCAYAAACGXmWqAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 
   it('fileToDataUrl must be lossless: same bytes back, no resize/re-encode', async () => {
     const { fileToDataUrl } = await import('./storage');
@@ -108,7 +108,7 @@ describe('Storage utility (Three-tier images + metadata)', () => {
     await initStorage();
   });
 
-  const redPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const redPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAB9AAAAPoCAYAAACGXmWqAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 
   it('formatBytes formats sizes for the Original badge', async () => {
     const { formatBytes } = await import('./storage');
@@ -277,7 +277,7 @@ describe('Datasets (index × year)', () => {
     // Here: a backup carrying an image data-URL imports and the entry
     // is retrievable afterwards.
     const storage = await import('./storage');
-    const redPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    const redPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAB9AAAAPoCAYAAACGXmWqAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
     const backup = JSON.stringify([
       ['sb_datasets', [{ id: 'nifty-50_2026', index: 'Nifty 50', year: 2026 }]],
       ['sb_current_dataset', 'nifty-50_2026'],
@@ -359,7 +359,7 @@ describe('Import validation (bug fix: corrupt backup must not wipe the database)
     await initStorage();
   });
 
-  const redPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const redPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAB9AAAAPoCAYAAACGXmWqAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 
   // A whole-database backup carrying one corrupt image entry: the import
   // must reject BEFORE wiping, so the existing journal survives untouched.
@@ -422,7 +422,7 @@ describe('Awaited deletes/sets (bug fix: no fire-and-forget resurrection)', () =
     await initStorage();
   });
 
-  const redPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const redPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAB9AAAAPoCAYAAACGXmWqAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
   const imgKeys = (keys, weekId, dayName) =>
     keys.filter((k) => typeof k === 'string' && k.includes(`${weekId}_${dayName}`) &&
       (k.includes('__img_') || k.includes('__thumb_') || k.includes('__med_')));
@@ -659,7 +659,7 @@ describe('Thumbnail streaming — paint before thumbnails (perf step 6)', () => 
   it('loadThumbnails caches thumbs and notifies subscribers per batch', async () => {
     const storage = await import('./storage');
     const { set } = await import('idb-keyval');
-    const redPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    const redPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAB9AAAAPoCAYAAACGXmWqAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
     const bytes = Uint8Array.from(atob(redPng.split(',')[1]), (c) => c.charCodeAt(0));
     const blob = new Blob([bytes], { type: 'image/png' });
     // Seed thumbnail blobs directly, as if a previous session saved them.
@@ -716,7 +716,7 @@ describe('Lazy thumbnail object URLs (perf step 7)', () => {
     await initStorage();
   });
 
-  const redPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const redPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAB9AAAAPoCAYAAACGXmWqAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 
   it('getStoredThumb creates the URL lazily; revokeThumbUrl drops it and the next read re-creates it', async () => {
     const storage = await import('./storage');
@@ -820,7 +820,7 @@ describe('Off-screen thumbnail eviction (round-2 improvement 4)', () => {
     await initStorage();
   });
 
-  const redPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const redPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAB9AAAAPoCAYAAACGXmWqAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 
   it('evicts the thumb Blob after the delay and revokes its URL, keeping the known flag', async () => {
     const storage = await import('./storage');

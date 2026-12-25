@@ -27,7 +27,11 @@ export default function RemarksEditor({ value, onChange }) {
   return (
     <ReactQuill
       theme="snow"
-      value={value}
+      // B-M7: uncontrolled like NotesEditor — controlled value fed
+      // every keystroke back through ReactQuill's string compare and
+      // re-rendered the modal. The parent remounts (key) only when a
+      // blob: embed is inlined and the HTML must be replaced.
+      defaultValue={value}
       onChange={onChange}
       placeholder="Start writing… (formatting toolbar available)"
       className="h-full min-h-[350px] text-on-surface"

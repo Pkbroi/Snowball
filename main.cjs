@@ -38,10 +38,13 @@ if (gpuDisabled) {
   app.disableHardwareAcceleration();
 } else {
   // ── Windows GPU & rendering flags (safe subset) ──────────────────────
-  app.commandLine.appendSwitch('disable-frame-rate-limit');
+  // Round 21 C-M6: disable-frame-rate-limit (uncapped rAF — Lenis
+  // and every animation ran past the refresh rate, fan/battery for
+  // no visible gain), ignore-gpu-blocklist and enable-zero-copy
+  // (force GPU paths on drivers Chromium blocklisted) removed.
+  // Vsync-capped frames are the smooth path; the crash-loop
+  // disable-GPU flag above remains the fallback.
   app.commandLine.appendSwitch('enable-gpu-rasterization');
-  app.commandLine.appendSwitch('enable-zero-copy');
-  app.commandLine.appendSwitch('ignore-gpu-blocklist');
 }
 
 function readJsonFile(file) {
@@ -181,7 +184,10 @@ function createWindow() {
   });
   mainWindow.webContents.on('will-attach-webview', (event) => event.preventDefault());
 
-  // Prevent display sleep while open, not while minimised/hidden.
+  // Prevent display sleep only while the window is FOCUSED and
+  // visible (round 21 C-M6: an unfocused journal left open used to
+  // hold the display awake indefinitely — battery/fan cost for a
+  // window nobody is looking at).
   let blocker = null;
   const startBlocker = () => {
     if (blocker == null || !powerSaveBlocker.isStarted(blocker)) {
@@ -192,11 +198,11 @@ function createWindow() {
     if (blocker != null && powerSaveBlocker.isStarted(blocker)) powerSaveBlocker.stop(blocker);
     blocker = null;
   };
-  startBlocker();
+  if (mainWindow.isFocused()) startBlocker();
+  mainWindow.on('focus', startBlocker);
+  mainWindow.on('blur', stopBlocker);
   mainWindow.on('minimize', stopBlocker);
   mainWindow.on('hide', stopBlocker);
-  mainWindow.on('restore', startBlocker);
-  mainWindow.on('show', startBlocker);
   mainWindow.on('closed', stopBlocker);
 
   // LOW 41: crashed renderer offers Reload (data is in IndexedDB).

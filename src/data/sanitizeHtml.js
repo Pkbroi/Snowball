@@ -1,3 +1,5 @@
+import { bytesToBase64, isImageSizeAllowed } from './backupParse.js';
+
 /* Round 16: the rich-text sanitiser, extracted from TradeDetail so
    EVERY entry into a Quill editor goes through it — not just the
    read-only placeholder. Before this, the placeholder was sanitised
@@ -8,8 +10,15 @@
    Allowlist, not denylist: only the tags/attributes Quill itself
    produces survive; everything else is unwrapped (its text kept)
    or, for active/media containers, removed outright. Images
-   survive only as embedded data:/blob: URLs (how notes images are
-   stored) — never a remote or file: source. Links survive only as
+   survive only as embedded data: URLs (how notes images are
+   stored) — never a remote or file: source. Round 18 A-M15:
+   blob: sources are dropped here too: a blob URL is session-
+   scoped and dead after reload, so a stored blob: embed is a
+   broken image whose original is already lost. The clipboard
+   matcher still lets a live blob: paste into the editor, and
+   the persist path inlines it to a data: URL before storage
+   (inlineBlobImages below); the storage setters strip any
+   blob: embed that reaches them as the last wall. Links survive only as
    https:/mailto:/# (round 16: plain http: dropped too — the shell
    navigation guard opens https only, so an http link was dead
    anyway). The packaged CSP (img-src data:/blob:) is the second
@@ -50,7 +59,7 @@ export const sanitizeRichTextHtml = (html) => {
         } else if (tag === 'a' && name === 'title') {
           keep = true;
         } else if (tag === 'img' && name === 'src') {
-          keep = /^\s*(data:image\/|blob:)/i.test(value);
+          keep = /^\s*data:image\//i.test(value); // A-M15: no blob: (dead after reload)
         } else if (tag === 'img' && (name === 'alt' || name === 'width' || name === 'height')) {
           keep = name === 'alt' || /^\d{1,5}$/.test(value.trim());
         } else if (tag === 'li' && name === 'data-list') {
@@ -78,8 +87,11 @@ export const sanitizeNotesHtml = sanitizeRichTextHtml;
 /** Quill clipboard matchers (round 16): pasting rich HTML from a web
  *  page must not embed a remote image or a non-https link into the
  *  notes — the stored HTML would carry it and every later open
- *  would fetch it. Embedded data:/blob: images (the app's own
- *  paste-a-picture flow) pass untouched. `Delta` is Quill's delta
+ *  would fetch it. Embedded data: images pass untouched; a live
+ *  blob: image (copied from inside the app) also passes INTO the
+ *  editor, and the persist path inlines it to data: before
+ *  storage (A-M15) — it must never be stored as blob:. `Delta`
+ *  is Quill's delta
  *  constructor (Quill.import('delta')). */
 export const richTextClipboardMatchers = (Delta) => [
   ['img', (node, delta) => {
@@ -99,3 +111,56 @@ export const richTextClipboardMatchers = (Delta) => [
     return new Delta(ops);
   }],
 ];
+
+/** A-M15 last wall: remove <img> embeds whose src is a blob: URL.
+ *  Cheap no-op unless the HTML mentions blob: (setters call this
+ *  per keystroke). DOM parse when available, regex fallback. */
+export const stripBlobImageEmbeds = (html) => {
+  const str = String(html ?? '');
+  if (!/blob:/i.test(str)) return str;
+  try {
+    const doc = new DOMParser().parseFromString(str, 'text/html');
+    doc.body.querySelectorAll('img').forEach((img) => {
+      if (/^\s*blob:/i.test(img.getAttribute('src') || '')) img.remove();
+    });
+    return doc.body.innerHTML;
+  } catch {
+    return str.replace(/<img\b[^>]*\bsrc\s*=\s*(?:"\s*blob:[^"]*"|'\s*blob:[^']*'|blob:[^\s>]+)[^>]*>/gi, '');
+  }
+};
+
+/** A-M15: inline live blob: image embeds as data: URLs (exact
+ *  original bytes, lossless) so a picture copied from inside the
+ *  app survives reload instead of dying with its session blob
+ *  URL. Unfetchable / non-image / over-cap embeds are dropped,
+ *  never stored dead. No-op (same string) when no blob: present. */
+export const inlineBlobImages = async (html) => {
+  const str = String(html ?? '');
+  if (!/blob:/i.test(str)) return str;
+  let doc;
+  try {
+    doc = new DOMParser().parseFromString(str, 'text/html');
+  } catch {
+    return stripBlobImageEmbeds(str);
+  }
+  const imgs = [...doc.body.querySelectorAll('img')]
+    .filter((img) => /^\s*blob:/i.test(img.getAttribute('src') || ''));
+  for (const img of imgs) {
+    const src = img.getAttribute('src').trim();
+    try {
+      const blob = await (await fetch(src)).blob();
+      if (!blob.type.startsWith('image/') || blob.size === 0) throw new Error('not an image');
+      if (typeof createImageBitmap === 'function') {
+        const bitmap = await createImageBitmap(blob);
+        const allowed = isImageSizeAllowed(bitmap.width, bitmap.height);
+        bitmap.close?.();
+        if (!allowed) throw new Error('image over size limit');
+      }
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      img.setAttribute('src', `data:${blob.type};base64,${bytesToBase64(bytes)}`);
+    } catch {
+      img.remove();
+    }
+  }
+  return doc.body.innerHTML;
+};

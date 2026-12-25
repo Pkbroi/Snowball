@@ -16,14 +16,14 @@
 import { parseBackup } from '../data/backupParse.js';
 
 self.onmessage = async (e) => {
-  const { id, buffer, currentDataset, datasets, defaultDatasetId, currentGroups, currentEvents } = e.data || {};
+  const { id, buffer, currentDataset, datasets, defaultDatasetId, currentGroups, currentEvents, currentGroupsRaw, currentEventsRaw } = e.data || {};
   const beat = setInterval(() => {
     try { self.postMessage({ id, heartbeat: true }); } catch { /* main gone */ }
   }, 5000);
   try {
     const jsonString = new TextDecoder().decode(buffer);
     const parsed = await parseBackup(jsonString, {
-      currentDataset, datasets, defaultDatasetId, currentGroups, currentEvents,
+      currentDataset, datasets, defaultDatasetId, currentGroups, currentEvents, currentGroupsRaw, currentEventsRaw,
     });
     self.postMessage({ id, ...parsed });
   } catch (err) {

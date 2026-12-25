@@ -7,7 +7,9 @@ import {
 } from './storage';
 import { isDerivedKey, parseBackup } from './backupParse.js';
 
-const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+// Header dims 2000x1000 (round 20 A-M2: a 1x1 chart fits every
+// tier and stores no thumb/medium; tier tests need a big chart).
+const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAB9AAAAPoCAQAAAAsV60hAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=';
 const OPTS = {
   currentDataset: { id: 'nifty-50_2026', index: 'Nifty 50', year: 2026 },
   datasets: [{ id: 'nifty-50_2026', index: 'Nifty 50', year: 2026 }],

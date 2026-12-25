@@ -4,6 +4,7 @@ import { pencilTopPoint, RESIZE_DIRS, RESIZE_HANDLE_POS, ANN_ARROW_STYLE, moveMa
 import { exportChartPng, sanitizeAnnotations } from '../data/exportChart.js';
 import { useDialogTrap } from './useDialogTrap.js';
 import { trackDownload } from '../data/downloadFeedback.js';
+import { anchoredPan, oneToOneZoom } from './lightboxZoom.js';
 
 /* ── Fullscreen chart lightbox with the annotation toolkit ──
    Extracted from TradeDetail.jsx 2026-12-11 so the event grid's
@@ -146,6 +147,7 @@ const AnnMark = memo(function AnnMark({ a, selected, menuOpen, annTool, focus, h
           placeholder="Type a comment…"
           ref={(el) => { if (!el) return; const sig = `${a.h ?? ''}|${a.w ?? ''}|${typeof a.text === 'string' ? a.text : ''}`; if (el.__growSig !== sig) { el.__growSig = sig; if (a.h) el.style.height = ''; else h.autoGrowComment(el); } if (focus) { el.focus(); h.clearFocus(); } }}
           onChange={(e) => { h.updateAnnText(a.id, e.target.value, e.target); }}
+          onBlur={() => h.flushAnnText?.()}
           onClick={(e) => e.stopPropagation()}
           onKeyDown={(e) => { if (e.key === 'Escape') { e.currentTarget.closest('[data-testid="ann-mark"]')?.focus(); } e.stopPropagation(); }}
           // One perimeter only, on the textarea's own border:
@@ -236,7 +238,41 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
   // (null, duplicate id, huge comment box, bad coords) — filter/clamp
   // once here so every handler below works on safe shapes, and the
   // first edit persists the cleaned array back.
-  const annotations = useMemo(() => sanitizeAnnotations(rawAnnotations), [rawAnnotations]);
+  const baseAnnotations = useMemo(() => sanitizeAnnotations(rawAnnotations), [rawAnnotations]);
+  // Round 20 (C-M4): comment typing is a LOCAL draft. Each keystroke
+  // used to persist through the parent, re-rendering the whole detail
+  // page / event grid (chart, tags, notes, read-only marks) per
+  // character. Now typing updates only this lightbox's draft overlay;
+  // the parent persist is debounced (and flushed on blur/close/
+  // unmount, and merged into any other persist, so no text is lost).
+  const [annDrafts, setAnnDrafts] = useState({}); // id -> { text, h? }
+  const annDraftsRef = useRef({});
+  const annDraftTimerRef = useRef(null);
+  const annotations = useMemo(() => {
+    const ids = Object.keys(annDrafts);
+    if (!ids.length) return baseAnnotations;
+    return baseAnnotations.map((a) => {
+      const d = annDrafts[a.id];
+      return d ? { ...a, text: d.text, ...(d.h != null ? { h: d.h } : {}) } : a;
+    });
+  }, [baseAnnotations, annDrafts]);
+  const annotationsRef = useRef(annotations);
+  annotationsRef.current = annotations;
+  // Drafts the parent has caught up with are dropped, so a later
+  // external change to that comment is never masked by a stale draft.
+  useEffect(() => {
+    const drafts = annDraftsRef.current;
+    const stale = Object.keys(drafts).filter((id) => {
+      const base = baseAnnotations.find((a) => a.id === id);
+      return !base || (base.text === drafts[id].text && (drafts[id].h == null || base.h === drafts[id].h));
+    });
+    if (stale.length) {
+      const next = { ...drafts };
+      for (const id of stale) delete next[id];
+      annDraftsRef.current = next;
+      setAnnDrafts(next);
+    }
+  }, [baseAnnotations]);
   const hLineRef = useRef(null);
   const vLineRef = useRef(null);
   const crosshairPosRef = useRef({ x: -10, y: -10 });
@@ -270,6 +306,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
   const setLbContainer = useCallback((el) => { lbContainerRef.current = el; dialogTrapRef.current = el; }, [dialogTrapRef]);
   const lbPointers = useRef(new Map());
   const lbLastPinch = useRef(0);
+  const lbLastPinchMid = useRef(null); // C-M1 pinch anchor
   const lbDragged = useRef(false);
   const lbDownAt = useRef(null); // round 12: cumulative pan distance
   const lbCloseTimer = useRef(null); // round 12: click-close waits out a double-click
@@ -353,6 +390,30 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
     commitTimerRef.current = setTimeout(commitLb, 160);
   }, [clampLbPan, computePicRect, commitLb, writeStage]);
 
+  // Round 20 (C-M1): zoom keeping the picture point under the
+  // anchor fixed (cursor for wheel/double-click, pinch midpoint for
+  // pinch, container centre for buttons/keyboard). The pan is
+  // computed for the CLAMPED zoom, then clampLbPan still bounds it
+  // (at the edges the anchor necessarily drifts a little).
+  const applyAnchoredZoom = useCallback((zoom, anchorFrom, anchorTo = anchorFrom, commit = false) => {
+    const img = lbImgRef.current;
+    const size = contSizeRef.current ?? measureContainer();
+    if (!img || !size || !img.naturalWidth || !anchorFrom) { applyLbZoom(zoom, undefined, 1, commit); return; }
+    const fit = Math.min(size.width / img.naturalWidth, size.height / img.naturalHeight);
+    const z = Math.max(1, Math.min(8, zoom));
+    const pan = anchoredPan({
+      containerW: size.width, containerH: size.height,
+      fitW: img.naturalWidth * fit, fitH: img.naturalHeight * fit,
+      zoom: lbZoomRef.current, pan: lbPanRef.current, newZoom: z,
+      anchorFrom, anchorTo,
+    });
+    applyLbZoom(z, pan, 1, commit);
+  }, [applyLbZoom, measureContainer]);
+  const centreAnchor = useCallback(() => {
+    const size = contSizeRef.current ?? measureContainer();
+    return size ? { x: size.width / 2, y: size.height / 2 } : null;
+  }, [measureContainer]);
+
   // Fit rect + cached container size: measured on mount, on image
   // load and on container resize ONLY — never per zoom frame (the
   // old effect depended on lbZoom/lbPan and rebuilt its
@@ -391,8 +452,12 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
     const fit = Math.min(size.width / img.naturalWidth, size.height / img.naturalHeight);
     // Scan fix #20: for a chart smaller than the viewport, fit > 1, so
     // 1/fit is below the usual zoom floor of 1 and the button used to
-    // no-op. Pass 1/fit as the floor so 1:1 pixels are reachable.
-    applyLbZoom(1 / fit, { x: 0, y: 0 }, Math.min(1, 1 / fit), true);
+    // no-op. Pass it as the floor so 1:1 pixels are reachable.
+    // Round 20 (C-M7): true 1:1 is one image pixel per DEVICE pixel —
+    // at 125/150% Windows scaling the old CSS-px maths resampled the
+    // chart and the label lied by the devicePixelRatio.
+    const z = oneToOneZoom(fit, window.devicePixelRatio);
+    applyLbZoom(z, { x: 0, y: 0 }, Math.min(1, z), true);
   }, [applyLbZoom, measureContainer]);
 
   const lbResetZoom = useCallback(() => applyLbZoom(1, { x: 0, y: 0 }, 1, true), [applyLbZoom]);
@@ -414,11 +479,12 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
     if (!cont) return;
     const onWheel = (e) => {
       e.preventDefault();
-      applyLbZoom(lbZoomRef.current * Math.exp(-e.deltaY * 0.0015));
+      // C-M1: zoom into the candle under the cursor.
+      applyAnchoredZoom(lbZoomRef.current * Math.exp(-e.deltaY * 0.0015), { x: e.clientX, y: e.clientY });
     };
     cont.addEventListener('wheel', onWheel, { passive: false });
     return () => cont.removeEventListener('wheel', onWheel);
-  }, [applyLbZoom]);
+  }, [applyAnchoredZoom]);
 
 
   const onLbPointerDown = (e) => {
@@ -428,6 +494,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
     if (lbPointers.current.size === 2) {
       const pts = [...lbPointers.current.values()];
       lbLastPinch.current = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      lbLastPinchMid.current = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
     }
   };
   const onLbPointerMove = (e) => {
@@ -437,10 +504,14 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
     if (lbPointers.current.size === 2) {
       const pts = [...lbPointers.current.values()];
       const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      const mid = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
       if (lbLastPinch.current > 0 && dist > 0) {
-        applyLbZoom(lbZoomRef.current * (dist / lbLastPinch.current));
+        // C-M1: anchor on the pinch midpoint (old -> new, so the
+        // picture follows the fingers as they move, not just spread).
+        applyAnchoredZoom(lbZoomRef.current * (dist / lbLastPinch.current), lbLastPinchMid.current ?? mid, mid);
       }
       lbLastPinch.current = dist;
+      lbLastPinchMid.current = mid;
       return;
     }
     // Drag to pan (only meaningful when zoomed in).
@@ -456,7 +527,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
   };
   const onLbPointerUp = (e) => {
     lbPointers.current.delete(e.pointerId);
-    if (lbPointers.current.size < 2) lbLastPinch.current = 0;
+    if (lbPointers.current.size < 2) { lbLastPinch.current = 0; lbLastPinchMid.current = null; }
     if (lbPointers.current.size === 0) commitLb(); // gesture end: one state commit
   };
 
@@ -477,8 +548,8 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
       }
       // Round 12 keyboard zoom (never while typing).
       if (ae?.tagName !== 'TEXTAREA' && ae?.tagName !== 'INPUT' && !ae?.isContentEditable) {
-        if (e.key === '+' || e.key === '=') applyLbZoom(lbZoomRef.current * 1.25, undefined, 1, true);
-        else if (e.key === '-' || e.key === '_') applyLbZoom(lbZoomRef.current / 1.25, undefined, 1, true);
+        if (e.key === '+' || e.key === '=') applyAnchoredZoom(lbZoomRef.current * 1.25, centreAnchor(), undefined, true);
+        else if (e.key === '-' || e.key === '_') applyAnchoredZoom(lbZoomRef.current / 1.25, centreAnchor(), undefined, true);
         else if (e.key === '0') lbResetZoom();
       }
     };
@@ -491,7 +562,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
       document.body.style.overflow = prevOverflow;
       lenisRef?.current?.start();
     };
-  }, [lenisRef, applyLbZoom, lbResetZoom]);
+  }, [lenisRef, applyAnchoredZoom, centreAnchor, lbResetZoom]);
 
   /* ── Chart annotations (lightbox only) ─────────────────────────────
      A mark is { id, type, x, y, text? } with x/y in % of the displayed
@@ -589,7 +660,24 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
   // Marks persist through the parent (detail page: per week+day;
   // event grid: inside the cell). Awaited by the parent — a mark
   // placed then a reload in the same instant must not lose it.
-  const persistAnnotations = onPersistAnnotations;
+  // C-M4: any non-typing persist carries the draft text with it
+  // (handlers build `next` from the draft-merged annotations) and
+  // cancels the pending typing persist. The draft itself is dropped
+  // by the catch-up effect once the parent state lands.
+  const persistAnnotations = useCallback((next) => {
+    if (annDraftTimerRef.current) { clearTimeout(annDraftTimerRef.current); annDraftTimerRef.current = null; }
+    return onPersistAnnotations(next);
+  }, [onPersistAnnotations]);
+  const flushAnnText = useCallback(() => {
+    if (annDraftTimerRef.current) { clearTimeout(annDraftTimerRef.current); annDraftTimerRef.current = null; }
+    if (Object.keys(annDraftsRef.current).length) onPersistAnnotations(annotationsRef.current);
+  }, [onPersistAnnotations]);
+  // Close/unmount mid-typing must not lose the draft.
+  useEffect(() => () => {
+    if (annDraftTimerRef.current) clearTimeout(annDraftTimerRef.current);
+    if (Object.keys(annDraftsRef.current).length) onPersistAnnotations(annotationsRef.current);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Download the chart at full original quality, with the annotation
   // marks baked in. The export composites on a native-size canvas from
@@ -1018,8 +1106,17 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
         taEl.style.height = '';
       }
     }
-    persistAnnotations(annotations.map((a) => (a.id === id ? { ...a, text, ...(nextH != null ? { h: nextH } : {}) } : a)));
-  }, [annotations, persistAnnotations]);
+    // C-M4: draft locally, persist debounced — the parent page /
+    // event grid does not re-render per keystroke.
+    const nextDrafts = { ...annDraftsRef.current, [id]: { text, ...(nextH != null ? { h: nextH } : (annDraftsRef.current[id]?.h != null ? { h: annDraftsRef.current[id].h } : {})) } };
+    annDraftsRef.current = nextDrafts;
+    setAnnDrafts(nextDrafts);
+    if (annDraftTimerRef.current) clearTimeout(annDraftTimerRef.current);
+    annDraftTimerRef.current = setTimeout(() => {
+      annDraftTimerRef.current = null;
+      onPersistAnnotations(annotationsRef.current);
+    }, 400);
+  }, [annotations, onPersistAnnotations]);
 
   // Grow a comment box to fit its text (up to 200px, then it scrolls).
   const autoGrowComment = (el) => {
@@ -1281,7 +1378,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
     onTrendEndPointerUp, trendMouseDown, trendPointerMove, trendPointerUp,
     trendPointerCancel, trendBodyPointerDown, commentMouseDown,
     commentPointerMove, commentPointerUp, commentPointerCancel,
-    commentPointerDown, placeCursorInComment, updateAnnText,
+    commentPointerDown, placeCursorInComment, updateAnnText, flushAnnText,
     autoGrowComment, startResize, onResizePointerMove, onResizePointerUp,
     clearFocus: () => setFocusAnnId(null),
     markFocus, markKeyDown,
@@ -1351,7 +1448,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
               || t?.dataset?.testid === 'ann-overlay';
             if (!onPicture) return;
             cancelLbClose();
-            if (lbZoomRef.current > 1) lbResetZoom(); else applyLbZoom(2, undefined, 1, true);
+            if (lbZoomRef.current > 1) lbResetZoom(); else applyAnchoredZoom(2, { x: e.clientX, y: e.clientY }, undefined, true);
           }}
         >
           {/* Crosshair Lines */}
@@ -1529,9 +1626,9 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
           </div>
           {/* Zoom controls */}
           <div className="lb-glass-panel absolute bottom-4 left-1/2 -translate-x-1/2 z-[60] flex items-center gap-1 rounded-full px-2 py-1" data-testid="lightbox-zoom-controls">
-            <button onClick={(e) => { e.stopPropagation(); applyLbZoom(lbZoomRef.current / 1.25, undefined, 1, true); }} data-testid="lightbox-zoom-out" aria-label="Zoom out" className="lb-glass-btn w-8 h-8 rounded-full flex items-center justify-center"><span aria-hidden="true" className="material-symbols-outlined text-[18px]">zoom_out</span></button>
+            <button onClick={(e) => { e.stopPropagation(); applyAnchoredZoom(lbZoomRef.current / 1.25, centreAnchor(), undefined, true); }} data-testid="lightbox-zoom-out" aria-label="Zoom out" className="lb-glass-btn w-8 h-8 rounded-full flex items-center justify-center"><span aria-hidden="true" className="material-symbols-outlined text-[18px]">zoom_out</span></button>
             <button onClick={(e) => { e.stopPropagation(); lbResetZoom(); }} data-testid="lightbox-zoom-fit" aria-label="Fit to screen" className="lb-glass-btn px-2 h-8 rounded-full text-[12px] font-label-md"><span ref={zoomLabelRef} aria-live="polite" data-testid="lightbox-zoom-label">{Math.round(lbZoom * 100)}%</span></button>
-            <button onClick={(e) => { e.stopPropagation(); applyLbZoom(lbZoomRef.current * 1.25, undefined, 1, true); }} data-testid="lightbox-zoom-in" aria-label="Zoom in" className="lb-glass-btn w-8 h-8 rounded-full flex items-center justify-center"><span aria-hidden="true" className="material-symbols-outlined text-[18px]">zoom_in</span></button>
+            <button onClick={(e) => { e.stopPropagation(); applyAnchoredZoom(lbZoomRef.current * 1.25, centreAnchor(), undefined, true); }} data-testid="lightbox-zoom-in" aria-label="Zoom in" className="lb-glass-btn w-8 h-8 rounded-full flex items-center justify-center"><span aria-hidden="true" className="material-symbols-outlined text-[18px]">zoom_in</span></button>
             <button onClick={(e) => { e.stopPropagation(); lbZoomToOneToOne(); }} data-testid="lightbox-zoom-1-1" aria-label="Show at 1:1 pixels" title="1:1 pixels" className="lb-glass-btn px-2 h-8 rounded-full text-[12px] font-label-md">1:1</button>
           </div>
         </div>

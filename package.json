@@ -17,7 +17,8 @@
     "test:unit": "vitest run",
     "test:unit:coverage": "vitest run --coverage",
     "test:e2e:dist": "npm run build && node scripts/verify-dist.cjs && playwright test --config playwright.dist.config.js",
-    "verify-dist": "node scripts/verify-dist.cjs"
+    "verify-dist": "node scripts/verify-dist.cjs",
+    "test:e2e:packaged": "npm run build && node scripts/verify-dist.cjs && playwright test tests/electron-packaging.spec.js tests/stability-round-16.spec.js && playwright test --config playwright.dist.config.js"
   },
   "build": {
     "appId": "com.snowball.tradingjournal",
@@ -70,10 +71,8 @@
     "@fontsource/inter": "^5.3.0",
     "idb-keyval": "^6.3.0",
     "lenis": "^1.3.26",
-    "quill-image-resize-module-react": "^3.0.0",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
-    "react-is": "^19.2.8",
     "react-quill-new": "^3.8.3",
     "react-router-dom": "^7.18.3",
     "react-virtuoso": "^4.18.12"

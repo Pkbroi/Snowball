@@ -103,6 +103,103 @@ export function sniffImageMime(bytes) {
   return null;
 }
 
+/* Round 18 A-H1: ONE dimension/pixel cap for every intake path.
+ * Upload/drop enforced 16384px / 100MP (exportChart) but import and
+ * export decode-validation had no cap: a tiny-compressed
+ * 20000x20000 PNG in a backup was fully decoded in batches on
+ * import, stored, then decoded again on display/download — an OOM
+ * waiting for a file. The constants live here (the pure module the
+ * backup worker also runs); exportChart re-exports them so the
+ * upload cap and the backup cap can never drift apart. */
+export const MAX_IMAGE_DIMENSION = 16384;
+export const MAX_IMAGE_PIXELS = 100_000_000;
+export const isImageSizeAllowed = (width, height) =>
+  Number.isFinite(width) && Number.isFinite(height)
+  && width > 0 && height > 0
+  && width <= MAX_IMAGE_DIMENSION && height <= MAX_IMAGE_DIMENSION
+  && width * height <= MAX_IMAGE_PIXELS;
+
+/** Read pixel dimensions from the image HEADER, without decoding.
+ *  The cap must bite before createImageBitmap expands the pixels.
+ *  Covers PNG/JPEG/GIF/WebP/BMP/ICO/SVG/AVIF(ispe); returns null
+ *  when the header carries no readable size (caller then checks
+ *  the decoded bitmap's size, still before storing anything). */
+export function sniffImageDimensions(bytes, mime = sniffImageMime(bytes)) {
+  if (!bytes || bytes.length < 10 || !mime) return null;
+  const u16le = (o) => bytes[o] | (bytes[o + 1] << 8);
+  const u16be = (o) => (bytes[o] << 8) | bytes[o + 1];
+  const u32le = (o) => (bytes[o] | (bytes[o + 1] << 8) | (bytes[o + 2] << 16) | (bytes[o + 3] << 24)) >>> 0;
+  const u32be = (o) => ((bytes[o] << 24) | (bytes[o + 1] << 16) | (bytes[o + 2] << 8) | bytes[o + 3]) >>> 0;
+  const ok = (width, height) => (width > 0 && height > 0 ? { width, height } : null);
+  try {
+    if (mime === 'image/png' && bytes.length >= 24) return ok(u32be(16), u32be(20)); // IHDR
+    if (mime === 'image/gif') return ok(u16le(6), u16le(8));
+    if (mime === 'image/bmp' && bytes.length >= 26) {
+      const dib = u32le(14);
+      if (dib >= 40) return ok(Math.abs(u32le(18) | 0), Math.abs(u32le(22) | 0));
+      return ok(u16le(18), u16le(20)); // BITMAPCOREHEADER
+    }
+    if (mime === 'image/x-icon') return ok(bytes[6] || 256, bytes[7] || 256);
+    if (mime === 'image/jpeg') {
+      // Walk segments to the first SOFn (start of frame).
+      let o = 2;
+      while (o + 9 < bytes.length) {
+        if (bytes[o] !== 0xff) { o++; continue; }
+        const marker = bytes[o + 1];
+        if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+          return ok(u16be(o + 7), u16be(o + 5));
+        }
+        if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { o += 2; continue; }
+        const len = u16be(o + 2);
+        if (len < 2) return null;
+        o += 2 + len;
+      }
+      return null;
+    }
+    if (mime === 'image/webp' && bytes.length >= 30) {
+      const fourcc = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+      if (fourcc === 'VP8X') {
+        const w = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+        const h = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+        return ok(w, h);
+      }
+      if (fourcc === 'VP8L' && bytes[20] === 0x2f) {
+        const bits = u32le(21);
+        return ok(1 + (bits & 0x3fff), 1 + ((bits >> 14) & 0x3fff));
+      }
+      if (fourcc === 'VP8 ' && bytes.length >= 30) {
+        return ok(u16le(26) & 0x3fff, u16le(28) & 0x3fff);
+      }
+      return null;
+    }
+    if (mime === 'image/avif') {
+      // Find the ispe box (image spatial extents) in the head.
+      const limit = Math.min(bytes.length - 12, 65536);
+      for (let o = 4; o < limit; o++) {
+        if (bytes[o] === 0x69 && bytes[o + 1] === 0x73 && bytes[o + 2] === 0x70 && bytes[o + 3] === 0x65) {
+          return ok(u32be(o + 8), u32be(o + 12)); // version/flags, then w/h
+        }
+      }
+      return null;
+    }
+    if (mime === 'image/svg+xml') {
+      const head = new TextDecoder('utf-8', { fatal: false }).decode(bytes.slice(0, 4096));
+      const tag = /<svg\b[^>]*>/i.exec(head)?.[0] ?? '';
+      const num = (name) => {
+        const m = new RegExp(`\\b${name}\\s*=\\s*["']\\s*([0-9]*\\.?[0-9]+)(?:px)?\\s*["']`, 'i').exec(tag);
+        return m ? Math.ceil(Number(m[1])) : null;
+      };
+      const w = num('width');
+      const h = num('height');
+      if (w && h) return ok(w, h);
+      const vb = /viewBox\s*=\s*["']\s*[-\d.]+\s+[-\d.]+\s+([\d.]+)\s+([\d.]+)\s*["']/i.exec(tag);
+      if (vb) return ok(Math.ceil(Number(vb[1])), Math.ceil(Number(vb[2])));
+      return null;
+    }
+  } catch { return null; }
+  return null;
+}
+
 /** Canonicalise ANY legacy stored image shape to a Blob, byte-for-
  *  byte (round 10 urgent: a real journal export failed at 18/317 on
  *  a chart stored in a shape round 9 didn't recognise — neither
@@ -224,7 +321,7 @@ export async function canonicaliseStoredImageBytes(value) {
  *  Returns the sniffed mime; throws when the bytes are not a
  *  decodable image. SVG skips the bitmap decode (support varies;
  *  the sniff already proved an <svg root). */
-export async function validateImageBlob(blob, knownBytes = null) {
+export async function validateImageBlob(blob, knownBytes = null, decodeFn = null) {
   if (!blob || blob.size === 0) throw new Error('empty image');
   // Round 15 M6: sniff from a 1KB slice, not a full arrayBuffer copy
   // of every chart. Callers that already hold the bytes (hashing)
@@ -234,6 +331,18 @@ export async function validateImageBlob(blob, knownBytes = null) {
     : new Uint8Array(await blob.slice(0, 1024).arrayBuffer());
   const mime = sniffImageMime(head);
   if (!mime) throw new Error('not image data');
+  // Round 18 A-H1: dimension/pixel cap, same limits as upload.
+  // Header dims first so an oversize image is refused BEFORE the
+  // bitmap decode below expands it. The full bytes (when the
+  // caller holds them) let the JPEG segment walk / AVIF ispe scan
+  // see past the 1KB sniff slice.
+  const headerDims = sniffImageDimensions(knownBytes ?? head, mime);
+  if (headerDims && !isImageSizeAllowed(headerDims.width, headerDims.height)) {
+    const err = new Error(`image is ${headerDims.width}x${headerDims.height}, over the ${MAX_IMAGE_DIMENSION}px / ${MAX_IMAGE_PIXELS / 1_000_000}MP limit`);
+    err.code = 'IMAGE_TOO_LARGE';
+    err.dimensions = headerDims;
+    throw err;
+  }
   // Round 15 M9 policy, explicit: HEIC/HEIF cannot be displayed by
   // the app's Chromium — reject by name instead of restoring a
   // broken chart (the bitmap decode below rejected it anyway, with
@@ -250,15 +359,41 @@ export async function validateImageBlob(blob, knownBytes = null) {
     }
     return mime;
   }
+  // Round 20 (A-M3): export passes a worker decodeFn so validation
+  // bitmaps never expand on the main thread. decodeFn resolves
+  // { ok, width, height }, or null when no worker is available —
+  // then the main-thread decode below runs as before.
+  if (decodeFn) {
+    const decoded = await decodeFn(blob);
+    if (decoded) {
+      if (!decoded.ok) throw new Error('image cannot be decoded');
+      if (decoded.width && !isImageSizeAllowed(decoded.width, decoded.height)) {
+        const err = new Error(`image is ${decoded.width}x${decoded.height}, over the ${MAX_IMAGE_DIMENSION}px / ${MAX_IMAGE_PIXELS / 1_000_000}MP limit`);
+        err.code = 'IMAGE_TOO_LARGE';
+        err.dimensions = { width: decoded.width, height: decoded.height };
+        throw err;
+      }
+      return mime;
+    }
+  }
   if (typeof createImageBitmap === 'function') {
     let bitmap = null;
     try {
       bitmap = await createImageBitmap(blob);
     } catch {
       throw new Error('image cannot be decoded');
-    } finally {
-      bitmap?.close?.();
     }
+    // Header carried no readable size: the decoded bitmap is the
+    // last chance to enforce the cap before the caller stores it.
+    if (bitmap && !isImageSizeAllowed(bitmap.width, bitmap.height)) {
+      const dims = { width: bitmap.width, height: bitmap.height };
+      bitmap.close?.();
+      const err = new Error(`image is ${dims.width}x${dims.height}, over the ${MAX_IMAGE_DIMENSION}px / ${MAX_IMAGE_PIXELS / 1_000_000}MP limit`);
+      err.code = 'IMAGE_TOO_LARGE';
+      err.dimensions = dims;
+      throw err;
+    }
+    bitmap?.close?.();
   }
   return mime;
 }
@@ -419,6 +554,12 @@ export function validateBackupShapes(otherEntries) {
 
 const dsPrefixFor = (id) => `sb_ds_${id}__`;
 
+/* Round 21 A-M20: the legacy flat-key shapes a pre-datasets backup
+   can carry. Anything else sb_* is unknown (future format / global)
+   and must not be prefix-mangled into a ghost dataset key. */
+const isKnownLegacyKey = (k) => /^sb_(wk|notes|rem|date|tags|meta|ann|rules|wlbl|img|thumb|med)_/.test(k)
+  || k === 'sb_extra_weeks' || k === 'sb_eval_params';
+
 /**
  * Parse a backup JSON string and validate + normalise it, decoding every
  * image to a Blob. Throws the same errors importDatabase used to throw,
@@ -436,7 +577,7 @@ const dsPrefixFor = (id) => `sb_ds_${id}__`;
  */
 export const parseBackup = async (
   jsonString,
-  { currentDataset, datasets, defaultDatasetId, currentGroups = [], currentEvents = [] },
+  { currentDataset, datasets, defaultDatasetId, currentGroups = [], currentEvents = [], currentGroupsRaw = null, currentEventsRaw = null },
 ) => {
   let data;
   try {
@@ -514,6 +655,53 @@ export const parseBackup = async (
   const orphanImages = manifestList('orphanImages');
   const danglingEventPictures = manifestList('danglingEventPictures');
   const malformedEventPictures = manifestList('malformedEventPictures');
+  // Round 18 A-H1: a stored chart over the dimension cap is
+  // preserved exact in the backup (export never rejects a stored
+  // value) and named here; import restores it byte-for-byte with a
+  // warning, without decode-expanding it. An UNLISTED oversize
+  // image rejects pre-wipe in the decode loop.
+  const oversizeImages = manifestList('oversize');
+  // Round 18 A-H2: export names every chart whose original was
+  // already missing and whose surviving thumb/medium tier was
+  // promoted to the image entry: { imgKey: 'medium' | 'thumbnail' }.
+  const promotedManifest = (() => {
+    const v = manifestEntry?.[1]?.promoted;
+    if (v === undefined) return {};
+    if (!v || typeof v !== 'object' || Array.isArray(v)
+      || Object.entries(v).some(([k, t]) => typeof k !== 'string' || (t !== 'medium' && t !== 'thumbnail'))) {
+      throw new Error('Invalid backup: the checksum manifest is malformed. Nothing was changed.');
+    }
+    return v;
+  })();
+  // Round 21 A-M10: preserved-entry fidelity + manifest trust.
+  // preservedTypes names each preserved non-image's exact shape
+  // (Blob mime / typed-array / ArrayBuffer) so import restores it
+  // instead of a bare Blob. Cross-checks: preserve-lists may only
+  // name keys of the right kind — a crafted backup marking a
+  // week-doc key preservedNonImages (shape-exempt) or a non-image
+  // key unreadable (decode-exempt) is rejected pre-wipe.
+  const preservedTypes = (() => {
+    const v = manifestEntry?.[1]?.preservedTypes;
+    if (v === undefined) return {};
+    if (!v || typeof v !== 'object' || Array.isArray(v)
+      || Object.entries(v).some(([k, t]) => typeof k !== 'string' || !t || typeof t !== 'object'
+        || (t.blobType !== undefined && typeof t.blobType !== 'string')
+        || (t.shape !== undefined && typeof t.shape !== 'string'))) {
+      throw new Error('Invalid backup: the checksum manifest is malformed. Nothing was changed.');
+    }
+    return v;
+  })();
+  const nonJsonValues = manifestList('nonJsonValues');
+  for (const k of [...unreadableImages, ...rawValueImages, ...oversizeImages, ...Object.keys(promotedManifest)]) {
+    if (!isImageKey(k)) {
+      throw new Error(`Invalid backup: the checksum manifest names "${k}" as a preserved image, but it is not an image entry. Nothing was changed.`);
+    }
+  }
+  for (const k of preservedNonImages) {
+    if (isImageKey(k)) {
+      throw new Error(`Invalid backup: the checksum manifest names "${k}" as a preserved non-image, but it is an image entry. Nothing was changed.`);
+    }
+  }
   const warnings = [];
   if (!manifestEntry) {
     warnings.push('This backup has no checksum manifest, so its contents could not be verified. It was imported as-is.');
@@ -522,6 +710,8 @@ export const parseBackup = async (
   const hasRegistry = data.some(([k]) => k === 'sb_datasets');
 
   let normalised = [];
+  const unknownKeys = []; // A-M20: dropped, warned, manifest-exempt
+  const keptGlobalKeys = new Set(); // A-M19: globals kept from current DB, not from the file
   let wipeAll = false;
   let wipePrefix = null;
   // The target dataset of a single-dataset / legacy backup: only becomes
@@ -575,9 +765,40 @@ export const parseBackup = async (
       if (k === 'sb_dataset' || k === 'sb_backup_manifest' || typeof k !== 'string' || !k.startsWith('sb_')) continue;
       if (k === 'sb_datasets' || k === 'sb_current_dataset' || k === 'sb_groups' || k === 'sb_events' || k.startsWith('sb_ds_') || k.startsWith('sb_ev_')) {
         normalised.push([k, v]);
-      } else {
+      } else if (isKnownLegacyKey(k)) {
         normalised.push([`${dsPrefixFor(defaultDatasetId)}${k.slice(3)}`, v]);
+      } else {
+        // Round 21 A-M20: an unknown sb_* key (future format) was
+        // rewritten under the default dataset as a ghost key
+        // nothing reads, carried in every later backup. Drop it
+        // with a warning instead; manifest coverage exempts it.
+        unknownKeys.push(k);
       }
+    }
+    // Round 18 A-M19: a whole-database backup MISSING a global
+    // (sb_groups / sb_events / sb_current_dataset — old or
+    // hand-made files; a v2 manifest listing them is caught by
+    // the coverage check below) used to import "successfully"
+    // while the wipe silently cleared the current groups/events
+    // and reset the selection. Missing now means KEEP the current
+    // value, named in a warning — never silently cleared. The
+    // kept entries ride otherEntries so the wipe rewrites them.
+    if (!data.some(([k]) => k === 'sb_groups')) {
+      normalised.push(['sb_groups', Array.isArray(currentGroupsRaw) ? currentGroupsRaw : currentGroups]);
+      keptGlobalKeys.add('sb_groups');
+      warnings.push('This backup contained no groups list (sb_groups), so your current groups were kept instead of being cleared.');
+    }
+    if (!data.some(([k]) => k === 'sb_events')) {
+      normalised.push(['sb_events', Array.isArray(currentEventsRaw) ? currentEventsRaw : currentEvents]);
+      keptGlobalKeys.add('sb_events');
+      warnings.push('This backup contained no events list (sb_events), so your current events were kept instead of being cleared.');
+    }
+    if (currentEntry === undefined) {
+      const keep = registry.some((d) => d.id === currentDataset?.id) ? currentDataset.id : registry[0].id;
+      normalised.push(['sb_current_dataset', keep]);
+      keptGlobalKeys.add('sb_current_dataset');
+      warnings.push('This backup did not name a current dataset (sb_current_dataset), so the journal opens on '
+        + (keep === currentDataset?.id ? 'your current dataset.' : 'the first dataset in the backup.'));
     }
   } else {
     // Scan fix #2: a malformed dataset marker would register a broken
@@ -606,8 +827,14 @@ export const parseBackup = async (
         // carrying them used to have them mangled under the dataset
         // prefix (sb_ds_<id>__groups), where nothing ever read them.
         normalised.push([k, v]);
-      } else {
+      } else if (isKnownLegacyKey(k)) {
         normalised.push([`${targetPrefix}${k.slice(3)}`, v]); // legacy flat key
+      } else {
+        // Round 21 A-M20: sb_current_dataset / unknown sb_* in a
+        // single-dataset backup were prefix-mangled into ghost
+        // keys. The target dataset is selected below regardless;
+        // unknown keys drop with a warning.
+        unknownKeys.push(k);
       }
     }
     // Register the target dataset if it is new, and select it — after import
@@ -634,7 +861,10 @@ export const parseBackup = async (
   // entries are added, and a conflicting event's backup grid /
   // pictures are dropped so the current event is untouched.
   const preMergeValues = new Map(); // key -> backup value, for manifest hash checks
-  const droppedKeys = new Set(); // intentionally dropped: manifest-exempt
+  const droppedKeys = new Set(unknownKeys); // intentionally dropped: manifest-exempt
+  if (unknownKeys.length) {
+    warnings.push(`${unknownKeys.length} entr${unknownKeys.length === 1 ? 'y' : 'ies'} in the backup ${unknownKeys.length === 1 ? 'was' : 'were'} not recognised and ${unknownKeys.length === 1 ? 'was' : 'were'} not imported: ${unknownKeys.join(', ')}`);
+  }
   if (!wipeAll) {
     const mergeRegistry = (key, current) => {
       const entry = normalised.find(([k]) => k === key);
@@ -672,7 +902,7 @@ export const parseBackup = async (
   // Reject before the wipe instead. Event data keys must name a
   // registered event when a registry is present.
   const groupsEntry = normalised.find(([k]) => k === 'sb_groups');
-  if (groupsEntry !== undefined) {
+  if (groupsEntry !== undefined && !keptGlobalKeys.has('sb_groups')) {
     const g = groupsEntry[1];
     const ok = Array.isArray(g) && g.every((x) => x && typeof x === 'object'
       && isValidId(x.id) && typeof x.name === 'string' && x.name !== ''
@@ -681,8 +911,8 @@ export const parseBackup = async (
     if (!ok) throw new Error('Invalid backup: the groups list (sb_groups) is malformed. Nothing was changed.');
   }
   const eventsEntry = normalised.find(([k]) => k === 'sb_events');
-  let eventIds = null;
-  if (eventsEntry !== undefined) {
+  let eventIds = keptGlobalKeys.has('sb_events') ? new Set(currentEvents.map((x) => x.id)) : null;
+  if (eventsEntry !== undefined && !keptGlobalKeys.has('sb_events')) {
     const ev = eventsEntry[1];
     const ok = Array.isArray(ev) && ev.every((x) => x && typeof x === 'object'
       && isValidId(x.id) && typeof x.name === 'string' && x.name !== ''
@@ -870,6 +1100,17 @@ export const parseBackup = async (
       }
       let blob = canon.blob;
       let sniffed;
+      if (oversizeImages.has(k)) {
+        // Round 18 A-H1: manifest-named oversize chart — exact
+        // bytes restored, never decode-expanded here. Display and
+        // PNG download enforce the cap at render time instead.
+        await verifyHash(k, manifest?.[k], parsed.bytes);
+        if (manifestEntries) await verifyHash(k, manifestEntries[k], parsed.bytes);
+        imageBlobs.set(k, blob);
+        const dims = sniffImageDimensions(parsed.bytes);
+        warnings.push(`The chart stored under "${k}" is ${dims ? `${dims.width}x${dims.height}` : 'larger than the display limit'}, over the ${MAX_IMAGE_DIMENSION}px / ${MAX_IMAGE_PIXELS / 1_000_000}MP limit; its exact bytes were preserved and restored (it may not display or download as PNG).`);
+        return;
+      }
       if (unreadableImages.has(k)) {
         // Preserved unreadable chart: exact bytes, no decode gate.
         await verifyHash(k, manifest?.[k], parsed.bytes);
@@ -880,10 +1121,18 @@ export const parseBackup = async (
       }
       try {
         sniffed = await validateImageBlob(blob, parsed.bytes);
-      } catch {
+      } catch (err) {
+        // Round 18 A-H1: unlisted oversize rejects pre-wipe by
+        // name/dimensions (header check — nothing was decoded).
+        if (err?.code === 'IMAGE_TOO_LARGE') {
+          throw new Error(`Invalid backup: the image stored under "${k}" is ${err.dimensions.width}x${err.dimensions.height}, over the ${MAX_IMAGE_DIMENSION}px / ${MAX_IMAGE_PIXELS / 1_000_000}MP limit applied to uploads. Nothing was changed.`);
+        }
         const declaredImage = typeof v === 'string' && v.startsWith('data:image/');
         const reason = (sniffImageMime(parsed.bytes) || declaredImage) ? 'not a decodable image' : 'not image data';
         throw new Error(`Invalid backup: the image stored under "${k}" is corrupted (${reason}). Nothing was changed.`);
+      }
+      if (promotedManifest[k]) {
+        warnings.push(`The original of ${k} was already missing when this backup was made, so its surviving ${promotedManifest[k]} copy was restored instead — that chart is not at full original quality.`);
       }
       // Bytes are truth: a mislabelled mime is corrected, not stored.
       if (sniffed !== parsed.mime) blob = new Blob([parsed.bytes], { type: sniffed });
@@ -913,7 +1162,7 @@ export const parseBackup = async (
   // backup = tampering (single-dataset normalisation adds registry
   // entries the manifest never saw, so coverage is whole-DB only).
   if (manifestEntries) {
-    const presentKeys = new Set([...otherEntries.map(([k]) => k), ...presentAllImg]);
+    const presentKeys = new Set([...otherEntries.map(([k]) => k).filter((k) => !keptGlobalKeys.has(k)), ...presentAllImg]);
     const absent = Object.keys(manifestEntries).filter((k) => !presentKeys.has(k) && !isDerivedKey(k) && !droppedKeys.has(k));
     if (absent.length > 0) {
       throw new Error(`Invalid backup: ${absent.length} entr${absent.length === 1 ? 'y' : 'ies'} listed in the checksum manifest are missing from the file — it is truncated or corrupted. Nothing was changed.`);
@@ -930,9 +1179,23 @@ export const parseBackup = async (
         if (preservedNonImages.has(k) && typeof v === 'string' && v.startsWith('data:application/octet-stream;base64,')) {
           const bytes = base64ToBytesChunked(v.slice('data:application/octet-stream;base64,'.length));
           await verifyHash(k, manifestEntries[k], bytes);
-          entry[1] = new Blob([bytes]);
+          // A-M10: restore the exact shape export recorded.
+          const shape = preservedTypes[k];
+          const TYPED = { Uint8Array, Int8Array, Uint16Array, Int16Array, Uint32Array, Int32Array, Float32Array, Float64Array, Uint8ClampedArray };
+          if (shape?.shape === 'ArrayBuffer') entry[1] = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+          else if (shape?.shape && TYPED[shape.shape]) entry[1] = new TYPED[shape.shape](bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+          else entry[1] = new Blob([bytes], { type: shape?.blobType || '' });
           warnings.push(`Data stored under "${k}" was preserved and restored exactly as stored.`);
           return;
+        }
+        if (preservedNonImages.has(k) && !(typeof v === 'string' && v.startsWith('data:'))) {
+          // A-M10: shape exemption is only for the preserved data
+          // forms export writes; anything else claiming it is a
+          // crafted bypass of shape validation.
+          throw new Error(`Invalid backup: the preserved entry stored under "${k}" is not in preserved form. Nothing was changed.`);
+        }
+        if (nonJsonValues.has(k)) {
+          warnings.push(`Data stored under "${k}" was backed up in text form and may not have restored exactly.`);
         }
         // Merged registries verify against the BACKUP's value.
         const original = preMergeValues.has(k) ? preMergeValues.get(k) : v;
@@ -944,5 +1207,5 @@ export const parseBackup = async (
     warnings.push('Checksums could not be verified in this browser, so the backup was imported unverified.');
   }
 
-  return { otherEntries, imageBlobs, importTargetId, wipeAll, wipePrefix, skippedEmptyImages, warnings };
+  return { otherEntries, imageBlobs, importTargetId, wipeAll, wipePrefix, skippedEmptyImages, warnings, keptGlobals: [...keptGlobalKeys] };
 };

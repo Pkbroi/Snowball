@@ -149,14 +149,21 @@ export const dayMatchesQuery = (parsed, day) => {
  * rem-only query would outline every day cell of a matching week instead
  * of just the remarks cell. False when the query has no day-level terms.
  */
+// Round 20 (B-M3): the rem-stripped query was rebuilt (arrays +
+// closures) for EVERY day of EVERY search pass. Cache it per parsed
+// query object — parseSearchQuery results are memoised by callers.
+const outlineCache = new WeakMap();
 export const dayOutlineMatchesQuery = (parsed, day) => {
   if (!parsed) return false;
-  const stripped = {
-    orGroups: parsed.orGroups
+  let stripped = outlineCache.get(parsed);
+  if (stripped === undefined) {
+    const orGroups = parsed.orGroups
       .map((group) => group.filter((term) => term.type !== 'remarks'))
-      .filter((group) => group.length > 0),
-  };
-  if (stripped.orGroups.length === 0) return false;
+      .filter((group) => group.length > 0);
+    stripped = orGroups.length ? { orGroups } : null;
+    outlineCache.set(parsed, stripped);
+  }
+  if (!stripped) return false;
   return dayMatchesQuery(stripped, day);
 };
 

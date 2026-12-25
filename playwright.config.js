@@ -1,5 +1,13 @@
 import { defineConfig, devices } from '@playwright/test';
 
+// Round 21 C-M5 (test-config honesty): traces are retained on
+// failure locally (trace:'on-first-retry' with retries:0 never
+// fired, so local failures had no trace), and the dev server is
+// NOT silently reused — a stale server could green the suite
+// against old code. Set SNOWBALL_REUSE_SERVER=1 to opt back in.
+// Packaged-shell specs (electron-packaging, stability-round-16,
+// dist-smoke) need a built dist/; `npm run test:e2e:packaged`
+// builds + verifies first so they run instead of skipping.
 export default defineConfig({
   testDir: './tests',
   fullyParallel: true,
@@ -9,7 +17,7 @@ export default defineConfig({
   reporter: 'html',
   use: {
     baseURL: 'http://localhost:5173',
-    trace: 'on-first-retry',
+    trace: 'retain-on-failure',
   },
   projects: [
     {
@@ -20,7 +28,7 @@ export default defineConfig({
   webServer: {
     command: 'npm run dev',
     url: 'http://localhost:5173',
-    reuseExistingServer: !process.env.CI,
+    reuseExistingServer: process.env.SNOWBALL_REUSE_SERVER === '1',
     timeout: 120 * 1000,
   },
 });

@@ -1,6 +1,6 @@
 import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
-import { getEventCellImage, getEventCellOriginalUrl, getEventGrid, saveEventGrid, scheduleEventGridSave, revokeEventCellImages, releaseEventCellImage, setEventCellImage, deleteEventCellImage, deleteEventColumn, deleteEventRow, onEventSaveStatus, getFailedEventSaves } from '../data/storage.js';
-import { validateDecodableImage, sanitizeAnnotations } from '../data/exportChart.js';
+import { getEventCellImage, getEventCellOriginalUrl, getEventGrid, saveEventGrid, scheduleEventGridSave, revokeEventCellImages, releaseEventCellImage, setEventCellImage, deleteEventCellImage, deleteEventColumn, deleteEventRow, onEventSaveStatus, getFailedEventSaves, healEventThumbTier } from '../data/storage.js';
+import { sanitizeAnnotations } from '../data/exportChart.js';
 import ChartLightbox from '../components/ChartLightbox.jsx';
 import ReadOnlyMarks from '../components/ReadOnlyMarks.jsx';
 import { openMenuFromKeyboard, useMenuPattern } from '../components/useDialogTrap.js';
@@ -72,57 +72,82 @@ const stripRow = (g, rowId) => (
    imported grid doc can carry null cells, ann:[null], duplicate
    row/column ids and huge w/h — each used to crash the render
    (cell.v.toLowerCase, ann.length on a non-array) or lay out a
-   kilometre-wide column. Valid grids pass through value-identical. */
-const sanitizeEventGrid = (g) => {
+   kilometre-wide column. Valid grids pass through value-identical.
+   Round 21 C-M8/A-M17: the 500x500 caps and duplicate/invalid drops
+   warn through `onWarn` (load points pass it; the next save persists
+   the cut, so silence was data loss), and unknown fields — grid,
+   column, row, cell, unknown cell types, cells under unknown
+   columns — are preserved verbatim instead of dropped on the next
+   save, like week-doc extras. Render guards already tolerate
+   unknown cell types (only t:'text'/'image' render content). */
+const sanitizeEventGrid = (g, onWarn = null) => {
   const fallback = {
     v: 1,
     cols: [{ id: 'c1', w: 180 }],
     rows: [{ id: 'r1', h: 120, cells: {} }],
   };
   if (!g || typeof g !== 'object' || !Array.isArray(g.cols) || !Array.isArray(g.rows)) return fallback;
+  const warn = (msg) => { if (onWarn) onWarn(msg); };
   const seenCols = new Set();
   const cols = [];
+  let droppedCols = 0;
   for (const c of g.cols) {
-    if (!c || typeof c !== 'object' || c.id == null || c.id === '') continue;
+    if (cols.length >= MAX_COLS) { droppedCols++; continue; }
+    if (!c || typeof c !== 'object' || c.id == null || c.id === '') { droppedCols++; continue; }
     const id = String(c.id);
-    if (seenCols.has(id)) continue;
+    if (seenCols.has(id)) { droppedCols++; continue; }
     seenCols.add(id);
-    cols.push({ id, w: Number.isFinite(c.w) ? Math.max(MIN_COL_W, Math.min(MAX_COL_W, c.w)) : 180 });
-    if (cols.length >= MAX_COLS) break;
+    cols.push({ ...c, id, w: Number.isFinite(c.w) ? Math.max(MIN_COL_W, Math.min(MAX_COL_W, c.w)) : 180 });
   }
   if (!cols.length) return fallback;
-  const colIds = new Set(cols.map((c) => c.id));
+  if (g.cols.length > MAX_COLS) {
+    warn(`This event grid had ${g.cols.length} columns, over the ${MAX_COLS}-column limit, so only the first ${MAX_COLS} columns were kept. The rest could not be kept.`);
+  } else if (droppedCols > 0) {
+    warn(`${droppedCols} damaged or duplicate column(s) in this event grid could not be kept.`);
+  }
   const seenRows = new Set();
   const rows = [];
+  let droppedRows = 0;
   for (const r of g.rows) {
-    if (!r || typeof r !== 'object' || r.id == null || r.id === '') continue;
+    if (rows.length >= MAX_ROWS) { droppedRows++; continue; }
+    if (!r || typeof r !== 'object' || r.id == null || r.id === '') { droppedRows++; continue; }
     const id = String(r.id);
-    if (seenRows.has(id)) continue;
+    if (seenRows.has(id)) { droppedRows++; continue; }
     seenRows.add(id);
     const cells = {};
     if (r.cells && typeof r.cells === 'object') {
       for (const [colId, cell] of Object.entries(r.cells)) {
-        if (!colIds.has(colId) || !cell || typeof cell !== 'object') continue;
+        if (!cell || typeof cell !== 'object') continue;
         if (cell.t === 'text') {
           cells[colId] = {
+            ...cell,
             t: 'text',
             v: typeof cell.v === 'string' ? cell.v : (Number.isFinite(cell.v) ? String(cell.v) : ''),
           };
         } else if (cell.t === 'image') {
-          const ann = sanitizeAnnotations(cell.ann);
-          cells[colId] = ann.length ? { t: 'image', ann } : { t: 'image' };
+          const ann = sanitizeAnnotations(cell.ann, onWarn);
+          const { ann: _ann, ...rest } = cell;
+          cells[colId] = ann.length ? { ...rest, t: 'image', ann } : { ...rest, t: 'image' };
+        } else {
+          cells[colId] = cell; // unknown/future cell type: preserved, renders empty
         }
       }
     }
     rows.push({
+      ...r,
       id,
       h: Number.isFinite(r.h) ? Math.max(MIN_ROW_H, Math.min(MAX_ROW_H, r.h)) : 120,
       cells,
     });
-    if (rows.length >= MAX_ROWS) break;
   }
   if (!rows.length) return fallback;
-  return { v: 1, cols, rows, ...(g.locked ? { locked: true } : {}) };
+  if (g.rows.length > MAX_ROWS) {
+    warn(`This event grid had ${g.rows.length} rows, over the ${MAX_ROWS}-row limit, so only the first ${MAX_ROWS} rows were kept. The rest could not be kept.`);
+  } else if (droppedRows > 0) {
+    warn(`${droppedRows} damaged or duplicate row(s) in this event grid could not be kept.`);
+  }
+  const { cols: _cols, rows: _rows, locked, ...gridRest } = g;
+  return { ...gridRest, v: g.v ?? 1, cols, rows, ...(locked ? { locked: true } : {}) };
 };
 
 /* MED 19: one memoised cell. The grid used to re-render every cell on
@@ -138,12 +163,15 @@ const EventCell = memo(function EventCell({
   // MED 19: report viewport proximity so the parent only fetches a
   // picture Blob when its cell is near the screen (lazy), instead of
   // decoding every full-res original on open.
+  const isImage = cell?.t === 'image';
   useEffect(() => {
     const el = rootRef.current;
     if (!el) return undefined;
     handlers.registerCell(key, el);
     return () => handlers.registerCell(key, null);
-  }, [key, handlers]);
+    // isImage: re-register when the cell becomes/stops being a
+    // picture so visibleKeys tracks pictures only (C-M2).
+  }, [key, handlers, isImage]);
 
   const ann = cell?.t === 'image' && Array.isArray(cell.ann) ? cell.ann : null;
   return (
@@ -151,6 +179,7 @@ const EventCell = memo(function EventCell({
       ref={rootRef}
       data-testid={`event-cell-${rowId}-${colId}`}
       data-cell-key={key}
+      data-cell-image={cell?.t === 'image' ? '1' : undefined}
       data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex}
       data-kb-enter={cell?.t === 'image' ? 'dblclick' : 'click'}
       tabIndex={0} role="button"
@@ -210,6 +239,7 @@ const EventCell = memo(function EventCell({
               const { naturalWidth: w, naturalHeight: h } = e.currentTarget;
               if (w && h) handlers.imgLoaded(key, w, h);
             }}
+            onError={() => handlers.imgError?.(key, rowId, colId, url)}
             className="w-full h-full object-contain pointer-events-none select-none"
           />
           {/* Marks from the fullscreen chart, read-only,
@@ -276,6 +306,23 @@ const EventCell = memo(function EventCell({
   );
 });
 
+/* Round 19 (C-M3): annotation preview state lives HERE, not in
+   EventGrid — a lightbox drag/resize/keyboard-move preview used to
+   setState on the whole grid, rebuilding the mounted window (up to
+   900 cells) every frame. Same isolation DetailLightbox gave the
+   detail page in round 14. Persist still goes through the parent. */
+function EventLightbox({ annotations, onPersistAnnotations, ...rest }) {
+  const [preview, setPreview] = useState(null);
+  return (
+    <ChartLightbox
+      {...rest}
+      annotations={preview ?? annotations}
+      onAnnotationsPreview={(ann) => setPreview(sanitizeAnnotations(ann))}
+      onPersistAnnotations={(next) => { setPreview(null); return onPersistAnnotations(next); }}
+    />
+  );
+}
+
 const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   const [grid, setGrid] = useState(null); // null = loading
   const [editing, setEditing] = useState(null); // { rowId, colId }
@@ -295,9 +342,9 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   // the viewport and a selected picture). kbNav scrolls + retries
   // for unmounted target cells, which then enter the window.
   const [win, setWin] = useState({ rows: { start: 0, end: 80 }, cols: { start: 0, end: 50 } });
-  const [previewAnn, setPreviewAnn] = useState(null); // { rowId, colId, ann } lightbox drag preview, local only
   const gridBodyRef = useRef(null);
-  const [lightboxOriginal, setLightboxOriginal] = useState(null);
+  const [lightboxOriginalEntry, setLightboxOriginalEntry] = useState(null); // { key, url }
+  const [lightboxOriginalSettledKey, setLightboxOriginalSettledKey] = useState(null);
   const gridRef = useRef(null);
   gridRef.current = grid;
   const resizeCleanupRef = useRef(null); // L7: active resize-drag listener cleanup
@@ -321,6 +368,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   // MED 20: negative cache — a picture cell whose Blob is missing
   // used to re-hit IndexedDB on every grid change / keystroke.
   const missingKeysRef = useRef(new Set());
+  const healedEventThumbsRef = useRef(new Set()); // A-M1 heal-once per broken URL
   const loadingKeysRef = useRef(new Set());
   const pictureSeqRef = useRef(new Map()); // key -> latest replace/delete sequence
   const deletingPictureRef = useRef(new Set());
@@ -380,7 +428,6 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     setMenu(null);
     setSelected(null);
     setLightboxCell(null);
-    setPreviewAnn(null);
     setImgUrls({});
     setImgNatural({});
     setVisibleKeys(new Set());
@@ -389,7 +436,14 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     pictureSeqRef.current = new Map();
     deletingPictureRef.current = new Set();
     structuralBusyRef.current = false;
-    getEventGrid(event.id).then((g) => { if (!cancelled) applyGrid(sanitizeEventGrid(g)); });
+    getEventGrid(event.id).then((g) => {
+      if (cancelled) return;
+      // C-M8: caps/drops on load are named once, before the next
+      // save persists the cut.
+      const warnings = [];
+      applyGrid(sanitizeEventGrid(g, (m) => warnings.push(m)));
+      if (warnings.length) alert(warnings.join('\n\n'));
+    });
     return () => { cancelled = true; };
   }, [event.id, applyGrid]);
 
@@ -413,35 +467,59 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   }, [event.id]);
 
   // MED 19: fetch a picture only when its cell nears the viewport.
-  // Cells register their element; the observer marks keys visible
-  // (once visible, always — the Blob is then cached anyway).
+  // Round 19 (C-M2): visibleKeys tracks PICTURE cells NEAR the
+  // viewport only — it used to accumulate every cell ever visited
+  // (text/empty included) and the picture-load effect scanned all
+  // of it on every grid change/keystroke. Keys leave the set when
+  // the cell scrolls away or unmounts; scrolling back re-adds.
   const registerCell = useCallback((key, el) => {
     if (el) {
       cellElsRef.current.set(key, el);
       observerRef.current?.observe(el);
-      if (allVisibleRef.current) {
+      if (allVisibleRef.current && el.dataset.cellImage === '1') {
         setVisibleKeys((prev) => (prev.has(key) ? prev : new Set(prev).add(key)));
       }
     } else {
       const prev = cellElsRef.current.get(key);
       if (prev) observerRef.current?.unobserve(prev);
       cellElsRef.current.delete(key);
+      setVisibleKeys((prevSet) => {
+        if (!prevSet.has(key)) return prevSet;
+        const next = new Set(prevSet);
+        next.delete(key);
+        return next;
+      });
     }
   }, []);
 
   useEffect(() => {
     if (typeof IntersectionObserver === 'undefined') {
       allVisibleRef.current = true;
-      setVisibleKeys(new Set(cellElsRef.current.keys()));
+      setVisibleKeys(new Set(
+        [...cellElsRef.current.entries()]
+          .filter(([, el]) => el.dataset.cellImage === '1')
+          .map(([k]) => k),
+      ));
       return undefined;
     }
     const io = new IntersectionObserver((entries) => {
-      const fresh = entries.filter((en) => en.isIntersecting).map((en) => en.target.dataset.cellKey).filter(Boolean);
-      if (!fresh.length) return;
+      const add = [];
+      const remove = [];
+      for (const en of entries) {
+        const k = en.target.dataset.cellKey;
+        if (!k) continue;
+        if (en.isIntersecting && en.target.dataset.cellImage === '1') add.push(k);
+        else remove.push(k);
+      }
+      if (!add.length && !remove.length) return;
       setVisibleKeys((prev) => {
-        if (fresh.every((k) => prev.has(k))) return prev;
-        const next = new Set(prev);
-        fresh.forEach((k) => next.add(k));
+        let next = prev;
+        for (const k of add) {
+          if (!next.has(k)) { if (next === prev) next = new Set(prev); next.add(k); }
+        }
+        for (const k of remove) {
+          if (next.has(k)) { if (next === prev) next = new Set(prev); next.delete(k); }
+        }
         return next;
       });
     }, { rootMargin: '300px' }); // round 11: tighter preload margin
@@ -601,14 +679,26 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   }, [grid, win, imgUrls, editing, menu, selected, lightboxCell, rowIndexById, colIndexById, event.id]);
 
   // Round 11: fullscreen shows the ORIGINAL; grid shows the thumb.
+  // Round 21 C-L1: until the original lands the thumb is blurred
+  // (detail already did this; the event thumb showed soft/unblurred
+  // briefly, looking like the final quality). Pending clears on
+  // settle either way, so a missing original never blurs forever.
   useEffect(() => {
-    if (!lightboxCell) { setLightboxOriginal(null); return undefined; }
+    if (!lightboxCell) return undefined;
     let cancelled = false; let url = null;
+    const cellKey = `${lightboxCell.rowId}|${lightboxCell.colId}`;
     getEventCellOriginalUrl(event.id, lightboxCell.rowId, lightboxCell.colId)
-      .then((u) => { url = u; if (!cancelled) setLightboxOriginal(u); else if (u) URL.revokeObjectURL(u); })
-      .catch(() => {});
+      .then((u) => { url = u; if (!cancelled) { setLightboxOriginalEntry({ key: cellKey, url: u }); setLightboxOriginalSettledKey(cellKey); } else if (u) URL.revokeObjectURL(u); })
+      .catch(() => { if (!cancelled) setLightboxOriginalSettledKey(cellKey); });
     return () => { cancelled = true; if (url) URL.revokeObjectURL(url); };
   }, [lightboxCell, event.id]);
+  // Keyed by cell: a stale original from the previous picture can
+  // never show for this one while its own original loads.
+  const lightboxOriginal = lightboxCell
+    && lightboxOriginalEntry?.key === `${lightboxCell.rowId}|${lightboxCell.colId}`
+    ? lightboxOriginalEntry.url : null;
+  const lightboxOriginalPending = !!lightboxCell && !lightboxOriginal
+    && lightboxOriginalSettledKey !== `${lightboxCell.rowId}|${lightboxCell.colId}`;
 
   // Escape closes the context menu, and clears a selected picture.
   // Not while the fullscreen chart is open: Escape there belongs to
@@ -837,23 +927,22 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     const key = `${rowId}|${colId}`;
     const seq = (pictureSeqRef.current.get(key) ?? 0) + 1;
     pictureSeqRef.current.set(key, seq);
-    const valid = await validateDecodableImage(file).catch(() => false);
-    if (pictureSeqRef.current.get(key) !== seq) return; // superseded
-    // Switched event while validating: abort rather than write this
-    // (now stale) grid over the old event's stored grid.
-    if (!mountedRef.current) return;
-    if (!valid) {
-      alert('That file is not a valid image. Please choose another file.');
-      return;
-    }
+    // A-M5: no caller decode — setEventCellImage validates as part
+    // of deriving its thumbnail (one decode) and throws before
+    // mutating on an unreadable file (picture + marks untouched).
     let url;
     try {
       url = await setEventCellImage(event.id, rowId, colId, file);
     } catch (err) {
       console.warn('Event picture save failed:', err);
-      alert('Could not save the picture. Please try again.');
+      alert(/not a readable image|Empty image/.test(err?.message ?? '')
+        ? 'That file is not a valid image. Please choose another file.'
+        : 'Could not save the picture. Please try again.');
       return;
     }
+    // Switched event while storing: the picture is in its own
+    // event's storage; never write this grid over another event's.
+    if (!mountedRef.current) return;
     if (pictureSeqRef.current.get(key) !== seq) return; // a newer replace/delete won
     const g = gridRef.current;
     // The row/column may have been deleted while validating/storing:
@@ -1021,6 +1110,17 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     imgLoaded: (key, w, h) => {
       setImgNatural((prev) => (prev[key]?.w === w && prev[key]?.h === h ? prev : { ...prev, [key]: { w, h } }));
     },
+    // A-M1: truncated event thumb that sniffed clean — drop +
+    // regenerate from the original, once per broken URL.
+    imgError: (key, rowId, colId, brokenUrl) => {
+      if (healedEventThumbsRef.current.has(brokenUrl)) return;
+      healedEventThumbsRef.current.add(brokenUrl);
+      healEventThumbTier(event.id, rowId, colId).then((url) => {
+        if (url && url !== brokenUrl) {
+          setImgUrls((prev) => (prev[key] === brokenUrl ? { ...prev, [key]: url } : prev));
+        }
+      }).catch(() => {});
+    },
   }), [registerCell, deletePicture, startResize, onCellPaste, onCellDrop, applyGrid, event.id]);
 
   const q = (search ?? '').trim().toLowerCase();
@@ -1029,6 +1129,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     <div
       role="region" aria-label={`Event grid ${event.name}`}
       data-testid="event-grid"
+      data-visible-picture-keys={visibleKeys.size}
       className="bg-[#212121] border border-[#262626] rounded-xl shadow-sm flex flex-col"
       data-kb-scope
       data-kb-rows={grid?.rows.length ?? 0}
@@ -1214,12 +1315,12 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         if (cell?.t !== 'image') return null;
         const url = imgUrls[`${rowId}|${colId}`];
         return (
-          <ChartLightbox
+          <EventLightbox
             imgSrc={lightboxOriginal || url}
-            annotations={(previewAnn?.rowId === rowId && previewAnn?.colId === colId ? previewAnn.ann : cell.ann) ?? []}
-            onPersistAnnotations={(ann) => { setPreviewAnn(null); persistCellAnnotations(rowId, colId, ann); }}
-            onAnnotationsPreview={(ann) => setPreviewAnn({ rowId, colId, ann: sanitizeAnnotations(ann) })}
-            onClose={() => { setPreviewAnn(null); setLightboxCell(null); if (gridRef.current) saveEventGrid(event.id, gridRef.current); }}
+            imgBlurred={lightboxOriginalPending && !lightboxOriginal}
+            annotations={cell.ann ?? []}
+            onPersistAnnotations={(ann) => persistCellAnnotations(rowId, colId, ann)}
+            onClose={() => { setLightboxCell(null); if (gridRef.current) saveEventGrid(event.id, gridRef.current); }}
             getOriginalUrl={async () => lightboxOriginal || getEventCellOriginalUrl(event.id, rowId, colId)}
             downloadSuggestedName={`Snowball ${event.name}.png`.replace(/[\\/:*?"<>|]+/g, '-')}
           />
