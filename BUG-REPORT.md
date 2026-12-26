@@ -2839,3 +2839,6 @@ target above; group/all queued completions cache on unmount
 scroll-time backfill until idle (hover preload covers detail open);
 saved scroll position up to 250ms stale after a hard kill.
 Not pushed, no exe (per instruction).
+
+## Logo update (2026-12-26)
+Circular V-arrow logo copied byte-for-byte to build/icon.png and public/icon.png; no recompression or resize.
