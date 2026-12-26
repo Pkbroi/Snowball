@@ -71,10 +71,13 @@ test.describe('Scroll glitch rounds A–D', () => {
     await expect(firstImg).toBeVisible();
     const imgProps = await firstImg.evaluate((img) => ({
       loading: img.loading,
+      fetchPriority: img.fetchPriority,
       opacity: getComputedStyle(img).opacity,
       naturalWidth: img.naturalWidth,
     }));
     expect(imgProps.loading).toBe('eager');
+    // Loading P5: first-screen (visible) rows decode high priority.
+    expect(imgProps.fetchPriority).toBe('high');
     expect(imgProps.naturalWidth).toBe(480);
     expect(parseFloat(imgProps.opacity)).toBeGreaterThan(0.85);
     await expect(page.getByTestId('day-cell-week-scroll-0-Friday')).toContainText('No Trade');

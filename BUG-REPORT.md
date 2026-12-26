@@ -2842,3 +2842,55 @@ Not pushed, no exe (per instruction).
 
 ## Logo update (2026-12-26)
 Circular V-arrow logo copied byte-for-byte to build/icon.png and public/icon.png; no recompression or resize.
+
+## Loading option B (2026-12-26, head e328f57a, proposal snowball-loading-proposal.md)
+P6 worker decode + P8 medium-sooner excluded; thumbs stay 480px;
+originals untouched (display/cache/scheduling only).
+Step log (UTC): before-probe 13:02-13:06; P5 13:08; P3/P4 13:08;
+P2 13:08; P1 13:08; unit 13:09; build/lint 13:10; after-probe
+13:10-13:13; targeted Playwright 13:13-13:16.
+P5: journal publishes exact visible weeks (rangeChanged + render
+seed; cross-year composite keys); DayCell/Group/All imgs
+fetchPriority high visible / low overscan (was auto).
+P3: thumb queue concurrency 8 -> 16; journal + cross-year loads
+coalesce into one getMany transaction per batch (per-key fallback
+on batch error); queue re-sorts only on priority change, queued
+loads follow hint updates.
+P4: cancelThumbLoad demotes behind mounted cells instead of
+dropping; completion kept in blob LRU, notify skipped (closes
+A-D deferred queued-completions; groups/all already cached).
+P2: startup preload waits bounded 600ms for the journal hint,
+phase 1 hint weeks only (<=90 thumbs), phase 2 resident cap on
+idle (yields to scroll, bounded); preload batches getMany;
+journal-thumb sniff skipped for image/* Blobs (corrupt heals via
+img error; medium/event/group keep sniff). Backfill scheduling
+not blocked behind phase 2.
+P1: bounded pre-decode cache (120 entries / 48MB est., conc. 4,
+visible first, hint weeks only). Measured: createImageBitmap
+does NOT warm <img> decode (25 thumbs 207ms after bitmap vs
+157ms cold); Image.decode() on the pinned thumb URL does (3ms
+second img) — so decoded Image objects are held, URL retained,
+invalidated on replace/delete/switch/eviction. No canvas cells.
+Probe (same seed/scenarios, 120wk/600 charts, 1700x950; medians
+before 2 runs / after 3): cold first 2396 -> 2670ms, settled
+3072 -> 2957; warm first 2350 -> 2401, settled 2907 -> 2879;
+jump-mid settled 1305 -> 409, jump-bottom 1203 -> 228, jump-top
+220 -> 149 (skeletons at settle 20 -> 0); fling p50 192 -> 133,
+p95 275 -> 267, longtask 2510 -> 2706ms (not improved in
+harness; VM 1.5 CPU, re-measure on laptop). Startup first-visible
+did not improve — boot/metadata/per-cell queue dominate there,
+preload no longer competes. One cold run each side mounted 0
+within probe window (VM stall; page fine after).
+Files: src/data/storage.js, src/pages/WeeklyJournal.jsx, new
+src/data/storage-loading.test.js (6), storage-scroll cancel test
+updated to P4, scroll-glitch fetchPriority assertion.
+Verified: vitest 351/351, build + verify-dist pass, lint 0
+errors/23 warnings, Playwright scroll-glitch + lazy-thumb-urls +
+paint-before-thumbs + thumb-eviction 5/5, groups-preview +
+all-years-stack + hover-preload + scrollback-placeholder 9/9.
+Deferred: P6/P8 (excluded); startup first-visible (boot path);
+fling longtask target (laptop re-measure); pre-decode covers
+journal thumbs only (group/all imgs decode on mount, fetchPriority
+split applied); overscan cell that scrolls into view keeps low
+fetchPriority until remount (attribute set at mount).
+Not pushed, no exe (per instruction).

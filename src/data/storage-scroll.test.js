@@ -9,7 +9,7 @@ import {
 
 // Scroll glitch rounds A–D (report: snowball-scroll-glitch-report.md).
 // A: skeleton vs "No Trade" (chartKnown), visible-first preload,
-// bounded prioritised queue with dropped unmounted completions,
+// bounded prioritised queue (loading P4: cancelled completions kept),
 // coalesced + per-week notifications.
 // C: LRU touch / raised cap / no full-res grid fallback.
 // D: remarks preview cache correctness.
@@ -59,7 +59,7 @@ describe('scroll rounds A–D', () => {
     expect(resident).toBeGreaterThan(700);
   });
 
-  it('cancelThumbLoad drops the unmounted completion (no cache, no notify)', async () => {
+  it('cancelThumbLoad keeps the completion, skips notify (loading P4)', async () => {
     await set(`${P}thumb_week-x_Monday`, thumbBlob());
     await set(`${P}img_week-x_Monday`, thumbBlob());
     let notified = 0;
@@ -69,12 +69,11 @@ describe('scroll rounds A–D', () => {
     await p;
     await settle();
     flushThumbsNotify();
-    expect(hasThumbBlob('week-x', 'Monday')).toBe(false);
+    // P4: demoted, not dropped — scroll-back hits the resident
+    // blob instead of paying IDB + decode twice. Notify skipped.
+    expect(hasThumbBlob('week-x', 'Monday')).toBe(true);
     expect(notified).toBe(0);
     unsub();
-    // A remount re-queues and lands normally.
-    await loadThumb('week-x', 'Monday');
-    expect(hasThumbBlob('week-x', 'Monday')).toBe(true);
   });
 
   it('notifications coalesce and per-week listeners only hear their week', async () => {

@@ -18,7 +18,7 @@ import {
   getDatasets, getCurrentDataset, createDataset, switchDataset, datasetIdFor, datasetLabel,
   getGroups, createGroup, deleteGroup, renameGroup, scanGroupMatches, scanGroupCounts, scanIndexStack, flushAllWeekDocs, getStoredThumbFor, retainGroupThumb, releaseGroupThumb,
   getEvents, createEvent, deleteEvent, renameEvent,
-  subscribeThumbsForWeek, setThumbPriorityWeeks, cancelThumbLoad,
+  subscribeThumbsForWeek, setThumbPriorityWeeks, cancelThumbLoad, setVisibleThumbWeeks, isVisibleThumbWeek,
   retainThumbUrl, releaseThumbUrl, noteGridScroll, isGridScrolling,
   resolveMediumAsync, getSearchIndex, flushWeekDoc, normalizeRichTextHtml,
   hasStoredThumb, hasStoredChart, loadThumb, scheduleThumbEviction, cancelThumbEviction,
@@ -855,11 +855,14 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
                 letterboxed — same rule as the detail page. */}
             {/* Scroll round B: mounted grid imgs are already
                 virtualised — lazy + low priority double-gated them
-                and threw away the overscan head start. Eager/high,
-                and NO opacity fade on scroll/remount (pop-in is
-                skeleton -> chart, never a 300ms fade). */}
+                and threw away the overscan head start. Eager, and
+                NO opacity fade on scroll/remount (pop-in is
+                skeleton -> chart, never a 300ms fade).
+                Loading round P5: fetchPriority splits visible
+                (high) vs overscan (low) so the first screen wins
+                decode scheduling over rows not yet on screen. */}
             <img alt="" src={cellImg} decoding="async" loading="eager"
-              fetchPriority="auto" draggable={false} onLoad={() => {
+              fetchPriority={isVisibleThumbWeek(weekId) ? 'high' : 'low'} draggable={false} onLoad={() => {
                 markThumbUrlLoaded(cellImg);
               }}
               onError={() => {
@@ -1740,6 +1743,7 @@ const GroupDayCell = memo(function GroupDayCell({ week, day, onOpen, evaluation 
         <div className="absolute inset-0 overflow-hidden" style={{ backfaceVisibility: 'hidden' }}>
           {thumb ? (
             <img alt="" src={thumb} decoding="async" loading="eager" draggable={false}
+              fetchPriority={isVisibleThumbWeek(`${week.datasetId}|${week.weekId}`) ? 'high' : 'low'}
               className="w-full h-full object-contain opacity-90" />
           ) : thumbState.key !== cellKey && day.hasChart !== false ? (
             <ChartSkeleton />
@@ -1964,6 +1968,11 @@ function CrossYearView({ testid, scrollId, title, subtitle, totalText, emptyText
           className="custom-scrollbar"
           overscan={{ main: crossRowHeight * 3, reverse: crossRowHeight * 3 }}
           increaseViewportBy={{ top: crossRowHeight * 2, bottom: crossRowHeight * 2 }}
+          rangeChanged={(range) => {
+            // P5: exact visible weeks for the fetchPriority split.
+            setVisibleThumbWeeks(weeks.slice(range.startIndex, range.endIndex + 1)
+              .map((w) => `${w.datasetId}|${w.weekId}`));
+          }}
           defaultItemHeight={crossRowHeight}
           onScroll={(e) => {
             // Suppressed while restoring (a transient 0 must not
@@ -2086,6 +2095,7 @@ const AllYearDayCell = memo(function AllYearDayCell({ week, day, onOpen, matches
         <div className={`absolute inset-0 rounded border overflow-hidden ${thumb || (day.hasChart && thumbState.key !== cellKey) ? 'border-outline-variant/50 bg-surface-container-lowest' : 'border-outline-variant/50 border-dashed bg-surface-container-lowest flex flex-col items-center justify-center gap-[calc(2px*var(--tz))]'}`} style={{ backfaceVisibility: 'hidden' }}>
           {thumb ? (
             <img alt="" src={thumb} decoding="async" loading="eager" draggable={false}
+              fetchPriority={isVisibleThumbWeek(`${week.datasetId}|${week.weekId}`) ? 'high' : 'low'}
               className="w-full h-full object-contain opacity-90 hover:opacity-100" />
           ) : day.hasChart && thumbState.key !== cellKey ? (
             <ChartSkeleton />
@@ -3488,6 +3498,22 @@ export default function WeeklyJournal() {
       .map((t) => (allYears ? t.weekId : t.id));
     if (ids.length) setThumbPriorityWeeks(ids);
   }, [allYears, filtered, filteredStack, initialIndex]);
+  // P5: seed the exact-visible set during render so the first
+  // screen's imgs mount fetchPriority=high (rangeChanged only
+  // fires after Virtuoso measures). Guarded by initial position:
+  // root re-renders while scrolled deep must not reset it to the
+  // restored slice — handleRangeChanged owns it from then on.
+  const visibleSeedRef = useRef('');
+  {
+    const seedKey = `${allYears ? 'all' : 'year'}|${initialIndex}`;
+    if (visibleSeedRef.current !== seedKey) {
+      visibleSeedRef.current = seedKey;
+      const list = allYears ? (filteredStack ?? []) : filtered;
+      setVisibleThumbWeeks(list
+        .slice(initialIndex, initialIndex + 8)
+        .map((t) => (allYears ? `${t.datasetId}|${t.weekId}` : t.id)));
+    }
+  }
   const allYearsRef = useRef(allYears); allYearsRef.current = allYears;
   const filteredRef = useRef(filtered); filteredRef.current = filtered;
   const filteredStackRef = useRef(filteredStack); filteredStackRef.current = filteredStack;
@@ -3501,6 +3527,10 @@ export default function WeeklyJournal() {
       .slice(Math.max(0, range.startIndex - 2), range.endIndex + 7)
       .map((t) => (allYearsRef.current ? t.weekId : t.id));
     if (ids.length) setThumbPriorityWeeks(ids);
+    // P5: exact visible slice (no overscan) for fetchPriority.
+    setVisibleThumbWeeks(list
+      .slice(range.startIndex, range.endIndex + 1)
+      .map((t) => (allYearsRef.current ? `${t.datasetId}|${t.weekId}` : t.id)));
   }, []);
 
   return (
