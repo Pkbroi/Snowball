@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { clear, set } from 'idb-keyval';
+import { clear, get, set } from 'idb-keyval';
 import { initStorage, exportDatabase, exportDatabaseBlob, importDatabase } from './storage';
 import { parseBackup } from './backupParse.js';
 
@@ -99,5 +99,31 @@ describe('export preserves unreadable stored charts (2026-12-25)', () => {
     // Round 21 A-M10: exact shape restored (Uint8Array), not a bare Blob.
     expect(v.constructor.name).toBe('Uint8Array');
     expect([...v]).toEqual([9, 8, 7]);
+  });
+
+  it('event replica headings + detail (incl. empty chart) round-trip losslessly', async () => {
+    const grid = {
+      v: 1, locked: true,
+      cols: [
+        { id: 'c1', w: 80, heading: 'Week' },
+        { id: 'c2', w: 225, heading: 'Open' },
+        { id: 'c3', w: 225, heading: '' },
+        { id: 'c4', w: 260, heading: 'Remarks' },
+      ],
+      rows: [{ id: 'r1', h: 120, cells: {
+        c1: { t: 'text', v: 'Budget' },
+        c2: { t: 'image', detail: { notes: '<p>gap up</p>', tags: ['gapup', 'loss'] } },
+        c3: { t: 'image', empty: true, detail: { notes: '<p>waiting</p>', tags: [] } },
+        c4: { t: 'text', v: 'watch RBI' },
+      } }],
+    };
+    await set('sb_events', [{ id: 'ev-1', name: 'Budget', index: 'Nifty 50', createdAt: 1 }]);
+    await set('sb_ev_ev-1', grid);
+    await set('sb_ev_ev-1__img_r1_c2', `data:image/png;base64,${PNG_B64}`);
+    const json = await exportDatabase();
+    const out = await parseBackup(json, OPTS);
+    expect(out.otherEntries.find(([k]) => k === 'sb_ev_ev-1')[1]).toEqual(grid);
+    await expect(importDatabase(json)).resolves.toBeTruthy();
+    expect(await get('sb_ev_ev-1')).toEqual(grid);
   });
 });

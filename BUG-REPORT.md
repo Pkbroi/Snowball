@@ -2894,3 +2894,34 @@ journal thumbs only (group/all imgs decode on mount, fetchPriority
 split applied); overscan cell that scrolls into view keeps low
 fetchPriority until remount (attribute set at mount).
 Not pushed, no exe (per instruction).
+
+## Events replica (2026-12-27)
+Step log (UTC): 15:39 data model — default grid 7 cols
+80+5x225+260, 4 rows, per-column empty `heading`, chart-cell
+`detail {notes,tags}` inside the cell, `{t:'image',empty:true}`
+for detail-before-picture. 15:40 grid/header + notes — first-page
+panel/cell style (glass chart cells object-contain, No Trade
+empty), sticky black heading row with editable empty headings,
+first/last typed-text notes (week-label/remarks styles), middle
+chart cells. 15:41 detail — double-click chart cell opens detail
+page (glass chart frame, deep-black tag capsules add/delete/
+right-click edit, rich-text NotesEditor, prev/next middle cells,
+double-click chart = fullscreen toolkit, marks persist; paste/
+drop replace preserves detail, delete picture keeps detail).
+15:41 adjustability/lock — drag widths/heights saved (incl.
+heading-row handles), add column always lands middle chart
+(225, empty heading), first/last delete disabled (fixed roles),
+add/delete row, lock, select+dustbin unchanged. 15:42 carryover
+— existing events restyle-only: content/counts/sizes/lock
+untouched (no heading field added until typed; existing picture
+in a notes column still displays/selects/fullscreens). 15:42
+backup — headings/detail/empty validated in backupParse,
+empty chart references no picture; export/import round-trip
+lossless (unit test). 15:43-15:47 verification — vitest 352/352,
+build + verify-dist pass, Playwright event-replica 1/1,
+events-preview 5/5, event-grid-edit 4/4, event-lock-lightbox
+3/3 (updated to detail-then-fullscreen). Screenshots:
+event-replica-{wide,narrow,detail}.png in your_files.
+Deferred: Evaluation/date capsule on event detail (not in
+spec); search still highlights text cells only (headings/detail
+notes not searched).

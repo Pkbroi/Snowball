@@ -908,10 +908,16 @@ export const deleteGroup = (id) =>
  * plain boxes (text, numbers, pictures) for one specific event, e.g.
  * a budget day or an expiry. So it lives in a DIFFERENT format:
  *   sb_events            = [{ id, name, index, createdAt }] (global registry)
- *   sb_ev_<eventId>      = { v: 1, cols: [{ id, w }], rows: [{ id, h, cells: { [colId]: cell } }] }
+ *   sb_ev_<eventId>      = { v: 1, cols: [{ id, w, heading }], rows: [{ id, h, cells: { [colId]: cell } }] }
  *   sb_ev_<id>__img_<rowId>_<colId> = original image Blob for an image cell
- * A cell is { t: 'text', v: '...' } or { t: 'image', key: '<imgKey>' }.
- * The grid starts 7 columns wide and 2 rows tall; rows always span
+ * A cell is { t: 'text', v: '...' } or { t: 'image', ann?, detail? }.
+ * Replica (2026-12-27): first/last columns are typed-text notes,
+ * middle columns are chart cells with detail pages; detail =
+ * { notes: rich-text HTML, tags: [..] } stored inside the cell, and
+ * a chart cell with detail but no picture yet is
+ * { t: 'image', empty: true, detail } (no picture Blob referenced).
+ * Headings are per-column, empty by default, user-typed.
+ * The grid starts 7 columns (80 + 5x225 chart + 260) and 4 rows; rows always span
  * every column, and columns are added by right-clicking a cell.
  * Like groups, events are global (never under a sb_ds_ prefix), so
  * Format (wipe dataset / delete index) never touches them, and the
@@ -1054,8 +1060,9 @@ export const deleteEvent = (id) =>
   withOperationLock('delete event', () => deleteEventInner(id));
 export const defaultEventGrid = () => ({
   v: 1,
-  cols: Array.from({ length: 7 }, (_, i) => ({ id: `c${i + 1}`, w: 180 })),
-  rows: [0, 1].map((i) => ({ id: `r${i + 1}`, h: 120, cells: {} })),
+  cols: [80, 225, 225, 225, 225, 225, 260]
+    .map((w, i) => ({ id: `c${i + 1}`, w, heading: '' })),
+  rows: [0, 1, 2, 3].map((i) => ({ id: `r${i + 1}`, h: 120, cells: {} })),
 });
 export const getEventGrid = async (eventId) => {
   const g = await get(eventGridKey(eventId));
@@ -1073,7 +1080,7 @@ export const getEventGrid = async (eventId) => {
   const seenColIds = new Set();
   const cols = g.cols.filter((c) => c && typeof c === 'object' && c.id != null && c.id !== '')
     .filter((c) => { const id = String(c.id); if (seenColIds.has(id)) return false; seenColIds.add(id); return true; })
-    .map((c) => ({ ...c, id: String(c.id), w: Number.isFinite(c.w) ? c.w : 180 }));
+    .map((c) => ({ ...c, id: String(c.id), w: Number.isFinite(c.w) ? c.w : 180, ...(c.heading != null ? { heading: typeof c.heading === 'string' ? c.heading : '' } : {}) }));
   const seenRowIds = new Set();
   const rows = g.rows.filter((r) => r && typeof r === 'object' && r.id != null && r.id !== '')
     .filter((r) => { const id = String(r.id); if (seenRowIds.has(id)) return false; seenRowIds.add(id); return true; })

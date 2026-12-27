@@ -1,10 +1,20 @@
-import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { forwardRef, lazy, memo, Suspense, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { getEventCellImage, getEventCellOriginalUrl, getEventGrid, saveEventGrid, scheduleEventGridSave, revokeEventCellImages, releaseEventCellImage, setEventCellImage, deleteEventCellImage, deleteEventColumn, deleteEventRow, onEventSaveStatus, getFailedEventSaves, healEventThumbTier } from '../data/storage.js';
 import { sanitizeAnnotations } from '../data/exportChart.js';
 import ChartLightbox from '../components/ChartLightbox.jsx';
 import ReadOnlyMarks from '../components/ReadOnlyMarks.jsx';
 import { openMenuFromKeyboard, useMenuPattern } from '../components/useDialogTrap.js';
 import { prefixSums, gridWindow, axisSegments, EVENT_CELL_BUDGET } from './eventWindow.js';
+
+const NotesEditor = lazy(() => import('./NotesEditor.jsx'));
+// Replica roles: first/last columns are typed-text notes, every
+// middle column is a chart cell with a detail page. Roles follow
+// position; add/delete keep first/last fixed (see addColumn).
+const colRole = (colIndex, totalCols) => (colIndex === 0 || colIndex === totalCols - 1 ? 'notes' : 'chart');
+const cellDetail = (cell) => ({
+  notes: typeof cell?.detail?.notes === 'string' ? cell.detail.notes : '',
+  tags: Array.isArray(cell?.detail?.tags) ? cell.detail.tags.filter((t) => typeof t === 'string') : [],
+});
 
 /* ── Event grid ──
    The freeform grid for one event: plain boxes, no names, no day
@@ -97,7 +107,7 @@ const sanitizeEventGrid = (g, onWarn = null) => {
     const id = String(c.id);
     if (seenCols.has(id)) { droppedCols++; continue; }
     seenCols.add(id);
-    cols.push({ ...c, id, w: Number.isFinite(c.w) ? Math.max(MIN_COL_W, Math.min(MAX_COL_W, c.w)) : 180 });
+    cols.push({ ...c, id, w: Number.isFinite(c.w) ? Math.max(MIN_COL_W, Math.min(MAX_COL_W, c.w)) : 180, ...(c.heading != null ? { heading: typeof c.heading === 'string' ? c.heading : '' } : {}) });
   }
   if (!cols.length) return fallback;
   if (g.cols.length > MAX_COLS) {
@@ -126,8 +136,13 @@ const sanitizeEventGrid = (g, onWarn = null) => {
           };
         } else if (cell.t === 'image') {
           const ann = sanitizeAnnotations(cell.ann, onWarn);
-          const { ann: _ann, ...rest } = cell;
-          cells[colId] = ann.length ? { ...rest, t: 'image', ann } : { ...rest, t: 'image' };
+          const { ann: _ann, detail, empty, ...rest } = cell;
+          cells[colId] = {
+            ...rest, t: 'image',
+            ...(empty ? { empty: true } : {}),
+            ...(detail && typeof detail === 'object' ? { detail: { ...detail, ...cellDetail(cell) } } : {}),
+            ...(ann.length ? { ann } : {}),
+          };
         } else {
           cells[colId] = cell; // unknown/future cell type: preserved, renders empty
         }
@@ -155,49 +170,65 @@ const sanitizeEventGrid = (g, onWarn = null) => {
    Props are primitives / stable cell objects and every handler is a
    stable callback, so a cell re-renders only when IT changes. */
 const EventCell = memo(function EventCell({
-  rowId, colId, rowIndex, colIndex, colW, rowH, cell, url, natural,
+  rowId, colId, rowIndex, colIndex, totalCols, colW, rowH, cell, url, natural,
   isEditing, isSelected, isDragOver, matches, locked, handlers,
 }) {
   const key = `${rowId}|${colId}`;
   const rootRef = useRef(null);
-  // MED 19: report viewport proximity so the parent only fetches a
-  // picture Blob when its cell is near the screen (lazy), instead of
-  // decoding every full-res original on open.
-  const isImage = cell?.t === 'image';
+  const role = colRole(colIndex, totalCols);
+  const isImage = cell?.t === 'image' && !cell.empty;
   useEffect(() => {
     const el = rootRef.current;
     if (!el) return undefined;
     handlers.registerCell(key, el);
     return () => handlers.registerCell(key, null);
-    // isImage: re-register when the cell becomes/stops being a
-    // picture so visibleKeys tracks pictures only (C-M2).
   }, [key, handlers, isImage]);
 
-  const ann = cell?.t === 'image' && Array.isArray(cell.ann) ? cell.ann : null;
+  const ann = isImage && Array.isArray(cell.ann) ? cell.ann : null;
+  const notesStyle = colIndex === 0
+    ? 'p-3 font-bold text-white text-[14px] leading-5 whitespace-pre-wrap break-words overflow-hidden'
+    : 'p-3 font-bold text-white text-[13px] leading-snug whitespace-pre-wrap break-words overflow-hidden';
+  const imageBlock = (
+    <>
+      <img src={url} alt="" draggable={false} loading="lazy" decoding="async"
+        onLoad={(e) => { const { naturalWidth: w, naturalHeight: h } = e.currentTarget; if (w && h) handlers.imgLoaded(key, w, h); }}
+        onError={() => handlers.imgError?.(key, rowId, colId, url)}
+        className="w-full h-full object-contain pointer-events-none select-none" />
+      {ann?.length > 0 && natural && (() => {
+        const scale = Math.min(colW / natural.w, rowH / natural.h);
+        const w = natural.w * scale; const h = natural.h * scale;
+        return (
+          <div data-testid={`event-ann-overlay-${rowId}-${colId}`} className="absolute z-[5] pointer-events-none"
+            style={{ left: (colW - w) / 2, top: (rowH - h) / 2, width: w, height: h }}>
+            <ReadOnlyMarks annotations={ann} testId="event-ann-mark" />
+          </div>
+        );
+      })()}
+    </>
+  );
   return (
     <div
       ref={rootRef}
       data-testid={`event-cell-${rowId}-${colId}`}
       data-cell-key={key}
-      data-cell-image={cell?.t === 'image' ? '1' : undefined}
+      data-cell-role={role}
+      data-cell-image={isImage ? '1' : undefined}
       data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex}
-      data-kb-enter={cell?.t === 'image' ? 'dblclick' : 'click'}
+      data-kb-enter={role === 'chart' || isImage ? 'dblclick' : 'click'}
       tabIndex={0} role="button"
-      aria-label={cell?.t === 'image'
-        ? `Row ${rowIndex + 1} column ${colIndex + 1}, picture${ann?.length ? ` with ${ann.length} mark${ann.length === 1 ? '' : 's'}` : ''}. Press Enter for fullscreen, Delete to remove, Shift+F10 for row and column options`
+      aria-label={isImage
+        ? `Row ${rowIndex + 1} column ${colIndex + 1}, picture${ann?.length ? ` with ${ann.length} mark${ann.length === 1 ? '' : 's'}` : ''}. Press Enter to open, Delete to remove, Shift+F10 for row and column options`
         : cell?.t === 'text'
-          ? `Row ${rowIndex + 1} column ${colIndex + 1}: ${cell.v}. Press Enter to edit, Shift+F10 for row and column options`
-          : `Row ${rowIndex + 1} column ${colIndex + 1}, empty. Press Enter to type, Shift+F10 for row and column options`}
-      className={`relative shrink-0 border border-[#262626] bg-black overflow-hidden outline-none ${matches ? 'ring-2 ring-[#2962ff] z-10' : ''} ${isDragOver ? 'ring-2 ring-[#2962ff] z-10' : ''} ${isSelected ? 'ring-2 ring-[#2962ff] z-10' : ''}`}
+          ? `Row ${rowIndex + 1} column ${colIndex + 1}: ${cell.v}. Press Enter to ${role === 'chart' ? 'open detail' : 'edit'}, Shift+F10 for row and column options`
+          : `Row ${rowIndex + 1} column ${colIndex + 1}, empty ${role}. Press Enter to ${role === 'chart' ? 'open detail' : 'type'}, Shift+F10 for row and column options`}
+      className={`${role === 'chart' ? 'glass-cell p-1' : ''} relative shrink-0 border-r border-b border-[#262626] bg-black overflow-hidden outline-none hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] ${matches || isDragOver || isSelected ? 'ring-2 ring-inset ring-[#2962ff] z-10' : ''}`}
       style={{ width: colW }}
-      onClick={(e) => handlers.cellClick(e, rowId, colId, cell)}
-      onDoubleClick={() => handlers.cellDoubleClick(rowId, colId, cell)}
+      onClick={(e) => handlers.cellClick(e, rowId, colId, cell, role)}
+      onDoubleClick={() => handlers.cellDoubleClick(rowId, colId, cell, role)}
       onContextMenu={(e) => handlers.cellContextMenu(e, rowId, colId)}
       onKeyDown={(e) => {
         if (openMenuFromKeyboard(e, (ev) => handlers.cellContextMenu(ev, rowId, colId))) return;
-        // Round 17: keyboard alternatives for the selected-picture
-        // x (Delete) and the pointer-only resize handles (Alt+arrows).
-        if ((e.key === 'Delete' || e.key === 'Backspace') && isSelected && cell?.t === 'image') {
+        if ((e.key === 'Delete' || e.key === 'Backspace') && isSelected && isImage) {
           e.preventDefault(); handlers.deletePicture(rowId, colId); return;
         }
         if (e.altKey && !locked && e.key.startsWith('Arrow')) {
@@ -211,8 +242,8 @@ const EventCell = memo(function EventCell({
       }}
       onDragOver={(e) => handlers.cellDragOver(e, key)}
       onDragLeave={() => handlers.cellDragLeave(key)}
-      onDrop={(e) => handlers.cellDrop(e, rowId, colId)}
-      onPaste={(e) => handlers.cellPaste(e, rowId, colId)}
+      onDrop={(e) => handlers.cellDrop(e, rowId, colId, role, cell)}
+      onPaste={(e) => handlers.cellPaste(e, rowId, colId, role, cell)}
     >
       {isEditing ? (
         <textarea
@@ -225,59 +256,30 @@ const EventCell = memo(function EventCell({
             if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.currentTarget.blur(); }
             if (e.key === 'Escape') e.currentTarget.blur();
           }}
-          className="w-full h-full bg-transparent resize-none outline-none text-white font-bold text-[13px] p-2 block"
+          className={`w-full h-full bg-transparent resize-none outline-none block ${notesStyle}`}
         />
-      ) : cell?.t === 'image' ? (
-        <>
-          <img
-            src={url}
-            alt=""
-            draggable={false}
-            loading="lazy"
-            decoding="async"
-            onLoad={(e) => {
-              const { naturalWidth: w, naturalHeight: h } = e.currentTarget;
-              if (w && h) handlers.imgLoaded(key, w, h);
-            }}
-            onError={() => handlers.imgError?.(key, rowId, colId, url)}
-            className="w-full h-full object-contain pointer-events-none select-none"
-          />
-          {/* Marks from the fullscreen chart, read-only,
-              over the displayed picture (contain math). */}
-          {ann?.length > 0 && natural && (() => {
-            const scale = Math.min(colW / natural.w, rowH / natural.h);
-            const w = natural.w * scale;
-            const h = natural.h * scale;
-            return (
-              <div
-                data-testid={`event-ann-overlay-${rowId}-${colId}`}
-                className="absolute z-[5] pointer-events-none"
-                style={{ left: (colW - w) / 2, top: (rowH - h) / 2, width: w, height: h }}
-              >
-                <ReadOnlyMarks annotations={ann} testId="event-ann-mark" />
+      ) : role === 'chart' ? (
+        <div className="absolute inset-1 border border-outline-variant/50 rounded bg-surface-container-lowest overflow-hidden">
+          {isImage ? imageBlock
+            : cell?.t === 'text' ? <div className="w-full h-full p-2 text-white font-bold text-[13px] whitespace-pre-wrap break-words overflow-hidden">{cell.v}</div>
+            : (
+              <div className="w-full h-full border border-dashed border-outline-variant/50 rounded flex flex-col items-center justify-center gap-0.5">
+                <span className="text-on-surface-variant/70 font-label-md text-[9px] uppercase tracking-wide">No Trade</span>
+                <span className="text-on-surface-variant/70 font-label-md text-[8px]">drop / paste</span>
               </div>
-            );
-          })()}
-        </>
-      ) : cell?.t === 'text' ? (
-        <div className="w-full h-full p-2 text-white font-bold text-[13px] whitespace-pre-wrap break-words overflow-hidden">
-          {typeof cell.v === 'string' ? cell.v : ''}
+            )}
         </div>
-      ) : null}
-      {/* Selected picture: × at the picture's own
-          top-right corner deletes it (asks first). The
-          picture is object-contain, so the corner is
-          computed from the displayed picture rect, not
-          the cell corner. */}
-      {isSelected && cell?.t === 'image' && (() => {
+      ) : isImage ? imageBlock
+      : cell?.t === 'text' ? <div className={`w-full h-full ${notesStyle}`}>{cell.v}</div>
+      : null}
+      {isSelected && isImage && (() => {
         const scale = natural ? Math.min(colW / natural.w, rowH / natural.h) : null;
         const picW = natural ? natural.w * scale : colW;
         const picH = natural ? natural.h * scale : rowH;
         return (
           <button
             data-testid={`event-cell-del-img-${rowId}-${colId}`}
-            title="Delete picture"
-            aria-label="Delete picture"
+            title="Delete picture" aria-label="Delete picture"
             onClick={(e) => { e.stopPropagation(); handlers.deletePicture(rowId, colId); }}
             onDoubleClick={(e) => e.stopPropagation()}
             className="absolute z-30 w-[24px] h-[24px] rounded-full bg-black border border-white text-white leading-none flex items-center justify-center shadow-[0_1px_4px_rgba(0,0,0,0.8)] hover:bg-[#dc2626]"
@@ -287,19 +289,12 @@ const EventCell = memo(function EventCell({
           </button>
         );
       })()}
-      {/* Column/row resize handles — off while locked. */}
       {!locked && (
         <>
-          <div aria-hidden="true"
-            className="absolute top-0 right-0 w-[6px] h-full cursor-col-resize z-20 hover:bg-white/20"
-            onPointerDown={(e) => handlers.startResize(e, 'col', colId)}
-            onClick={(e) => e.stopPropagation()}
-          />
-          <div aria-hidden="true"
-            className="absolute bottom-0 left-0 h-[6px] w-full cursor-row-resize z-20 hover:bg-white/20"
-            onPointerDown={(e) => handlers.startResize(e, 'row', rowId)}
-            onClick={(e) => e.stopPropagation()}
-          />
+          <div aria-hidden="true" className="absolute top-0 right-0 w-[6px] h-full cursor-col-resize z-20 hover:bg-white/20"
+            onPointerDown={(e) => handlers.startResize(e, 'col', colId)} onClick={(e) => e.stopPropagation()} />
+          <div aria-hidden="true" className="absolute bottom-0 left-0 h-[6px] w-full cursor-row-resize z-20 hover:bg-white/20"
+            onPointerDown={(e) => handlers.startResize(e, 'row', rowId)} onClick={(e) => e.stopPropagation()} />
         </>
       )}
     </div>
@@ -323,6 +318,88 @@ function EventLightbox({ annotations, onPersistAnnotations, ...rest }) {
   );
 }
 
+/* Chart-cell detail page (replica): chart in a glass frame
+   (double-click = fullscreen toolkit), tags as deep-black capsules
+   under the chart, rich-text notes below — same arrangement/style
+   as the journal detail page. Data lives in cell.detail. */
+function EventDetail({ eventName, heading, cellKey, cell, url, onBack, onFullscreen, onReplace, onUpdateDetail, onStep, canStep }) {
+  const detail = cellDetail(cell);
+  const [tagDraft, setTagDraft] = useState('');
+  const [editingTag, setEditingTag] = useState(null);
+  const [natural, setNatural] = useState(null);
+  const quillRef = useRef(null);
+  const isImage = cell?.t === 'image' && !cell.empty;
+  const ann = isImage && Array.isArray(cell.ann) ? cell.ann : [];
+  const setTags = (tags) => onUpdateDetail({ ...detail, tags });
+  return (
+    <div data-testid="event-detail" className="p-4 flex flex-col gap-3 max-w-[920px] mx-auto w-full">
+      <div className="flex items-center gap-3">
+        <button data-testid="event-detail-back" onClick={onBack}
+          className="bg-[#050505] text-white font-black text-[13px] rounded-full px-4 py-2 border border-white/20 hover:bg-[#2f2f2f]">← Back</button>
+        <span className="bg-black text-white font-black text-[13px] rounded-full px-4 py-2 border border-white/20" data-testid="event-detail-title">
+          {heading || eventName}
+        </span>
+        <span className="flex-1" />
+        <button data-testid="event-detail-prev" disabled={!canStep.prev} onClick={() => onStep(-1)} aria-label="Previous chart"
+          className="bg-[#050505] text-white font-black rounded-full w-9 h-9 border border-white/20 disabled:opacity-30">←</button>
+        <button data-testid="event-detail-next" disabled={!canStep.next} onClick={() => onStep(1)} aria-label="Next chart"
+          className="bg-[#050505] text-white font-black rounded-full w-9 h-9 border border-white/20 disabled:opacity-30">→</button>
+      </div>
+      <div data-testid="event-detail-chart" tabIndex={0}
+        className="glass-cell relative border border-[#262626] bg-black overflow-hidden aspect-[1916/1000] cursor-pointer outline-none"
+        title="Double-click for fullscreen · drop or paste a chart to replace"
+        onDoubleClick={() => { if (isImage) onFullscreen(); }}
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={(e) => { e.preventDefault(); const f = [...(e.dataTransfer.files ?? [])].find((x) => x.type.startsWith('image/')); if (f) onReplace(f); }}
+        onPaste={(e) => { const it = Array.from(e.clipboardData?.items ?? []).find((i) => i.type.startsWith('image/')); const f = it?.getAsFile(); if (f) { e.preventDefault(); onReplace(f); } }}
+        onClick={(e) => e.currentTarget.focus()}>
+        {isImage && url ? (
+          <>
+            <img src={url} alt="" draggable={false} className="absolute inset-0 w-full h-full object-contain"
+              onLoad={(e) => setNatural({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })} />
+            {ann.length > 0 && natural && (
+              <div className="absolute inset-0 pointer-events-none"><ReadOnlyMarks annotations={ann} testId="event-detail-mark" /></div>
+            )}
+          </>
+        ) : cell?.t === 'text' ? (
+          <div className="absolute inset-0 p-4 text-white font-bold whitespace-pre-wrap overflow-auto">{cell.v}</div>
+        ) : (
+          <div className="absolute inset-2 border border-dashed border-outline-variant/50 rounded flex flex-col items-center justify-center gap-1">
+            <span className="text-on-surface-variant/70 font-label-md text-[11px] uppercase tracking-wide">No Trade</span>
+            <span className="text-on-surface-variant/70 font-label-md text-[10px]">drop / paste a chart</span>
+          </div>
+        )}
+      </div>
+      <div className="flex flex-wrap items-center gap-2" data-testid="event-detail-tags">
+        {detail.tags.map((tag, i) => (
+          <span key={`${tag}-${i}`} data-testid={`event-detail-tag-${tag}`}
+            className="bg-black text-white font-black text-[12px] rounded-full pl-3 pr-1.5 py-1 border border-white/20 flex items-center gap-1"
+            onContextMenu={(e) => { e.preventDefault(); setEditingTag(i); }}>
+            {editingTag === i ? (
+              <input autoFocus defaultValue={tag} aria-label={`Edit tag ${tag}`} data-testid="event-detail-tag-edit"
+                className="bg-transparent outline-none font-black text-[12px] w-24"
+                onBlur={(e) => { const v = e.target.value.trim(); setEditingTag(null); setTags(v ? detail.tags.map((t, j) => (j === i ? v : t)) : detail.tags.filter((_, j) => j !== i)); }}
+                onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); if (e.key === 'Escape') setEditingTag(null); }} />
+            ) : tag}
+            <button aria-label={`Delete tag ${tag}`} onClick={() => setTags(detail.tags.filter((_, j) => j !== i))}
+              className="text-white/70 hover:text-white px-1">×</button>
+          </span>
+        ))}
+        <input value={tagDraft} onChange={(e) => setTagDraft(e.target.value)} placeholder="Add tag..."
+          aria-label="Add tag" data-testid="event-detail-tag-add"
+          onKeyDown={(e) => { if (e.key === 'Enter' && tagDraft.trim()) { if (!detail.tags.includes(tagDraft.trim())) setTags([...detail.tags, tagDraft.trim()]); setTagDraft(''); } }}
+          className="bg-transparent border-none text-[12px] text-white font-bold focus:outline-none placeholder-on-surface-variant w-24" />
+      </div>
+      <div data-testid="event-detail-notes" className="bg-black border border-[#262626] rounded-xl min-h-[260px] flex flex-col px-3 py-2">
+        <Suspense fallback={<div className="p-3 text-white/60 font-bold">Loading notes…</div>}>
+          <NotesEditor quillRef={quillRef} value={detail.notes} dayKey={cellKey}
+            onChange={(html) => onUpdateDetail({ ...cellDetail(cell), notes: html })} />
+        </Suspense>
+      </div>
+    </div>
+  );
+}
+
 const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   const [grid, setGrid] = useState(null); // null = loading
   const [editing, setEditing] = useState(null); // { rowId, colId }
@@ -332,6 +409,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   const [imgUrls, setImgUrls] = useState({});
   const [imgNatural, setImgNatural] = useState({}); // key -> { w, h } natural size, for the marks overlay
   const [lightboxCell, setLightboxCell] = useState(null); // { rowId, colId } — picture open fullscreen
+  const [detailCell, setDetailCell] = useState(null); // { rowId, colId } — chart detail page open
   const [saveFailed, setSaveFailed] = useState(false);
   const [visibleKeys, setVisibleKeys] = useState(() => new Set()); // cells near the viewport (MED 19 lazy fetch)
   // Round 14 2D windowing (HIGH 6): only a window of rows AND
@@ -428,6 +506,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     setMenu(null);
     setSelected(null);
     setLightboxCell(null);
+    setDetailCell(null);
     setImgUrls({});
     setImgNatural({});
     setVisibleKeys(new Set());
@@ -541,7 +620,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       const key = `${rowId}|${colId}`;
       if (imgUrls[key] || missingKeysRef.current.has(key) || loadingKeysRef.current.has(key)) return;
       const row = grid.rows[rowIndexById.get(rowId) ?? -1];
-      if (row?.cells[colId]?.t !== 'image') return;
+      if (row?.cells[colId]?.t !== 'image' || row.cells[colId].empty) return;
       needed.push([rowId, colId, key]);
     };
     for (const key of visibleKeys) {
@@ -549,6 +628,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       if (sep > 0) consider(key.slice(0, sep), key.slice(sep + 1));
     }
     if (lightboxCell) consider(lightboxCell.rowId, lightboxCell.colId);
+    if (detailCell) consider(detailCell.rowId, detailCell.colId);
     if (!needed.length) return;
     needed.forEach(async ([rowId, colId, key]) => {
       loadingKeysRef.current.add(key);
@@ -563,7 +643,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         // no URL — a picture replaced/deleted while its load was in
         // flight must not be overwritten by the old URL landing late.
         const cur = gridRef.current?.rows.find((r) => r.id === rowId)?.cells[colId];
-        if (cur?.t !== 'image') return;
+        if (cur?.t !== 'image' || cur.empty) return;
         setImgUrls((prev) => (prev[key] ? prev : { ...prev, [key]: url }));
       } catch {
         if (eventIdRef.current === eventId) missingKeysRef.current.add(key);
@@ -571,7 +651,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         loadingKeysRef.current.delete(key);
       }
     });
-  }, [grid, event.id, visibleKeys, lightboxCell, imgUrls, rowIndexById]);
+  }, [grid, event.id, visibleKeys, lightboxCell, detailCell, imgUrls, rowIndexById]);
 
   // Round 14: compute the mounted 2D window from scroll position
   // (binary search over prefix sums, rAF-coalesced). Small grids
@@ -630,7 +710,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   useEffect(() => {
     if (!grid) return;
     const keepKeys = new Set();
-    for (const c of [editing, menu, selected, lightboxCell]) {
+    for (const c of [editing, menu, selected, lightboxCell, detailCell]) {
       if (c) keepKeys.add(`${c.rowId}|${c.colId}`);
     }
     const rowLo = win.rows.start - 40;
@@ -645,7 +725,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       const rowId = key.slice(0, sep);
       const colId = key.slice(sep + 1);
       const row = grid.rows[rowIndexById.get(rowId) ?? -1];
-      if (row?.cells[colId]?.t !== 'image') { dead.push(key); continue; }
+      if (row?.cells[colId]?.t !== 'image' || row.cells[colId].empty) { dead.push(key); continue; }
       if (urlCount > 200) {
         const ri = rowIndexById.get(rowId) ?? -1;
         const ci = colIndexById.get(colId) ?? -1;
@@ -676,7 +756,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       deadSet.forEach((k) => next.delete(k));
       return next;
     });
-  }, [grid, win, imgUrls, editing, menu, selected, lightboxCell, rowIndexById, colIndexById, event.id]);
+  }, [grid, win, imgUrls, editing, menu, selected, lightboxCell, detailCell, rowIndexById, colIndexById, event.id]);
 
   // Round 11: fullscreen shows the ORIGINAL; grid shows the thumb.
   // Round 21 C-L1: until the original lands the thumb is blurred
@@ -735,7 +815,8 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     const g = gridRef.current;
     if (!g) return;
     const clean = sanitizeAnnotations(ann);
-    const next = setCellIn(g, rowId, colId, clean.length ? { t: 'image', ann: clean } : { t: 'image' });
+    const cur = g.rows.find((r) => r.id === rowId)?.cells[colId];
+    const next = setCellIn(g, rowId, colId, { ...(cur?.detail ? { detail: cur.detail } : {}), t: 'image', ...(clean.length ? { ann: clean } : {}) });
     applyGrid(next);
     scheduleEventGridSave(event.id, next);
   }, [applyGrid, event.id]);
@@ -748,9 +829,11 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     if (g.cols.length >= MAX_COLS) { setMenu(null); return; } // round 11 cap
     const idx = g.cols.findIndex((c) => c.id === m.colId);
     if (idx < 0) return;
-    const at = side === 'left' ? idx : idx + 1;
+    // First/last are fixed notes columns: a new column always
+    // lands in the middle as a chart column.
+    const at = Math.max(1, Math.min(g.cols.length - 1, side === 'left' ? idx : idx + 1));
     const cols = [...g.cols];
-    cols.splice(at, 0, { id: `c${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, w: 180 });
+    cols.splice(at, 0, { id: `c${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, w: 225, heading: '' });
     setMenu(null);
     update({ ...g, cols });
   }, [update]);
@@ -838,6 +921,8 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     if (!m || structuralBusyRef.current) return;
     const g = gridRef.current;
     if (!g || g.cols.length <= 1) return;
+    const delIdx = g.cols.findIndex((c) => c.id === m.colId);
+    if (g.cols.length > 2 && (delIdx === 0 || delIdx === g.cols.length - 1)) return; // fixed notes columns
     if (!window.confirm('Delete this column? All cells in the column, including pictures, will be permanently deleted.')) return;
     const { colId } = m;
     setMenu(null);
@@ -871,7 +956,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       const g = gridRef.current;
       if (!g) return;
       const cell = g.rows.find((r) => r.id === rowId)?.cells[colId];
-      const next = setCellIn(g, rowId, colId, undefined);
+      const next = setCellIn(g, rowId, colId, cell?.detail ? { t: 'image', empty: true, detail: cell.detail } : undefined);
       applyGrid(next);
       // MED 16: grid first, CONFIRMED, Blob second. The old code fired
       // the grid save and deleted the Blob immediately — a failed grid
@@ -955,7 +1040,8 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     setEditing((cur) => (cur?.rowId === rowId && cur?.colId === colId ? null : cur));
     if (select) setSelected({ rowId, colId });
     // A new picture starts clean: the old picture's marks go with it.
-    update(setCellIn(g, rowId, colId, { t: 'image' }));
+    const curCell = g.rows.find((r) => r.id === rowId)?.cells[colId];
+    update(setCellIn(g, rowId, colId, { t: 'image', ...(curCell?.detail ? { detail: curCell.detail } : {}) }));
   }, [event.id, update]);
 
   // Paste a picture into a cell: click the cell (it takes focus, or
@@ -963,7 +1049,8 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   // replaces the cell's content, like a drop does; anything else
   // (plain text) is left alone so text pastes keep working in the
   // editor. The pasted picture ends up selected, ready to delete.
-  const onCellPaste = useCallback(async (e, rowId, colId) => {
+  const onCellPaste = useCallback(async (e, rowId, colId, role, cell) => {
+    if (role === 'notes' && !(cell?.t === 'image' && !cell.empty)) return;
     const imgItem = Array.from(e.clipboardData?.items ?? []).find((i) => i.type.startsWith('image/'));
     if (!imgItem) return;
     e.preventDefault();
@@ -972,8 +1059,9 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     await replacePicture(file, rowId, colId, { select: true });
   }, [replacePicture]);
 
-  const onCellDrop = useCallback(async (e, rowId, colId) => {
+  const onCellDrop = useCallback(async (e, rowId, colId, role, cell) => {
     e.preventDefault();
+    if (role === 'notes' && !(cell?.t === 'image' && !cell.empty)) { setDragOver(null); return; }
     setDragOver(null);
     const file = [...(e.dataTransfer.files ?? [])].find((f) => f.type.startsWith('image/'));
     if (!file) return;
@@ -1051,8 +1139,11 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     startResize,
     cellPaste: onCellPaste,
     cellDrop: onCellDrop,
-    cellClick: (e, rowId, colId, cell) => {
-      if (cell?.t === 'image') {
+    cellClick: (e, rowId, colId, cell, role) => {
+      if (role === 'chart' && !(cell?.t === 'image' && !cell.empty)) {
+        setEditing(null); setSelected({ rowId, colId }); e.currentTarget.focus(); return;
+      }
+      if (cell?.t === 'image' && !cell.empty) {
         // Clicking a picture selects it (blue ring +
         // × to delete); it takes focus so Ctrl+V can
         // paste a replacement picture into it.
@@ -1064,10 +1155,15 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       setSelected(null);
       setEditing({ rowId, colId });
     },
-    cellDoubleClick: (rowId, colId, cell) => {
-      // Double-click a picture: fullscreen with the
-      // same annotation toolkit as the detail page.
-      if (cell?.t === 'image') {
+    cellDoubleClick: (rowId, colId, cell, role) => {
+      if (role === 'chart') {
+        const key = `${rowId}|${colId}`;
+        setVisibleKeys((prev) => (prev.has(key) ? prev : new Set(prev).add(key)));
+        setDetailCell({ rowId, colId });
+        return;
+      }
+      // Notes-column picture (existing events): fullscreen as before.
+      if (cell?.t === 'image' && !cell.empty) {
         const key = `${rowId}|${colId}`;
         setVisibleKeys((prev) => (prev.has(key) ? prev : new Set(prev).add(key)));
         setLightboxCell({ rowId, colId });
@@ -1107,6 +1203,12 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       setEditing(null);
       if (gridRef.current) saveEventGrid(event.id, gridRef.current);
     },
+    editHeading: (colId, heading) => {
+      const g = gridRef.current; if (!g) return;
+      const next = { ...g, cols: g.cols.map((c) => (c.id === colId ? { ...c, heading } : c)) };
+      applyGrid(next); scheduleEventGridSave(event.id, next);
+    },
+    finishHeading: () => { if (gridRef.current) saveEventGrid(event.id, gridRef.current); },
     imgLoaded: (key, w, h) => {
       setImgNatural((prev) => (prev[key]?.w === w && prev[key]?.h === h ? prev : { ...prev, [key]: { w, h } }));
     },
@@ -1124,6 +1226,23 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   }), [registerCell, deletePicture, startResize, onCellPaste, onCellDrop, applyGrid, event.id]);
 
   const q = (search ?? '').trim().toLowerCase();
+
+  const updateDetail = useCallback((rowId, colId, detail) => {
+    const g = gridRef.current; if (!g) return;
+    const cur = g.rows.find((r) => r.id === rowId)?.cells[colId];
+    const base = cur?.t === 'image' ? cur : { t: 'image', empty: true };
+    const next = setCellIn(g, rowId, colId, { ...base, detail });
+    applyGrid(next); scheduleEventGridSave(event.id, next);
+  }, [applyGrid, event.id]);
+
+  const stepDetail = useCallback((dir) => {
+    const g = gridRef.current; const dc = detailCell; if (!g || !dc) return;
+    const idx = g.cols.findIndex((c) => c.id === dc.colId);
+    const nextIdx = idx + dir;
+    if (nextIdx < 1 || nextIdx > g.cols.length - 2) return;
+    if (gridRef.current) saveEventGrid(event.id, gridRef.current);
+    setDetailCell({ rowId: dc.rowId, colId: g.cols[nextIdx].id });
+  }, [detailCell, event.id]);
 
   return (
     <div
@@ -1169,16 +1288,55 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       </div>
       {grid === null ? (
         <div role="status" className="py-16 text-center text-on-surface-variant font-label-md text-label-md">Loading event…</div>
-      ) : (
-        <div className="p-[calc(16px*var(--tz))]">
+      ) : detailCell && grid.rows.some((r) => r.id === detailCell.rowId) && grid.cols.some((c) => c.id === detailCell.colId) ? (() => {
+        const { rowId, colId } = detailCell;
+        const colIdx = grid.cols.findIndex((c) => c.id === colId);
+        const cell = grid.rows.find((r) => r.id === rowId)?.cells[colId];
+        return (
+          <EventDetail
+            eventName={event.name}
+            heading={grid.cols[colIdx]?.heading ?? ''}
+            cellKey={`${rowId}|${colId}`}
+            cell={cell}
+            url={imgUrls[`${rowId}|${colId}`]}
+            onBack={() => { setDetailCell(null); if (gridRef.current) saveEventGrid(event.id, gridRef.current); }}
+            onFullscreen={() => setLightboxCell({ rowId, colId })}
+            onReplace={(file) => replacePicture(file, rowId, colId)}
+            onUpdateDetail={(detail) => updateDetail(rowId, colId, detail)}
+            onStep={stepDetail}
+            canStep={{ prev: colIdx > 1, next: colIdx < grid.cols.length - 2 }}
+          />
+        );
+      })() : (
+        <div>
           <div ref={gridBodyRef} style={{ zoom: zoom || 1, width: colPrefix[grid.cols.length] }} className="inline-block" data-testid="event-grid-body"
             data-mounted-rows={win.rows.end - win.rows.start}
             data-mounted-cols={win.cols.end - win.cols.start}
             data-mounted-cells={(win.rows.end - win.rows.start) * (win.cols.end - win.cols.start)}>
+            <div data-testid="event-heading-row" className="sticky top-0 z-20 flex bg-black border-b border-[#262626]">
+              {grid.cols.map((col, colIndex) => (
+                <div key={col.id} data-testid={`event-heading-${col.id}`}
+                  className="relative shrink-0 border-r border-[#262626] flex items-center"
+                  style={{ width: col.w }}
+                  onContextMenu={(e) => handlers.cellContextMenu(e, grid.rows[0].id, col.id)}>
+                  <input value={typeof col.heading === 'string' ? col.heading : ''}
+                    aria-label={`Heading column ${colIndex + 1}`}
+                    data-testid={`event-heading-input-${col.id}`}
+                    onChange={(e) => handlers.editHeading(col.id, e.target.value)}
+                    onBlur={() => handlers.finishHeading()}
+                    onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+                    className="w-full bg-transparent outline-none border-0 font-label-md font-bold text-white uppercase tracking-wider text-[14px] leading-5 p-2 placeholder-transparent" />
+                  {!locked && (
+                    <div aria-hidden="true" className="absolute top-0 right-0 w-[6px] h-full cursor-col-resize z-20 hover:bg-white/20"
+                      onPointerDown={(e) => handlers.startResize(e, 'col', col.id)} onClick={(e) => e.stopPropagation()} />
+                  )}
+                </div>
+              ))}
+            </div>
             {(() => {
               // Keep cells (editing/menu/selected/lightbox) mount as
               // non-contiguous segments; spacers preserve geometry.
-              const keepCells = [editing, menu, selected, lightboxCell].filter(Boolean);
+              const keepCells = [editing, menu, selected, lightboxCell, detailCell].filter(Boolean);
               const keepRowIdx = keepCells.map((c) => rowIndexById.get(c.rowId));
               const rowSegs = axisSegments(win.rows, keepRowIdx, grid.rows.length);
               const out = [];
@@ -1210,6 +1368,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
                           colId={col.id}
                           rowIndex={rowIndex}
                           colIndex={colIndex}
+                          totalCols={grid.cols.length}
                           colW={col.w}
                           rowH={row.h}
                           cell={cell}
@@ -1284,8 +1443,8 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
             <div className="mx-2 h-px bg-[#262626]" />
             <button
               role="menuitem" data-testid="ev-ctx-del-col"
-              disabled={locked || (grid?.cols.length ?? 0) <= 1}
-              title={locked ? 'Locked — unlock to adjust rows/columns' : (grid?.cols.length ?? 0) <= 1 ? 'Cannot delete the last column' : undefined}
+              disabled={locked || (grid?.cols.length ?? 0) <= 1 || ((grid?.cols.length ?? 0) > 2 && (() => { const i = grid.cols.findIndex((c) => c.id === menu.colId); return i === 0 || i === grid.cols.length - 1; })())}
+              title={locked ? 'Locked — unlock to adjust rows/columns' : (grid?.cols.length ?? 0) <= 1 ? 'Cannot delete the last column' : 'First and last notes columns are fixed'}
               onClick={() => { deleteColumn(); closeEvMenuAndReturn(); }}
               className="flex w-full items-center rounded-full border border-[#262626] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
               style={{ fontSize: '14px' }}
@@ -1312,7 +1471,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       {lightboxCell && grid && (() => {
         const { rowId, colId } = lightboxCell;
         const cell = grid.rows.find((r) => r.id === rowId)?.cells[colId];
-        if (cell?.t !== 'image') return null;
+        if (cell?.t !== 'image' || cell.empty) return null;
         const url = imgUrls[`${rowId}|${colId}`];
         return (
           <EventLightbox

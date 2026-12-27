@@ -60,7 +60,7 @@ async function openEvent(page, evId) {
   await page.getByTestId(`menu-event-${evId}`).click();
   const grid = page.getByTestId('event-grid');
   await expect(grid).toBeVisible();
-  await expect(page.locator('[data-testid^="event-cell-"]')).toHaveCount(14);
+  await expect(page.locator('[data-testid^="event-cell-"]')).toHaveCount(28);
   return grid;
 }
 
@@ -111,8 +111,8 @@ test.describe('Events preview', () => {
     const grid = page.getByTestId('event-grid');
     await expect(grid).toBeVisible();
     await expect(grid).toContainText('RBI Policy');
-    await expect(grid).toContainText('2 rows · 7 columns');
-    await expect(page.locator('[data-testid^="event-cell-"]')).toHaveCount(14);
+    await expect(grid).toContainText('4 rows · 7 columns');
+    await expect(page.locator('[data-testid^="event-cell-"]')).toHaveCount(28);
     // The top bar in event mode has no year pill and no Charts/Evaluation toggle.
     await expect(page.getByTestId('dataset-year-select')).toHaveCount(0);
     await expect(page.getByTestId('view-mode-toggle')).toHaveCount(0);
@@ -174,12 +174,12 @@ test.describe('Events preview', () => {
     // Right-click → Add column right: 7 columns become 8.
     await cell.click({ button: 'right' });
     await page.getByTestId('ev-ctx-add-right').click();
-    await expect(page.locator('[data-testid^="event-cell-"]')).toHaveCount(16);
-    await expect(page.getByTestId('event-grid')).toContainText('2 rows · 8 columns');
-    // The header + adds a row: 2 rows become 3.
+    await expect(page.locator('[data-testid^="event-cell-"]')).toHaveCount(32);
+    await expect(page.getByTestId('event-grid')).toContainText('4 rows · 8 columns');
+    // The header + adds a row: 4 rows become 5.
     await page.getByTestId('add-week-btn').click();
-    await expect(page.locator('[data-testid^="event-cell-"]')).toHaveCount(24);
-    await expect(page.getByTestId('event-grid')).toContainText('3 rows · 8 columns');
+    await expect(page.locator('[data-testid^="event-cell-"]')).toHaveCount(40);
+    await expect(page.getByTestId('event-grid')).toContainText('5 rows · 8 columns');
     await page.screenshot({ path: `${OUT}/events-grid-column-added.png` });
   });
 

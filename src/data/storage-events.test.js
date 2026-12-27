@@ -40,10 +40,12 @@ describe('events', () => {
     await createEvent('Expiry', 'Bank Nifty');
     expect(getEvents().map((e) => e.name)).toEqual(['Budget Day 2026', 'Expiry']);
     expect(a.index).toBe('Nifty 50');
-    // A new event opens with the default grid: 7 columns, 2 rows, all empty.
+    // Replica default: 7 columns (80 + 5x225 chart + 260), 4 rows, empty headings, all empty.
     const g = await getEventGrid(a.id);
     expect(g.cols).toHaveLength(7);
-    expect(g.rows).toHaveLength(2);
+    expect(g.rows).toHaveLength(4);
+    expect(g.cols.map((c) => c.w)).toEqual([80, 225, 225, 225, 225, 225, 260]);
+    expect(g.cols.map((c) => c.heading)).toEqual(['', '', '', '', '', '', '']);
     expect(g.rows.every((r) => Object.keys(r.cells).length === 0)).toBe(true);
   });
 

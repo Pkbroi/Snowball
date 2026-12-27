@@ -23,6 +23,7 @@ async function seed(page) {
     const g = await s.getEventGrid(ev.id);
     // Custom dimensions, as if adjusted by hand.
     g.cols.forEach((c, i) => { c.w = [260, 340, 460, 180, 180, 180, 180][i]; });
+    g.rows = g.rows.slice(0, 2); // existing-event shape
     g.rows[0].h = 240;
     g.rows[1].h = 170;
     g.rows[0].cells[g.cols[0].id] = { t: 'text', v: 'GDP 7.2%' };
@@ -157,6 +158,9 @@ test('double-click a picture opens fullscreen with the toolkit; marks persist', 
 
   const cell = page.getByTestId(`event-cell-${rowIds[0]}-${colIds[2]}`);
   await cell.dblclick();
+  // Replica: double-click opens the detail page; fullscreen inside it.
+  await expect(page.getByTestId('event-detail')).toBeVisible();
+  await page.getByTestId('event-detail-chart').dblclick();
   const lb = page.getByTestId('chart-lightbox');
   await expect(lb).toBeVisible();
   await expect(page.getByTestId('ann-toolbar')).toBeVisible();
@@ -177,6 +181,7 @@ test('double-click a picture opens fullscreen with the toolkit; marks persist', 
   // Close; the new mark shows read-only on the cell and survives reload.
   await page.keyboard.press('Escape');
   await expect(lb).toBeHidden();
+  await page.getByTestId('event-detail-back').click();
   await expect(page.locator('[data-testid="event-ann-mark"]')).toHaveCount(4);
   await page.waitForTimeout(1200);
   await page.reload();

@@ -47,7 +47,7 @@ async function openEvent(page, evId) {
   await page.getByTestId(`menu-event-${evId}`).click();
   const grid = page.getByTestId('event-grid');
   await expect(grid).toBeVisible();
-  await expect(page.locator('[data-testid^="event-cell-"]')).toHaveCount(14);
+  await expect(page.locator('[data-testid^="event-cell-"]')).toHaveCount(28);
   return grid;
 }
 
@@ -122,7 +122,7 @@ test.describe('Event grid editing', () => {
     test.setTimeout(180000);
     const { evId } = await seed(page);
     const grid = await openEvent(page, evId);
-    await expect(grid).toContainText('2 rows · 7 columns');
+    await expect(grid).toContainText('4 rows · 7 columns');
     await page.getByTestId('event-cell-r1-c2').click({ button: 'right' });
     const menu = page.getByTestId('ev-ctx-menu');
     await expect(menu).toBeVisible();
@@ -136,7 +136,7 @@ test.describe('Event grid editing', () => {
     // native dialog, so the handler must already be listening.
     page.once('dialog', (d) => void d.dismiss());
     await page.getByTestId('ev-ctx-del-col').click();
-    await expect(grid).toContainText('2 rows · 7 columns');
+    await expect(grid).toContainText('4 rows · 7 columns');
     // Dismissing leaves the menu open, and the open menu covers the
     // cell — Escape closes it before right-clicking again.
     await page.keyboard.press('Escape');
@@ -147,7 +147,7 @@ test.describe('Event grid editing', () => {
     await expect(page.getByTestId('ev-ctx-menu')).toBeVisible();
     page.once('dialog', (d) => void d.accept());
     await page.getByTestId('ev-ctx-del-col').click();
-    await expect(grid).toContainText('2 rows · 6 columns');
+    await expect(grid).toContainText('4 rows · 6 columns');
     await expect(grid).not.toContainText('42');
     await expect(grid).toContainText('GDP 7.2%');
     await expect(page.getByTestId('event-cell-r1-c3').locator('img')).toBeVisible();
@@ -163,7 +163,7 @@ test.describe('Event grid editing', () => {
     test.setTimeout(180000);
     const { evId } = await seed(page);
     const grid = await openEvent(page, evId);
-    await expect(grid).toContainText('2 rows · 7 columns');
+    await expect(grid).toContainText('4 rows · 7 columns');
     await page.getByTestId('event-cell-r2-c1').click({ button: 'right' });
     await expect(page.getByTestId('ev-ctx-menu')).toBeVisible();
     // Dismissing the confirmation keeps the row. The dialog is armed
@@ -171,7 +171,7 @@ test.describe('Event grid editing', () => {
     // dialog, so the handler must already be listening.
     page.once('dialog', (d) => void d.dismiss());
     await page.getByTestId('ev-ctx-del-row').click();
-    await expect(grid).toContainText('2 rows · 7 columns');
+    await expect(grid).toContainText('4 rows · 7 columns');
     // Dismissing leaves the menu open, and the open menu covers the
     // cell — Escape closes it before right-clicking again.
     await page.keyboard.press('Escape');
@@ -181,7 +181,7 @@ test.describe('Event grid editing', () => {
     await expect(page.getByTestId('ev-ctx-menu')).toBeVisible();
     page.once('dialog', (d) => void d.accept());
     await page.getByTestId('ev-ctx-del-row').click();
-    await expect(grid).toContainText('1 row · 7 columns');
+    await expect(grid).toContainText('3 rows · 7 columns');
     await expect(grid).not.toContainText('Fiscal deficit 4.4%');
     await expect(grid).toContainText('GDP 7.2%');
     const gone = await page.evaluate(async ({ evId }) => {

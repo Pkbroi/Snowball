@@ -607,7 +607,7 @@ export const eventPictureRefs = (entries) => {
     for (const row of rows) {
       const cells = row && typeof row === 'object' && row.cells && typeof row.cells === 'object' ? row.cells : {};
       for (const [colId, cell] of Object.entries(cells)) {
-        if (!cell || typeof cell !== 'object' || cell.t !== 'image') continue;
+        if (!cell || typeof cell !== 'object' || cell.t !== 'image' || cell.empty) continue;
         if (!row || row.id == null || colId === '') {
           malformed.push(typeof cell.key === 'string' ? cell.key : `${k} (image cell with no row/column id)`);
           continue;
@@ -651,6 +651,7 @@ export function validateBackupShapes(otherEntries) {
         if (colIds.has(String(c.id))) bad(k, 'event grid has duplicate column ids');
         colIds.add(String(c.id));
         if (c.w != null && !Number.isFinite(c.w)) bad(k, 'event grid column width is not a number');
+        if (c.heading != null && typeof c.heading !== 'string') bad(k, 'event grid column heading is not text');
       }
       const rowIds = new Set();
       for (const r of v.rows) {
@@ -663,6 +664,12 @@ export function validateBackupShapes(otherEntries) {
           if (!isObj(cell) || (cell.t !== 'text' && cell.t !== 'image')) bad(k, 'event grid cell has an unknown type');
           if (cell.t === 'text' && cell.v != null && typeof cell.v !== 'string') bad(k, 'event grid text cell is not text');
           if (cell.t === 'image' && cell.ann != null && !Array.isArray(cell.ann)) bad(k, 'event grid image marks are not a list');
+          if (cell.empty != null && typeof cell.empty !== 'boolean') bad(k, 'event grid cell empty flag is not a boolean');
+          if (cell.detail != null) {
+            if (!isObj(cell.detail)) bad(k, 'event grid cell detail is not an object');
+            if (cell.detail.notes != null && typeof cell.detail.notes !== 'string') bad(k, 'event grid cell detail notes are not text');
+            if (cell.detail.tags != null && (!Array.isArray(cell.detail.tags) || cell.detail.tags.some((t) => typeof t !== 'string'))) bad(k, 'event grid cell detail tags are not a list of text');
+          }
         }
       }
       continue;
