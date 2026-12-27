@@ -1,20 +1,34 @@
 import { forwardRef, lazy, memo, Suspense, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
-import { getEventCellImage, getEventCellOriginalUrl, getEventGrid, saveEventGrid, scheduleEventGridSave, revokeEventCellImages, releaseEventCellImage, setEventCellImage, deleteEventCellImage, deleteEventColumn, deleteEventRow, onEventSaveStatus, getFailedEventSaves, healEventThumbTier } from '../data/storage.js';
-import { sanitizeAnnotations } from '../data/exportChart.js';
+import { getEventCellImage, getEventCellMediumImage, healEventMediumTier, getEventCellOriginalUrl, getEventGrid, saveEventGrid, scheduleEventGridSave, revokeEventCellImages, releaseEventCellImage, setEventCellImage, deleteEventCellImage, deleteEventColumn, deleteEventRow, onEventSaveStatus, getFailedEventSaves, healEventThumbTier, normalizeRichTextHtml, fileToDataUrl } from '../data/storage.js';
+import { sanitizeAnnotations, validateDecodableImage, drainTruncationWarnings } from '../data/exportChart.js';
+import { sanitizeRichTextHtml, createBlobInlineQueue } from '../data/sanitizeHtml.js';
 import ChartLightbox from '../components/ChartLightbox.jsx';
 import ReadOnlyMarks from '../components/ReadOnlyMarks.jsx';
 import { openMenuFromKeyboard, useMenuPattern } from '../components/useDialogTrap.js';
-import { prefixSums, gridWindow, axisSegments, EVENT_CELL_BUDGET } from './eventWindow.js';
+import { prefixSums, gridWindow, axisSegments, containRect, columnDeleteBlock, EVENT_CELL_BUDGET } from './eventWindow.js';
 
 const NotesEditor = lazy(() => import('./NotesEditor.jsx'));
 // Replica roles: first/last columns are typed-text notes, every
 // middle column is a chart cell with a detail page. Roles follow
 // position; add/delete keep first/last fixed (see addColumn).
 const colRole = (colIndex, totalCols) => (colIndex === 0 || colIndex === totalCols - 1 ? 'notes' : 'chart');
-const cellDetail = (cell) => ({
-  notes: typeof cell?.detail?.notes === 'string' ? cell.detail.notes : '',
-  tags: Array.isArray(cell?.detail?.tags) ? cell.detail.tags.filter((t) => typeof t === 'string') : [],
-});
+const cellDetail = (cell) => {
+  const seen = new Set();
+  const tags = [];
+  if (Array.isArray(cell?.detail?.tags)) {
+    for (const t of cell.detail.tags) {
+      if (typeof t !== 'string') continue;
+      const k = t.toLowerCase();
+      if (seen.has(k)) continue; // A-L1: duplicates merge, journal-style
+      seen.add(k);
+      tags.push(t);
+    }
+  }
+  return {
+    notes: typeof cell?.detail?.notes === 'string' ? cell.detail.notes : '',
+    tags,
+  };
+};
 
 /* ── Event grid ──
    The freeform grid for one event: plain boxes, no names, no day
@@ -128,21 +142,86 @@ const sanitizeEventGrid = (g, onWarn = null) => {
     if (r.cells && typeof r.cells === 'object') {
       for (const [colId, cell] of Object.entries(r.cells)) {
         if (!cell || typeof cell !== 'object') continue;
-        if (cell.t === 'text') {
-          cells[colId] = {
-            ...cell,
-            t: 'text',
-            v: typeof cell.v === 'string' ? cell.v : (Number.isFinite(cell.v) ? String(cell.v) : ''),
-          };
-        } else if (cell.t === 'image') {
-          const ann = sanitizeAnnotations(cell.ann, onWarn);
-          const { ann: _ann, detail, empty, ...rest } = cell;
-          cells[colId] = {
-            ...rest, t: 'image',
-            ...(empty ? { empty: true } : {}),
-            ...(detail && typeof detail === 'object' ? { detail: { ...detail, ...cellDetail(cell) } } : {}),
-            ...(ann.length ? { ann } : {}),
-          };
+        if (cell.t === 'text' || cell.t === 'image') {
+          // Round 22 A-L2: damaged detail/empty shapes used to
+          // vanish silently on load+next save (import rejected
+          // them, load said nothing). Normalise behaviour-
+          // preserving, coerce readable scalars, and warn about
+          // anything dropped — the next save persists the cut.
+          const { detail, empty, ...rest } = cell;
+          let cleanDetail;
+          if (detail != null) {
+            if (typeof detail !== 'object' || Array.isArray(detail)) {
+              warn('An event cell had damaged detail data (notes/tags) that could not be read, so it was removed. The cell and its picture were kept.');
+            } else {
+              cleanDetail = { ...detail };
+              if (detail.notes != null && typeof detail.notes !== 'string') {
+                if (typeof detail.notes === 'number' || typeof detail.notes === 'boolean') {
+                  cleanDetail.notes = String(detail.notes);
+                  warn('An event cell detail note was stored as a non-text value and was converted to text.');
+                } else {
+                  delete cleanDetail.notes;
+                  warn('An event cell detail note was damaged and could not be read, so it was removed.');
+                }
+              }
+              if (detail.tags != null) {
+                if (!Array.isArray(detail.tags)) {
+                  delete cleanDetail.tags;
+                  warn('An event cell detail tag list was damaged and could not be read, so it was removed.');
+                } else {
+                  const rawTags = detail.tags;
+                  const coerced = [];
+                  let droppedTags = 0;
+                  for (const t of rawTags) {
+                    if (typeof t === 'string') coerced.push(t);
+                    else if (typeof t === 'number' || typeof t === 'boolean') coerced.push(String(t));
+                    else droppedTags++;
+                  }
+                  if (droppedTags || coerced.length !== rawTags.length
+                    || rawTags.some((t) => typeof t !== 'string')) {
+                    warn('An event cell had damaged detail tags; readable tags were kept as text and unreadable ones were removed.');
+                  }
+                  const seenTags = new Set();
+                  const deduped = coerced.filter((t) => {
+                    const k = t.toLowerCase();
+                    if (seenTags.has(k)) return false;
+                    seenTags.add(k);
+                    return true;
+                  });
+                  if (deduped.length !== coerced.length) {
+                    warn('An event cell had duplicate detail tags, so the duplicates were merged into one.');
+                  }
+                  cleanDetail.tags = deduped;
+                }
+              }
+              // Render-normalised notes/tags (defaults filled),
+              // unknown detail fields preserved.
+              cleanDetail = { ...cleanDetail, ...cellDetail({ detail: cleanDetail }) };
+            }
+          }
+          if (empty != null && typeof empty !== 'boolean') {
+            warn(`An event cell had a damaged empty flag (${JSON.stringify(empty)}); it is treated as ${empty ? 'empty' : 'not empty'}, as before.`);
+          }
+          if (cell.t === 'text') {
+            const { ann: _ann, ...textRest } = rest;
+            cells[colId] = {
+              ...textRest,
+              t: 'text',
+              v: typeof cell.v === 'string' ? cell.v : (Number.isFinite(cell.v) ? String(cell.v) : ''),
+              ...(empty ? { empty: true } : {}),
+              ...(cleanDetail ? { detail: cleanDetail } : {}),
+              ...(cell.ann !== undefined ? { ann: cell.ann } : {}),
+            };
+          } else {
+            const ann = sanitizeAnnotations(cell.ann, onWarn);
+            const { ann: _ann, ...imgRest } = rest;
+            cells[colId] = {
+              ...imgRest, t: 'image',
+              ...(empty ? { empty: true } : {}),
+              ...(cleanDetail ? { detail: cleanDetail } : {}),
+              ...(ann.length ? { ann } : {}),
+            };
+          }
         } else {
           cells[colId] = cell; // unknown/future cell type: preserved, renders empty
         }
@@ -171,7 +250,7 @@ const sanitizeEventGrid = (g, onWarn = null) => {
    stable callback, so a cell re-renders only when IT changes. */
 const EventCell = memo(function EventCell({
   rowId, colId, rowIndex, colIndex, totalCols, colW, rowH, cell, url, natural,
-  isEditing, isSelected, isDragOver, matches, locked, handlers,
+  isEditing, isSelected, isDragOver, matches, locked, handlers, isVisible,
 }) {
   const key = `${rowId}|${colId}`;
   const rootRef = useRef(null);
@@ -188,18 +267,27 @@ const EventCell = memo(function EventCell({
   const notesStyle = colIndex === 0
     ? 'p-3 font-bold text-white text-[14px] leading-5 whitespace-pre-wrap break-words overflow-hidden'
     : 'p-3 font-bold text-white text-[13px] leading-snug whitespace-pre-wrap break-words overflow-hidden';
-  const imageBlock = (
+  // Round 23 B11: a picture cell whose thumb has not landed shows
+  // the journal skeleton (never blank glass, never "No Trade");
+  // mounted imgs are eager with a visible/overscan priority split,
+  // like journal cells.
+  const imageBlock = !url ? (
+    <div data-testid={`event-cell-skeleton-${rowId}-${colId}`} aria-hidden="true"
+      className="absolute inset-0 rounded bg-[#161616]"
+      style={{ boxShadow: 'inset 0 0 0 1px rgba(255,255,255,0.06), inset 0 1px 0 rgba(255,255,255,0.08)' }} />
+  ) : (
     <>
-      <img src={url} alt="" draggable={false} loading="lazy" decoding="async"
+      <img src={url} alt="" draggable={false} loading="eager" decoding="async"
+        fetchPriority={isVisible ? 'high' : 'low'}
         onLoad={(e) => { const { naturalWidth: w, naturalHeight: h } = e.currentTarget; if (w && h) handlers.imgLoaded(key, w, h); }}
         onError={() => handlers.imgError?.(key, rowId, colId, url)}
         className="w-full h-full object-contain pointer-events-none select-none" />
       {ann?.length > 0 && natural && (() => {
-        const scale = Math.min(colW / natural.w, rowH / natural.h);
-        const w = natural.w * scale; const h = natural.h * scale;
+        const rect = containRect(colW, rowH, natural.w, natural.h);
+        if (!rect) return null;
         return (
           <div data-testid={`event-ann-overlay-${rowId}-${colId}`} className="absolute z-[5] pointer-events-none"
-            style={{ left: (colW - w) / 2, top: (rowH - h) / 2, width: w, height: h }}>
+            style={{ left: rect.left, top: rect.top, width: rect.width, height: rect.height }}>
             <ReadOnlyMarks annotations={ann} testId="event-ann-mark" />
           </div>
         );
@@ -318,49 +406,132 @@ function EventLightbox({ annotations, onPersistAnnotations, ...rest }) {
   );
 }
 
+/* Round 25 heading keystrokes: local draft, commit debounced /
+   on blur / on unmount — a keystroke used to setGrid and
+   re-render the whole mounted window + prefix sums. External
+   heading changes sync in while not focused. */
+const HeadingInput = memo(function HeadingInput({ colId, heading, label, testId, tabIndex, onCommit, onFinish }) {
+  const [draft, setDraft] = useState(heading);
+  const draftRef = useRef(heading);
+  const timerRef = useRef(null);
+  const focusedRef = useRef(false);
+  useEffect(() => {
+    if (!focusedRef.current) { setDraft(heading); draftRef.current = heading; }
+  }, [heading]);
+  const commit = useCallback(() => {
+    if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
+    onCommit(colId, draftRef.current);
+  }, [colId, onCommit]);
+  useEffect(() => () => {
+    if (timerRef.current) { clearTimeout(timerRef.current); onCommit(colId, draftRef.current); }
+  }, [colId, onCommit]);
+  return (
+    <input value={draft}
+      aria-label={label}
+      data-testid={testId}
+      tabIndex={tabIndex}
+      onFocus={() => { focusedRef.current = true; }}
+      onChange={(e) => {
+        setDraft(e.target.value); draftRef.current = e.target.value;
+        if (timerRef.current) clearTimeout(timerRef.current);
+        timerRef.current = setTimeout(commit, 400);
+      }}
+      onBlur={() => { focusedRef.current = false; commit(); onFinish(); }}
+      onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+      className="w-full bg-transparent outline-none border-0 font-label-md font-bold text-white uppercase tracking-wider text-[14px] leading-5 p-2 placeholder-transparent" />
+  );
+});
+
 /* Chart-cell detail page (replica): chart in a glass frame
    (double-click = fullscreen toolkit), tags as deep-black capsules
    under the chart, rich-text notes below — same arrangement/style
-   as the journal detail page. Data lives in cell.detail. */
-function EventDetail({ eventName, heading, cellKey, cell, url, onBack, onFullscreen, onReplace, onUpdateDetail, onStep, canStep }) {
+   as the journal detail page. Data lives in cell.detail. Round 23:
+   Back/title/prev-next live in the panel header row above (the
+   space was already there; a second top row only pushed the chart
+   down), and the inline chart is the 1600px medium tier. */
+function EventDetail({ cellKey, cell, url, thumbUrl, zoom, onStep, onBack, onFullscreen, onReplace, onUpdateDetail, onUpdateNotes, onImgError }) {
   const detail = cellDetail(cell);
   const [tagDraft, setTagDraft] = useState('');
   const [editingTag, setEditingTag] = useState(null);
-  const [natural, setNatural] = useState(null);
+  // Round 23 B8: Escape cancels a tag edit — the ref is cleared
+  // first so the unmount-blur cannot commit what Escape cancelled
+  // (journal editingTagRef shape).
+  const editingTagRef = useRef(null);
+  // Round 23 B1: natural size is keyed to the cell + URL, so a
+  // stale size from the previous chart can never place this
+  // chart's marks before its own image loads.
+  const [natural, setNatural] = useState(null); // { key, url, w, h }
+  const frameRef = useRef(null);
+  const [frameSize, setFrameSize] = useState(null);
   const quillRef = useRef(null);
   const isImage = cell?.t === 'image' && !cell.empty;
   const ann = isImage && Array.isArray(cell.ann) ? cell.ann : [];
   const setTags = (tags) => onUpdateDetail({ ...detail, tags });
+  // Round 23 B8: tag draft/editing/natural reset per cell — the
+  // parent keys this component by cellKey, so prev/next remounts
+  // with fresh state instead of carrying them across charts.
+  useEffect(() => {
+    const el = frameRef.current;
+    if (!el) return undefined;
+    const measure = () => setFrameSize((prev) => {
+      const r = el.getBoundingClientRect();
+      return prev && prev.w === r.width && prev.h === r.height ? prev : { w: r.width, h: r.height };
+    });
+    measure();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+    ro?.observe(el);
+    return () => ro?.disconnect();
+  }, []);
+  // Round 25 B9: after an arrow-key step the old frame unmounted
+  // and focus fell to <body>; land on the new chart frame so the
+  // next arrow works. First open focuses Back instead (parent).
+  useEffect(() => {
+    if (document.activeElement === document.body) frameRef.current?.focus({ preventScroll: true });
+  }, []);
+  const displayUrl = url || thumbUrl;
+  const picRect = natural && natural.key === cellKey && natural.url === displayUrl && frameSize
+    ? containRect(frameSize.w, frameSize.h, natural.w, natural.h)
+    : null;
   return (
-    <div data-testid="event-detail" className="p-4 flex flex-col gap-3 max-w-[920px] mx-auto w-full">
-      <div className="flex items-center gap-3">
-        <button data-testid="event-detail-back" onClick={onBack}
-          className="bg-[#050505] text-white font-black text-[13px] rounded-full px-4 py-2 border border-white/20 hover:bg-[#2f2f2f]">← Back</button>
-        <span className="bg-black text-white font-black text-[13px] rounded-full px-4 py-2 border border-white/20" data-testid="event-detail-title">
-          {heading || eventName}
-        </span>
-        <span className="flex-1" />
-        <button data-testid="event-detail-prev" disabled={!canStep.prev} onClick={() => onStep(-1)} aria-label="Previous chart"
-          className="bg-[#050505] text-white font-black rounded-full w-9 h-9 border border-white/20 disabled:opacity-30">←</button>
-        <button data-testid="event-detail-next" disabled={!canStep.next} onClick={() => onStep(1)} aria-label="Next chart"
-          className="bg-[#050505] text-white font-black rounded-full w-9 h-9 border border-white/20 disabled:opacity-30">→</button>
-      </div>
-      <div data-testid="event-detail-chart" tabIndex={0}
+    <div data-testid="event-detail" className="p-4 pt-3 flex flex-col gap-3 mx-auto w-full"
+      style={{ maxWidth: `min(100%, ${Math.round(920 * (zoom || 1))}px)` }}
+      onKeyDown={(e) => {
+        // Round 25 B9: Left/Right step charts, Escape returns to
+        // the grid — never while typing or on a button/control.
+        const t = e.target;
+        if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.tagName === 'BUTTON' || t.isContentEditable)) return;
+        if (document.querySelector('[data-testid="chart-lightbox"]')) return;
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); onStep?.(e.key === 'ArrowLeft' ? -1 : 1); }
+        else if (e.key === 'Escape') { e.preventDefault(); onBack?.(); }
+      }}>
+      <div ref={frameRef} data-testid="event-detail-chart" tabIndex={0}
+        role="button" aria-label="Chart. Press Enter for fullscreen, or drop or paste a chart to replace"
         className="glass-cell relative border border-[#262626] bg-black overflow-hidden aspect-[1916/1000] cursor-pointer outline-none"
         title="Double-click for fullscreen · drop or paste a chart to replace"
         onDoubleClick={() => { if (isImage) onFullscreen(); }}
+        onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget && isImage) { e.preventDefault(); onFullscreen(); } }}
         onDragOver={(e) => e.preventDefault()}
         onDrop={(e) => { e.preventDefault(); const f = [...(e.dataTransfer.files ?? [])].find((x) => x.type.startsWith('image/')); if (f) onReplace(f); }}
         onPaste={(e) => { const it = Array.from(e.clipboardData?.items ?? []).find((i) => i.type.startsWith('image/')); const f = it?.getAsFile(); if (f) { e.preventDefault(); onReplace(f); } }}
         onClick={(e) => e.currentTarget.focus()}>
-        {isImage && url ? (
+        {isImage && displayUrl ? (
           <>
-            <img src={url} alt="" draggable={false} className="absolute inset-0 w-full h-full object-contain"
-              onLoad={(e) => setNatural({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })} />
-            {ann.length > 0 && natural && (
-              <div className="absolute inset-0 pointer-events-none"><ReadOnlyMarks annotations={ann} testId="event-detail-mark" /></div>
+            <img src={displayUrl} alt="" draggable={false} loading="eager" decoding="async" fetchPriority="high"
+              data-testid="event-detail-img"
+              className="absolute inset-0 w-full h-full object-contain"
+              onLoad={(e) => setNatural({ key: cellKey, url: displayUrl, w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
+              onError={() => onImgError?.(displayUrl)} />
+            {ann.length > 0 && picRect && (
+              <div data-testid="event-detail-ann-overlay" className="absolute z-[5] pointer-events-none"
+                style={{ left: picRect.left, top: picRect.top, width: picRect.width, height: picRect.height }}>
+                <ReadOnlyMarks annotations={ann} testId="event-detail-mark" />
+              </div>
             )}
           </>
+        ) : isImage ? (
+          <div data-testid="event-detail-skeleton" aria-hidden="true"
+            className="absolute inset-0 rounded bg-[#161616]"
+            style={{ boxShadow: 'inset 0 0 0 1px rgba(255,255,255,0.06), inset 0 1px 0 rgba(255,255,255,0.08)' }} />
         ) : cell?.t === 'text' ? (
           <div className="absolute inset-0 p-4 text-white font-bold whitespace-pre-wrap overflow-auto">{cell.v}</div>
         ) : (
@@ -374,12 +545,22 @@ function EventDetail({ eventName, heading, cellKey, cell, url, onBack, onFullscr
         {detail.tags.map((tag, i) => (
           <span key={`${tag}-${i}`} data-testid={`event-detail-tag-${tag}`}
             className="bg-black text-white font-black text-[12px] rounded-full pl-3 pr-1.5 py-1 border border-white/20 flex items-center gap-1"
-            onContextMenu={(e) => { e.preventDefault(); setEditingTag(i); }}>
+            onContextMenu={(e) => { e.preventDefault(); editingTagRef.current = i; setEditingTag(i); }}>
             {editingTag === i ? (
               <input autoFocus defaultValue={tag} aria-label={`Edit tag ${tag}`} data-testid="event-detail-tag-edit"
                 className="bg-transparent outline-none font-black text-[12px] w-24"
-                onBlur={(e) => { const v = e.target.value.trim(); setEditingTag(null); setTags(v ? detail.tags.map((t, j) => (j === i ? v : t)) : detail.tags.filter((_, j) => j !== i)); }}
-                onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); if (e.key === 'Escape') setEditingTag(null); }} />
+                onBlur={(e) => {
+                  if (editingTagRef.current !== i) return; // Escape already cancelled
+                  editingTagRef.current = null;
+                  const v = e.target.value.trim(); setEditingTag(null);
+                  if (!v) { setTags(detail.tags.filter((_, j) => j !== i)); return; }
+                  const dup = detail.tags.some((t, j) => j !== i && t.toLowerCase() === v.toLowerCase());
+                  setTags(dup ? detail.tags.filter((_, j) => j !== i) : detail.tags.map((t, j) => (j === i ? v : t)));
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') e.currentTarget.blur();
+                  if (e.key === 'Escape') { editingTagRef.current = null; setEditingTag(null); }
+                }} />
             ) : tag}
             <button aria-label={`Delete tag ${tag}`} onClick={() => setTags(detail.tags.filter((_, j) => j !== i))}
               className="text-white/70 hover:text-white px-1">×</button>
@@ -387,13 +568,37 @@ function EventDetail({ eventName, heading, cellKey, cell, url, onBack, onFullscr
         ))}
         <input value={tagDraft} onChange={(e) => setTagDraft(e.target.value)} placeholder="Add tag..."
           aria-label="Add tag" data-testid="event-detail-tag-add"
-          onKeyDown={(e) => { if (e.key === 'Enter' && tagDraft.trim()) { if (!detail.tags.includes(tagDraft.trim())) setTags([...detail.tags, tagDraft.trim()]); setTagDraft(''); } }}
+          onKeyDown={(e) => { if (e.key === 'Enter' && tagDraft.trim()) { const v = tagDraft.trim(); if (!detail.tags.some((t) => t.toLowerCase() === v.toLowerCase())) setTags([...detail.tags, v]); setTagDraft(''); } }}
           className="bg-transparent border-none text-[12px] text-white font-bold focus:outline-none placeholder-on-surface-variant w-24" />
       </div>
-      <div data-testid="event-detail-notes" className="bg-black border border-[#262626] rounded-xl min-h-[260px] flex flex-col px-3 py-2">
+      <div data-testid="event-detail-notes" className="bg-black border border-[#262626] rounded-xl min-h-[260px] flex flex-col px-3 py-2"
+        onDragOver={(e) => { if (Array.from(e.dataTransfer?.types || []).includes('Files')) e.preventDefault(); }}
+        onDrop={async (e) => {
+          // B6: dropping an image file on event notes did nothing;
+          // journal detail inserts it (validated, exact bytes as
+          // a data: URL through the same notes pipeline).
+          const file = Array.from(e.dataTransfer.files).find((f) => f.type.startsWith('image/'));
+          if (!file) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (!(await validateDecodableImage(file).catch(() => false))) {
+            alert('That file is not a valid image. Please choose another file.');
+            return;
+          }
+          const dataUrl = await fileToDataUrl(file).catch(() => null);
+          if (!dataUrl) return;
+          const quill = quillRef.current?.getEditor();
+          if (quill) {
+            const range = quill.getSelection(true) || { index: quill.getLength() };
+            quill.insertEmbed(range.index, 'image', dataUrl);
+            quill.setSelection(range.index + 1);
+          } else {
+            onUpdateNotes((detail.notes || '') + `<p><img src="${dataUrl}" /></p>`);
+          }
+        }}>
         <Suspense fallback={<div className="p-3 text-white/60 font-bold">Loading notes…</div>}>
           <NotesEditor quillRef={quillRef} value={detail.notes} dayKey={cellKey}
-            onChange={(html) => onUpdateDetail({ ...cellDetail(cell), notes: html })} />
+            onChange={(html) => onUpdateNotes(html)} />
         </Suspense>
       </div>
     </div>
@@ -410,6 +615,8 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   const [imgNatural, setImgNatural] = useState({}); // key -> { w, h } natural size, for the marks overlay
   const [lightboxCell, setLightboxCell] = useState(null); // { rowId, colId } — picture open fullscreen
   const [detailCell, setDetailCell] = useState(null); // { rowId, colId } — chart detail page open
+  const [detailMediumUrls, setDetailMediumUrls] = useState({}); // key -> 1600px medium URL (round 23 B2)
+  const [returnCell, setReturnCell] = useState(null); // cell to refocus after detail closes (round 23 B7)
   const [saveFailed, setSaveFailed] = useState(false);
   const [visibleKeys, setVisibleKeys] = useState(() => new Set()); // cells near the viewport (MED 19 lazy fetch)
   // Round 14 2D windowing (HIGH 6): only a window of rows AND
@@ -452,6 +659,10 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   const deletingPictureRef = useRef(new Set());
   const structuralBusyRef = useRef(false);
   const cellElsRef = useRef(new Map());
+  const detailScrollRef = useRef(null); // { top, left } grid scroll saved on detail open (B7)
+  const pendingReturnRef = useRef(null); // { rowId, colId, top, left } restore after grid remounts
+  const dragOverRef = useRef(null);
+  const healedEventMediumsRef = useRef(new Set());
   const observerRef = useRef(null);
   const allVisibleRef = useRef(false);
   const mountedRef = useRef(true);
@@ -488,7 +699,11 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   useImperativeHandle(ref, () => ({
     addRow() {
       const g = gridRef.current;
-      if (!g || g.rows.length >= MAX_ROWS) return; // round 11 cap = sanitise cap
+      if (!g) return;
+      if (g.rows.length >= MAX_ROWS) { // round 23 B10: cap feedback, not silent
+        alert(`This event already has the maximum ${MAX_ROWS} rows.`);
+        return;
+      }
       // Locked: the new row copies the last row's height, so the
       // locked-in dimensions carry down the grid.
       const h = g.locked && g.rows.length ? g.rows[g.rows.length - 1].h : 120;
@@ -507,6 +722,10 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     setSelected(null);
     setLightboxCell(null);
     setDetailCell(null);
+    setDetailMediumUrls({});
+    setReturnCell(null);
+    detailScrollRef.current = null;
+    pendingReturnRef.current = null;
     setImgUrls({});
     setImgNatural({});
     setVisibleKeys(new Set());
@@ -520,8 +739,31 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       // C-M8: caps/drops on load are named once, before the next
       // save persists the cut.
       const warnings = [];
-      applyGrid(sanitizeEventGrid(g, (m) => warnings.push(m)));
+      const clean = sanitizeEventGrid(g, (m) => warnings.push(m));
+      applyGrid(clean);
       if (warnings.length) alert(warnings.join('\n\n'));
+      // Round 23 B7: reload while detail was open returns to that
+      // detail (session state, validated against the loaded grid —
+      // a deleted row/column or a notes cell without detail falls
+      // back to the grid and clears the stale entry).
+      try {
+        const saved = JSON.parse(sessionStorage.getItem(`sb_event_detail_${event.id}`) || 'null');
+        if (saved?.rowId && saved?.colId) {
+          const colIdx = clean.cols.findIndex((c) => c.id === saved.colId);
+          const cell = clean.rows.find((r) => r.id === saved.rowId)?.cells[saved.colId];
+          const openable = colIdx >= 0 && (colRole(colIdx, clean.cols.length) === 'chart'
+            || (cell?.detail && typeof cell.detail === 'object'));
+          if (openable) {
+            detailScrollRef.current = {
+              top: Number.isFinite(saved.top) ? saved.top : 0,
+              left: Number.isFinite(saved.left) ? saved.left : 0,
+            };
+            setDetailCell({ rowId: saved.rowId, colId: saved.colId });
+          } else {
+            sessionStorage.removeItem(`sb_event_detail_${event.id}`);
+          }
+        }
+      } catch { /* session state is best-effort */ }
     });
     return () => { cancelled = true; };
   }, [event.id, applyGrid]);
@@ -710,7 +952,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   useEffect(() => {
     if (!grid) return;
     const keepKeys = new Set();
-    for (const c of [editing, menu, selected, lightboxCell, detailCell]) {
+    for (const c of [editing, menu, selected, lightboxCell, detailCell, returnCell]) {
       if (c) keepKeys.add(`${c.rowId}|${c.colId}`);
     }
     const rowLo = win.rows.start - 40;
@@ -756,7 +998,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       deadSet.forEach((k) => next.delete(k));
       return next;
     });
-  }, [grid, win, imgUrls, editing, menu, selected, lightboxCell, detailCell, rowIndexById, colIndexById, event.id]);
+  }, [grid, win, imgUrls, editing, menu, selected, lightboxCell, detailCell, returnCell, rowIndexById, colIndexById, event.id]);
 
   // Round 11: fullscreen shows the ORIGINAL; grid shows the thumb.
   // Round 21 C-L1: until the original lands the thumb is blurred
@@ -779,6 +1021,83 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     ? lightboxOriginalEntry.url : null;
   const lightboxOriginalPending = !!lightboxCell && !lightboxOriginal
     && lightboxOriginalSettledKey !== `${lightboxCell.rowId}|${lightboxCell.colId}`;
+
+  // Round 23 B2/A-M2: detail inline chart is the 1600px medium
+  // (thumb shows until it lands; a missing/failed medium falls
+  // back to the thumb, never blank). Keyed by cell, so stepping
+  // never shows the previous chart's medium.
+  useEffect(() => {
+    if (!detailCell || !grid) return undefined;
+    const { rowId, colId } = detailCell;
+    const cell = grid.rows.find((r) => r.id === rowId)?.cells[colId];
+    if (cell?.t !== 'image' || cell.empty) return undefined;
+    const key = `${rowId}|${colId}`;
+    if (detailMediumUrls[key]) return undefined;
+    let cancelled = false;
+    getEventCellMediumImage(event.id, rowId, colId).then((url) => {
+      if (!cancelled && url) {
+        setDetailMediumUrls((prev) => (prev[key] === url ? prev : { ...prev, [key]: url }));
+      }
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [detailCell, grid, event.id, detailMediumUrls]);
+
+  // Round 23 B7: open detail saving the grid scroll place (ref +
+  // session, so reload returns here); Back restores scroll and
+  // returns focus to the cell. The return cell mounts as a keep
+  // segment so focus lands even outside the column/row window.
+  const openDetail = useCallback((rowId, colId) => {
+    const scroller = document.querySelector('[data-testid="main-scroll-container"]');
+    const pos = { top: scroller?.scrollTop ?? 0, left: scroller?.scrollLeft ?? 0 };
+    detailScrollRef.current = pos;
+    try {
+      sessionStorage.setItem(`sb_event_detail_${event.id}`,
+        JSON.stringify({ rowId, colId, ...pos }));
+    } catch { /* best-effort */ }
+    const key = `${rowId}|${colId}`;
+    setVisibleKeys((prev) => (prev.has(key) ? prev : new Set(prev).add(key)));
+    setDetailCell({ rowId, colId });
+  }, [event.id]);
+  const closeDetail = useCallback(() => {
+    const dc = detailCell;
+    try { sessionStorage.removeItem(`sb_event_detail_${event.id}`); } catch { /* ignore */ }
+    if (gridRef.current) saveEventGrid(event.id, gridRef.current);
+    if (dc) {
+      pendingReturnRef.current = { ...dc, ...(detailScrollRef.current ?? { top: 0, left: 0 }) };
+      setReturnCell(dc);
+    }
+    setDetailCell(null);
+  }, [detailCell, event.id]);
+  // Focus the Back control when detail first opens (not on step).
+  const detailWasOpenRef = useRef(false);
+  useEffect(() => {
+    if (detailCell && !detailWasOpenRef.current) {
+      detailWasOpenRef.current = true;
+      requestAnimationFrame(() => {
+        document.querySelector('[data-testid="event-detail-back"]')?.focus();
+      });
+    }
+    if (!detailCell) detailWasOpenRef.current = false;
+  }, [detailCell]);
+  // After Back, the grid remounts: restore scroll, then focus.
+  useEffect(() => {
+    if (detailCell || !pendingReturnRef.current || !grid) return undefined;
+    const pending = pendingReturnRef.current;
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      const scroller = document.querySelector('[data-testid="main-scroll-container"]');
+      if (scroller) { scroller.scrollTop = pending.top; scroller.scrollLeft = pending.left; }
+      computeWindowRef.current?.();
+      raf2 = requestAnimationFrame(() => {
+        const el = cellElsRef.current.get(`${pending.rowId}|${pending.colId}`)
+          || document.querySelector(`[data-testid="event-cell-${pending.rowId}-${pending.colId}"]`);
+        if (el) { el.focus(); el.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }
+        pendingReturnRef.current = null;
+        setReturnCell(null);
+      });
+    });
+    return () => { cancelAnimationFrame(raf1); if (raf2) cancelAnimationFrame(raf2); };
+  }, [detailCell, grid]);
 
   // Escape closes the context menu, and clears a selected picture.
   // Not while the fullscreen chart is open: Escape there belongs to
@@ -814,9 +1133,16 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   const persistCellAnnotations = useCallback(async (rowId, colId, ann) => {
     const g = gridRef.current;
     if (!g) return;
-    const clean = sanitizeAnnotations(ann);
+    const clean = sanitizeAnnotations(ann, (m) => alert(m));
+    // Round 24 C-M6: warnings queued by a preview sanitize surface
+    // here, in context, instead of on a later detail-page load.
+    const queued = drainTruncationWarnings();
+    if (queued.length) alert(queued.join('\n'));
     const cur = g.rows.find((r) => r.id === rowId)?.cells[colId];
-    const next = setCellIn(g, rowId, colId, { ...(cur?.detail ? { detail: cur.detail } : {}), t: 'image', ...(clean.length ? { ann: clean } : {}) });
+    // A-M4: spread the current cell — unknown/future fields and
+    // detail survive an annotation save; only ann changes.
+    const { ann: _oldAnn, ...curRest } = cur ?? {};
+    const next = setCellIn(g, rowId, colId, { ...curRest, t: 'image', ...(clean.length ? { ann: clean } : {}) });
     applyGrid(next);
     scheduleEventGridSave(event.id, next);
   }, [applyGrid, event.id]);
@@ -826,7 +1152,11 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     if (!m) return;
     const g = gridRef.current;
     if (!g) return;
-    if (g.cols.length >= MAX_COLS) { setMenu(null); return; } // round 11 cap
+    if (g.cols.length >= MAX_COLS) { // round 23 B10: cap feedback
+      setMenu(null);
+      alert(`This event already has the maximum ${MAX_COLS} columns.`);
+      return;
+    }
     const idx = g.cols.findIndex((c) => c.id === m.colId);
     if (idx < 0) return;
     // First/last are fixed notes columns: a new column always
@@ -920,9 +1250,9 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     const m = menuRef.current;
     if (!m || structuralBusyRef.current) return;
     const g = gridRef.current;
-    if (!g || g.cols.length <= 1) return;
-    const delIdx = g.cols.findIndex((c) => c.id === m.colId);
-    if (g.cols.length > 2 && (delIdx === 0 || delIdx === g.cols.length - 1)) return; // fixed notes columns
+    if (!g) return;
+    // Round 23 B3: never strand chart detail in a notes column.
+    if (columnDeleteBlock(g.cols, g.rows, m.colId)) return;
     if (!window.confirm('Delete this column? All cells in the column, including pictures, will be permanently deleted.')) return;
     const { colId } = m;
     setMenu(null);
@@ -956,7 +1286,14 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       const g = gridRef.current;
       if (!g) return;
       const cell = g.rows.find((r) => r.id === rowId)?.cells[colId];
-      const next = setCellIn(g, rowId, colId, cell?.detail ? { t: 'image', empty: true, detail: cell.detail } : undefined);
+      // A-M4: deleting the picture removes the picture + its
+      // marks only — detail and unknown/future cell fields stay
+      // on an empty placeholder. A plain picture cell with
+      // nothing else to keep is removed outright, as before.
+      const { ann: _ann, ...cellRest } = cell ?? {};
+      const keepPlaceholder = Object.keys(cellRest).some((k) => k !== 't' && k !== 'empty');
+      const stripped = keepPlaceholder ? { ...cellRest, t: 'image', empty: true } : undefined;
+      const next = setCellIn(g, rowId, colId, stripped);
       applyGrid(next);
       // MED 16: grid first, CONFIRMED, Blob second. The old code fired
       // the grid save and deleted the Blob immediately — a failed grid
@@ -967,10 +1304,23 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       await saveEventGrid(event.id, next);
       if (getFailedEventSaves().includes(event.id)) {
         // Grid not persisted: keep the picture (cell + Blob + marks).
+        // Round 22 A-M1/B5: with detail/unknown fields the stripped
+        // cell is a truthy placeholder, so the old `!curCell` guard
+        // restored nothing and the next save orphaned the picture
+        // despite the "kept" alert. Restore whenever the cell is
+        // still absent or still the stripped placeholder (merging
+        // any detail edited meanwhile); a cell the user has since
+        // replaced with a new picture is left alone.
         const cur = gridRef.current;
         const curCell = cur?.rows.find((r) => r.id === rowId)?.cells[colId];
-        if (cur && !curCell && cell) {
-          const restored = setCellIn(cur, rowId, colId, cell);
+        const stillStripped = !curCell || (curCell.t === 'image' && curCell.empty);
+        if (cur && stillStripped && cell) {
+          const restoredCell = curCell
+            ? { ...curCell, ...cell, ...(curCell.detail ? { detail: curCell.detail } : {}) }
+            : cell;
+          if (!curCell?.detail && !cell.detail) delete restoredCell.detail;
+          delete restoredCell.empty;
+          const restored = setCellIn(cur, rowId, colId, restoredCell);
           applyGrid(restored);
           scheduleEventGridSave(event.id, restored);
         }
@@ -990,6 +1340,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         delete n[key];
         return n;
       });
+      setDetailMediumUrls((prev) => { const n = { ...prev }; delete n[key]; return n; });
       // A Blob delete failing now leaves only a harmless orphan.
       await deleteEventCellImage(event.id, rowId, colId).catch((err) => {
         console.warn('Event picture Blob delete failed (orphan left):', err);
@@ -1035,13 +1386,17 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     if (!g || !g.rows.some((r) => r.id === rowId) || !g.cols.some((c) => c.id === colId)) return;
     missingKeysRef.current.delete(key);
     loadingKeysRef.current.delete(key);
+    setDetailMediumUrls((prev) => { const n = { ...prev }; delete n[key]; return n; });
     setImgUrls((prev) => ({ ...prev, [key]: url }));
     setImgNatural((prev) => { const n = { ...prev }; delete n[key]; return n; });
     setEditing((cur) => (cur?.rowId === rowId && cur?.colId === colId ? null : cur));
     if (select) setSelected({ rowId, colId });
-    // A new picture starts clean: the old picture's marks go with it.
+    // A new picture starts clean: the old picture's marks go with
+    // it. A-M4: detail and unknown/future fields (and a legacy
+    // text value) survive the replace — only ann/empty clear.
     const curCell = g.rows.find((r) => r.id === rowId)?.cells[colId];
-    update(setCellIn(g, rowId, colId, { t: 'image', ...(curCell?.detail ? { detail: curCell.detail } : {}) }));
+    const { ann: _oldAnn, empty: _empty, ...curRest } = curCell ?? {};
+    update(setCellIn(g, rowId, colId, { ...curRest, t: 'image' }));
   }, [event.id, update]);
 
   // Paste a picture into a cell: click the cell (it takes focus, or
@@ -1061,8 +1416,8 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
 
   const onCellDrop = useCallback(async (e, rowId, colId, role, cell) => {
     e.preventDefault();
-    if (role === 'notes' && !(cell?.t === 'image' && !cell.empty)) { setDragOver(null); return; }
-    setDragOver(null);
+    dragOverRef.current = null; setDragOver(null);
+    if (role === 'notes' && !(cell?.t === 'image' && !cell.empty)) return;
     const file = [...(e.dataTransfer.files ?? [])].find((f) => f.type.startsWith('image/'));
     if (!file) return;
     await replacePicture(file, rowId, colId);
@@ -1156,10 +1511,12 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       setEditing({ rowId, colId });
     },
     cellDoubleClick: (rowId, colId, cell, role) => {
-      if (role === 'chart') {
-        const key = `${rowId}|${colId}`;
-        setVisibleKeys((prev) => (prev.has(key) ? prev : new Set(prev).add(key)));
-        setDetailCell({ rowId, colId });
+      // Round 23 B3: a detail-bearing cell opens its detail even
+      // in a notes column (legacy <=2-col grids, imported detail)
+      // — detail is never stranded. A plain notes picture still
+      // fullscreens as before (carryover display preserved).
+      if (role === 'chart' || (cell?.detail && typeof cell.detail === 'object')) {
+        openDetail(rowId, colId);
         return;
       }
       // Notes-column picture (existing events): fullscreen as before.
@@ -1178,13 +1535,42 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         colId,
       });
     },
-    cellDragOver: (e, key) => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; setDragOver(key); },
-    cellDragLeave: (key) => setDragOver((k) => (k === key ? null : k)),
+    // Round 23 B10: heading right-click is a COLUMN menu, not the
+    // row-1 cell menu ("Delete row" there deleted the first row).
+    headingContextMenu: (e, colId) => {
+      e.preventDefault();
+      setMenu({
+        x: Math.min(e.clientX, window.innerWidth - 220),
+        y: Math.min(e.clientY, window.innerHeight - 200),
+        rowId: null,
+        colId,
+        heading: true,
+      });
+    },
+    // Round 23 B11: dragover fires per pointer move — only a real
+    // target change may set state.
+    cellDragOver: (e, key) => {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+      if (dragOverRef.current !== key) { dragOverRef.current = key; setDragOver(key); }
+    },
+    cellDragLeave: (key) => {
+      if (dragOverRef.current === key) { dragOverRef.current = null; setDragOver(null); }
+    },
     editText: (rowId, colId, v) => {
       // M2: save while typing (debounced in storage),
       // not only on blur — closing the window
       // mid-edit used to lose the un-blurred text.
-      const next = gridRef.current ? setCellIn(gridRef.current, rowId, colId, v === '' ? undefined : { t: 'text', v }) : null;
+      // A-M4: spread the current cell — clearing the text must
+      // not delete detail/unknown fields riding on it; a cell
+      // with nothing else to keep is removed outright, as before.
+      const curCell = gridRef.current?.rows.find((r) => r.id === rowId)?.cells[colId];
+      const { empty: _empty, ...curRest } = curCell ?? {};
+      const keepCell = Object.keys(curRest).some((k) => k !== 't' && k !== 'v');
+      const next = gridRef.current
+        ? setCellIn(gridRef.current, rowId, colId,
+          v === '' && !keepCell ? undefined : { ...curRest, t: 'text', v })
+        : null;
       if (!next) return;
       applyGrid(next);
       scheduleEventGridSave(event.id, next);
@@ -1197,7 +1583,9 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         ? { ...g, cols: g.cols.map((c) => (c.id === id ? { ...c, w: clamp(c.w + delta, MIN_COL_W, MAX_COL_W) } : c)) }
         : { ...g, rows: g.rows.map((r) => (r.id === id ? { ...r, h: clamp(r.h + delta, MIN_ROW_H, MAX_ROW_H) } : r)) };
       applyGrid(next);
-      saveEventGrid(event.id, next);
+      // Round 23 B11: Alt+Arrow key-repeat resizes apply at once
+      // but save debounced (scheduleEventGridSave), not per repeat.
+      scheduleEventGridSave(event.id, next);
     },
     finishEditing: () => {
       setEditing(null);
@@ -1223,17 +1611,49 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         }
       }).catch(() => {});
     },
-  }), [registerCell, deletePicture, startResize, onCellPaste, onCellDrop, applyGrid, event.id]);
+  }), [registerCell, deletePicture, startResize, onCellPaste, onCellDrop, applyGrid, event.id, openDetail]);
 
   const q = (search ?? '').trim().toLowerCase();
 
   const updateDetail = useCallback((rowId, colId, detail) => {
     const g = gridRef.current; if (!g) return;
     const cur = g.rows.find((r) => r.id === rowId)?.cells[colId];
-    const base = cur?.t === 'image' ? cur : { t: 'image', empty: true };
+    // Round 22 A-M3/B4: a legacy text cell (or unknown/future
+    // type) in a chart column keeps its type and content when
+    // detail notes/tags are added — the old code replaced it
+    // with an empty image cell and destroyed the text on the
+    // first keystroke. Only a truly empty cell becomes the
+    // empty-image placeholder.
+    const base = cur ?? { t: 'image', empty: true };
     const next = setCellIn(g, rowId, colId, { ...base, detail });
     applyGrid(next); scheduleEventGridSave(event.id, next);
   }, [applyGrid, event.id]);
+
+  // Round 22 B6: event-detail notes go through the same
+  // blob:-inline + sanitize pipeline as journal notes. A live
+  // blob: embed is inlined to data: before storage (stored
+  // blob: died on reload); conversion is queued per cell so
+  // stepping to another cell mid-conversion still saves this
+  // cell's edit to this cell; the mount echo is suppressed so
+  // merely opening detail never rewrites (or creates) detail.
+  const [notesInlineQueue] = useState(createBlobInlineQueue);
+  const updateDetailNotes = useCallback((rowId, colId, html) => {
+    const key = `${rowId}|${colId}`;
+    const save = (raw) => {
+      const clean = sanitizeRichTextHtml(raw);
+      const g = gridRef.current; if (!g) return;
+      const cur = g.rows.find((r) => r.id === rowId)?.cells[colId];
+      const stored = cellDetail(cur).notes;
+      if (normalizeRichTextHtml(clean) === normalizeRichTextHtml(stored)) return; // mount echo
+      updateDetail(rowId, colId, { ...cellDetail(cur), notes: clean });
+    };
+    if (/blob:/i.test(html)) {
+      notesInlineQueue.push(key, html, save);
+      return;
+    }
+    notesInlineQueue.cancel(key);
+    save(html);
+  }, [updateDetail, notesInlineQueue]);
 
   const stepDetail = useCallback((dir) => {
     const g = gridRef.current; const dc = detailCell; if (!g || !dc) return;
@@ -1241,8 +1661,19 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     const nextIdx = idx + dir;
     if (nextIdx < 1 || nextIdx > g.cols.length - 2) return;
     if (gridRef.current) saveEventGrid(event.id, gridRef.current);
-    setDetailCell({ rowId: dc.rowId, colId: g.cols[nextIdx].id });
+    const nextCell = { rowId: dc.rowId, colId: g.cols[nextIdx].id };
+    try {
+      sessionStorage.setItem(`sb_event_detail_${event.id}`,
+        JSON.stringify({ ...nextCell, ...(detailScrollRef.current ?? { top: 0, left: 0 }) }));
+    } catch { /* best-effort */ }
+    setDetailCell(nextCell);
   }, [detailCell, event.id]);
+
+  const detailOpen = !!(detailCell && grid
+    && grid.rows.some((r) => r.id === detailCell.rowId)
+    && grid.cols.some((c) => c.id === detailCell.colId));
+  const detailColIdx = detailOpen ? grid.cols.findIndex((c) => c.id === detailCell.colId) : -1;
+  const detailHeading = detailOpen ? (grid.cols[detailColIdx]?.heading ?? '') : '';
 
   return (
     <div
@@ -1257,9 +1688,24 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       // its 100% width at every zoom and the zoomed grid scrolled
       // inside a nested box. Panel now scales like the normal table;
       // the grid itself keeps CSS zoom (resize math divides by it).
-      style={{ '--tz': zoom || 1, width: 'calc(100% * var(--tz))', minWidth: 'calc(1481px * var(--tz))' }}
+      // Round 23 (user): detail centres on screen — the grid's
+      // 1481px min-width pushed chart+notes right on narrower
+      // windows. Detail drops the min-width/zoom width so the
+      // 920px column centres in the visible scroll container.
+      style={detailOpen
+        ? { '--tz': zoom || 1, width: '100%', minWidth: 0 }
+        : { '--tz': zoom || 1, width: 'calc(100% * var(--tz))', minWidth: 'calc(1481px * var(--tz))' }}
     >
       <div className="flex items-center gap-[calc(12px*var(--tz))] px-[calc(16px*var(--tz))] py-[calc(12px*var(--tz))] border-b border-[#262626] flex-wrap">
+        {detailOpen && (
+          <>
+            <button data-testid="event-detail-back" onClick={closeDetail}
+              className="bg-[#050505] text-white font-black text-[13px] rounded-full px-4 py-2 border border-white/20 hover:bg-[#2f2f2f]">← Back</button>
+            <span className="bg-black text-white font-black text-[13px] rounded-full px-4 py-2 border border-white/20" data-testid="event-detail-title">
+              {detailHeading || event.name}
+            </span>
+          </>
+        )}
         <span className="font-bold text-white text-[calc(15px*var(--tz))]">{event.name}</span>
         <span className="text-white/50 text-[calc(12px*var(--tz))] font-bold">{event.index}</span>
         <span className="text-white/50 text-[calc(12px*var(--tz))]">
@@ -1285,26 +1731,53 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         {saveFailed && (
           <span role="alert" data-testid="event-save-failed" className="text-[#ef4444] text-[12px] font-bold">Save failed</span>
         )}
+        {detailOpen && (
+          <>
+            <span className="flex-1" />
+            <button data-testid="event-detail-prev" disabled={!(detailColIdx > 1)} onClick={() => stepDetail(-1)} aria-label="Previous chart"
+              className="bg-[#050505] text-white font-black rounded-full w-9 h-9 border border-white/20 disabled:opacity-30">←</button>
+            <button data-testid="event-detail-next" disabled={!(detailColIdx < grid.cols.length - 2)} onClick={() => stepDetail(1)} aria-label="Next chart"
+              className="bg-[#050505] text-white font-black rounded-full w-9 h-9 border border-white/20 disabled:opacity-30">→</button>
+          </>
+        )}
       </div>
       {grid === null ? (
         <div role="status" className="py-16 text-center text-on-surface-variant font-label-md text-label-md">Loading event…</div>
-      ) : detailCell && grid.rows.some((r) => r.id === detailCell.rowId) && grid.cols.some((c) => c.id === detailCell.colId) ? (() => {
+      ) : detailOpen ? (() => {
         const { rowId, colId } = detailCell;
-        const colIdx = grid.cols.findIndex((c) => c.id === colId);
         const cell = grid.rows.find((r) => r.id === rowId)?.cells[colId];
+        const key = `${rowId}|${colId}`;
         return (
           <EventDetail
-            eventName={event.name}
-            heading={grid.cols[colIdx]?.heading ?? ''}
-            cellKey={`${rowId}|${colId}`}
+            key={key}
+            cellKey={key}
             cell={cell}
-            url={imgUrls[`${rowId}|${colId}`]}
-            onBack={() => { setDetailCell(null); if (gridRef.current) saveEventGrid(event.id, gridRef.current); }}
+            url={detailMediumUrls[key]}
+            thumbUrl={imgUrls[key]}
+            zoom={zoom}
+            onStep={stepDetail}
+            onBack={closeDetail}
             onFullscreen={() => setLightboxCell({ rowId, colId })}
             onReplace={(file) => replacePicture(file, rowId, colId)}
             onUpdateDetail={(detail) => updateDetail(rowId, colId, detail)}
-            onStep={stepDetail}
-            canStep={{ prev: colIdx > 1, next: colIdx < grid.cols.length - 2 }}
+            onUpdateNotes={(html) => updateDetailNotes(rowId, colId, html)}
+            onImgError={(brokenUrl) => {
+              // Medium that sniffed clean but will not decode:
+              // heal once, else thumb fallback shows.
+              if (detailMediumUrls[key] !== brokenUrl) return;
+              if (healedEventMediumsRef.current.has(brokenUrl)) {
+                setDetailMediumUrls((prev) => { const n = { ...prev }; delete n[key]; return n; });
+                return;
+              }
+              healedEventMediumsRef.current.add(brokenUrl);
+              healEventMediumTier(event.id, rowId, colId).then((url) => {
+                setDetailMediumUrls((prev) => {
+                  const n = { ...prev };
+                  if (url && url !== brokenUrl) n[key] = url; else delete n[key];
+                  return n;
+                });
+              }).catch(() => {});
+            }}
           />
         );
       })() : (
@@ -1313,30 +1786,57 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
             data-mounted-rows={win.rows.end - win.rows.start}
             data-mounted-cols={win.cols.end - win.cols.start}
             data-mounted-cells={(win.rows.end - win.rows.start) * (win.cols.end - win.cols.start)}>
+            {/* Round 23 B10: heading row windows with the columns
+                (was all 500 inputs mounted, each a Tab stop). One
+                Tab stop (first mounted heading); spacers keep
+                geometry; right-click is a column menu. */}
             <div data-testid="event-heading-row" className="sticky top-0 z-20 flex bg-black border-b border-[#262626]">
-              {grid.cols.map((col, colIndex) => (
-                <div key={col.id} data-testid={`event-heading-${col.id}`}
-                  className="relative shrink-0 border-r border-[#262626] flex items-center"
-                  style={{ width: col.w }}
-                  onContextMenu={(e) => handlers.cellContextMenu(e, grid.rows[0].id, col.id)}>
-                  <input value={typeof col.heading === 'string' ? col.heading : ''}
-                    aria-label={`Heading column ${colIndex + 1}`}
-                    data-testid={`event-heading-input-${col.id}`}
-                    onChange={(e) => handlers.editHeading(col.id, e.target.value)}
-                    onBlur={() => handlers.finishHeading()}
-                    onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }}
-                    className="w-full bg-transparent outline-none border-0 font-label-md font-bold text-white uppercase tracking-wider text-[14px] leading-5 p-2 placeholder-transparent" />
-                  {!locked && (
-                    <div aria-hidden="true" className="absolute top-0 right-0 w-[6px] h-full cursor-col-resize z-20 hover:bg-white/20"
-                      onPointerDown={(e) => handlers.startResize(e, 'col', col.id)} onClick={(e) => e.stopPropagation()} />
-                  )}
-                </div>
-              ))}
+              {(() => {
+                const keepColIdx = [editing, menu, selected, lightboxCell, returnCell]
+                  .filter(Boolean).map((c) => colIndexById.get(c.colId));
+                const segs = axisSegments(win.cols, keepColIdx, grid.cols.length);
+                const out = [];
+                let cursor = 0;
+                let tabStopUsed = false;
+                for (const [cs, ce] of segs) {
+                  if (cs > cursor) {
+                    out.push(<div key={`hsp-${cursor}`} aria-hidden="true" className="shrink-0" style={{ width: colPrefix[cs] - colPrefix[cursor] }} />);
+                  }
+                  for (let colIndex = cs; colIndex < ce; colIndex++) {
+                    const col = grid.cols[colIndex];
+                    const isTabStop = !tabStopUsed;
+                    tabStopUsed = true;
+                    out.push(
+                      <div key={col.id} data-testid={`event-heading-${col.id}`}
+                        className="relative shrink-0 border-r border-[#262626] flex items-center"
+                        style={{ width: col.w }}
+                        onContextMenu={(e) => handlers.headingContextMenu(e, col.id)}>
+                        <HeadingInput colId={col.id}
+                          heading={typeof col.heading === 'string' ? col.heading : ''}
+                          label={`Heading column ${colIndex + 1}`}
+                          testId={`event-heading-input-${col.id}`}
+                          tabIndex={isTabStop ? 0 : -1}
+                          onCommit={handlers.editHeading}
+                          onFinish={handlers.finishHeading} />
+                        {!locked && (
+                          <div aria-hidden="true" className="absolute top-0 right-0 w-[6px] h-full cursor-col-resize z-20 hover:bg-white/20"
+                            onPointerDown={(e) => handlers.startResize(e, 'col', col.id)} onClick={(e) => e.stopPropagation()} />
+                        )}
+                      </div>,
+                    );
+                  }
+                  cursor = ce;
+                }
+                if (cursor < grid.cols.length) {
+                  out.push(<div key="hsp-end" aria-hidden="true" className="shrink-0" style={{ width: colPrefix[grid.cols.length] - colPrefix[cursor] }} />);
+                }
+                return out;
+              })()}
             </div>
             {(() => {
               // Keep cells (editing/menu/selected/lightbox) mount as
               // non-contiguous segments; spacers preserve geometry.
-              const keepCells = [editing, menu, selected, lightboxCell, detailCell].filter(Boolean);
+              const keepCells = [editing, menu, selected, lightboxCell, detailCell, returnCell].filter((c) => c && c.rowId);
               const keepRowIdx = keepCells.map((c) => rowIndexById.get(c.rowId));
               const rowSegs = axisSegments(win.rows, keepRowIdx, grid.rows.length);
               const out = [];
@@ -1380,6 +1880,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
                           matches={q !== '' && cell?.t === 'text' && typeof cell.v === 'string' && cell.v.toLowerCase().includes(q)}
                           locked={locked}
                           handlers={handlers}
+                          isVisible={visibleKeys.has(key)}
                         />,
                       );
                     }
@@ -1418,11 +1919,29 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
             className="fixed z-50 rounded-lg border border-[#262626] bg-black px-1.5 py-1 shadow-2xl"
             style={{ left: menu.x, top: menu.y }}
           >
+            {(() => {
+              // Round 23 B10/B3: accurate side labels + cap +
+              // delete-block reason. A new column always lands in
+              // the middle, so "left" of the first column / "right"
+              // of the last would insert on the opposite side of
+              // the label — those sides are disabled with the why.
+              const menuColIdx = grid?.cols.findIndex((c) => c.id === menu.colId) ?? -1;
+              const atCap = (grid?.cols.length ?? 0) >= MAX_COLS;
+              const leftBlocked = menuColIdx === 0 && (grid?.cols.length ?? 0) > 1;
+              const rightBlocked = menuColIdx === (grid?.cols.length ?? 0) - 1 && (grid?.cols.length ?? 0) > 1;
+              const delBlock = grid ? columnDeleteBlock(grid.cols, grid.rows, menu.colId) : null;
+              const addTitle = (blocked, side) => locked
+                ? 'Locked — unlock to adjust rows/columns'
+                : atCap ? `This event already has the maximum ${MAX_COLS} columns`
+                : blocked ? `The ${side} notes column is fixed — new chart columns go on its inner side`
+                : undefined;
+              return (
+                <>
             <button
               role="menuitem"
               data-testid="ev-ctx-add-left"
-              disabled={locked}
-              title={locked ? 'Locked — unlock to adjust rows/columns' : undefined}
+              disabled={locked || atCap || leftBlocked}
+              title={addTitle(leftBlocked, 'first')}
               onClick={() => { addColumn('left'); closeEvMenuAndReturn(); }}
               className="flex w-full items-center rounded-full border border-[#262626] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
               style={{ fontSize: '14px' }}
@@ -1432,8 +1951,8 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
             <div className="mx-2 h-px bg-[#262626]" />
             <button
               role="menuitem" data-testid="ev-ctx-add-right"
-              disabled={locked}
-              title={locked ? 'Locked — unlock to adjust rows/columns' : undefined}
+              disabled={locked || atCap || rightBlocked}
+              title={addTitle(rightBlocked, 'last')}
               onClick={() => { addColumn('right'); closeEvMenuAndReturn(); }}
               className="flex w-full items-center rounded-full border border-[#262626] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
               style={{ fontSize: '14px' }}
@@ -1443,25 +1962,32 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
             <div className="mx-2 h-px bg-[#262626]" />
             <button
               role="menuitem" data-testid="ev-ctx-del-col"
-              disabled={locked || (grid?.cols.length ?? 0) <= 1 || ((grid?.cols.length ?? 0) > 2 && (() => { const i = grid.cols.findIndex((c) => c.id === menu.colId); return i === 0 || i === grid.cols.length - 1; })())}
-              title={locked ? 'Locked — unlock to adjust rows/columns' : (grid?.cols.length ?? 0) <= 1 ? 'Cannot delete the last column' : 'First and last notes columns are fixed'}
+              disabled={locked || !!delBlock}
+              title={locked ? 'Locked — unlock to adjust rows/columns' : (delBlock ?? undefined)}
               onClick={() => { deleteColumn(); closeEvMenuAndReturn(); }}
               className="flex w-full items-center rounded-full border border-[#262626] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
               style={{ fontSize: '14px' }}
             >
               Delete column
             </button>
-            <div className="mx-2 h-px bg-[#262626]" />
-            <button
-              role="menuitem" data-testid="ev-ctx-del-row"
-              disabled={locked || (grid?.rows.length ?? 0) <= 1}
-              title={locked ? 'Locked — unlock to adjust rows/columns' : (grid?.rows.length ?? 0) <= 1 ? 'Cannot delete the last row' : undefined}
-              onClick={() => { deleteRow(); closeEvMenuAndReturn(); }}
-              className="flex w-full items-center rounded-full border border-[#262626] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
-              style={{ fontSize: '14px' }}
-            >
-              Delete row
-            </button>
+            {!menu.heading && (
+              <>
+                <div className="mx-2 h-px bg-[#262626]" />
+                <button
+                  role="menuitem" data-testid="ev-ctx-del-row"
+                  disabled={locked || (grid?.rows.length ?? 0) <= 1}
+                  title={locked ? 'Locked — unlock to adjust rows/columns' : (grid?.rows.length ?? 0) <= 1 ? 'Cannot delete the last row' : undefined}
+                  onClick={() => { deleteRow(); closeEvMenuAndReturn(); }}
+                  className="flex w-full items-center rounded-full border border-[#262626] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+                  style={{ fontSize: '14px' }}
+                >
+                  Delete row
+                </button>
+              </>
+            )}
+                </>
+              );
+            })()}
           </div>
         </>
       )}

@@ -12,9 +12,12 @@ contextBridge.exposeInMainWorld('snowballDownloads', {
     if (typeof callback !== 'function') return () => {};
     const listener = (_event, payload) => {
       if (!payload || typeof payload !== 'object') return;
+      const filename = String(payload.filename ?? '');
       callback({
-        filename: String(payload.filename ?? ''),
-        path: String(payload.path ?? ''),
+        filename,
+        // Round 24 C-M8: defence in depth — even if main sent it,
+        // only the backup's path reaches page script.
+        path: /^snowball-backup-.*\.json$/i.test(filename) ? String(payload.path ?? '') : '',
         state: String(payload.state ?? ''),
       });
     };

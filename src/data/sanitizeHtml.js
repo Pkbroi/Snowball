@@ -164,3 +164,76 @@ export const inlineBlobImages = async (html) => {
   }
   return doc.body.innerHTML;
 };
+
+/** Round 22 B6/B9: shared blob:-inline queue for notes editors.
+ *  Conversion is async; typing during it must keep only the
+ *  latest value PER KEY (day / event cell), and stepping to
+ *  another day/cell during conversion must still save the
+ *  first key's edit to ITS OWN key — the journal path used to
+ *  drop it when the day changed mid-conversion, and event
+ *  detail notes had no inline pipeline at all (stored blob:
+ *  embeds died on reload). Keys convert sequentially; a newer
+ *  value for a key supersedes its pending one; cancel(key)
+ *  (a later non-blob edit saved directly) stops a stale
+ *  conversion overwriting it. push returns a promise that
+ *  resolves when that value was applied or superseded. */
+export const createBlobInlineQueue = () => {
+  const pending = new Map(); // key -> { html, apply, resolvers }
+  const generations = new Map(); // key -> cancel generation
+  let converting = false;
+  const pump = async () => {
+    if (converting) return;
+    converting = true;
+    try {
+      while (pending.size) {
+        const [key, entry] = pending.entries().next().value;
+        pending.delete(key);
+        let gen = generations.get(key) ?? 0;
+        let current = entry;
+        for (;;) {
+          const inlined = await inlineBlobImages(current.html);
+          const newer = pending.get(key);
+          if (newer) {
+            // Typed more (same key) during conversion: convert
+            // the latest instead; earlier resolvers settle too.
+            pending.delete(key);
+            gen = generations.get(key) ?? 0; // a cancel+repush is a fresh edit
+            newer.resolvers.push(...current.resolvers);
+            current = newer;
+            continue;
+          }
+          if ((generations.get(key) ?? 0) === gen) {
+            try { current.apply(inlined); } catch { /* save path reports its own failures */ }
+          }
+          for (const resolve of current.resolvers) resolve();
+          break;
+        }
+      }
+    } finally {
+      converting = false;
+    }
+  };
+  return {
+    push(key, html, apply) {
+      return new Promise((resolve) => {
+        const existing = pending.get(key);
+        if (existing) {
+          existing.html = html;
+          existing.apply = apply;
+          existing.resolvers.push(resolve);
+        } else {
+          pending.set(key, { html, apply, resolvers: [resolve] });
+        }
+        pump();
+      });
+    },
+    cancel(key) {
+      generations.set(key, (generations.get(key) ?? 0) + 1);
+      const entry = pending.get(key);
+      if (entry) {
+        pending.delete(key);
+        for (const resolve of entry.resolvers) resolve();
+      }
+    },
+  };
+};

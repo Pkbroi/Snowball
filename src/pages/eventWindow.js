@@ -85,3 +85,41 @@ export function axisSegments(window, keepIndices, count) {
   }
   return merged;
 }
+
+/** Round 23 B1: object-contain picture rect inside a box — the
+ *  displayed picture is letterboxed, so a marks overlay must sit
+ *  on this rect, not the whole frame, or marks offset/scale away
+ *  from the picture whenever aspects differ. Null for bad input. */
+export function containRect(boxW, boxH, natW, natH) {
+  if (!(boxW > 0) || !(boxH > 0) || !(natW > 0) || !(natH > 0)) return null;
+  const scale = Math.min(boxW / natW, boxH / natH);
+  const width = natW * scale;
+  const height = natH * scale;
+  return { left: (boxW - width) / 2, top: (boxH - height) / 2, width, height };
+}
+
+/** Round 23 B3: why deleting this column is blocked, or null.
+ *  Roles are positional (first/last = notes, middle = chart), so
+ *  a delete must never strand chart detail in a notes column:
+ *  first/last are fixed at any size (deleting one at <=2 columns
+ *  used to be allowed and left detail unreachable), and deleting
+ *  the last middle column (3 -> 2) is blocked while a remaining
+ *  cell carries detail. Legacy <=2-column grids keep displaying
+ *  exactly as before; only the stranding delete is refused. */
+export function columnDeleteBlock(cols, rows, colId) {
+  const idx = (cols ?? []).findIndex((c) => c.id === colId);
+  if (idx < 0) return 'Column not found';
+  if (cols.length <= 1) return 'Cannot delete the last column';
+  if (idx === 0 || idx === cols.length - 1) return 'First and last notes columns are fixed';
+  if (cols.length - 1 < 3) {
+    const stranded = (rows ?? []).some((row) => cols.some((c) => {
+      if (c.id === colId) return false;
+      const d = row?.cells?.[c.id]?.detail;
+      return d && typeof d === 'object'
+        && ((typeof d.notes === 'string' && d.notes.trim() !== '')
+          || (Array.isArray(d.tags) && d.tags.length > 0));
+    }));
+    if (stranded) return 'Deleting this column would strand chart detail in a notes column';
+  }
+  return null;
+}

@@ -4,6 +4,7 @@ const path = require('path');
 const {
   MIN_WIDTH, MIN_HEIGHT, isAppUrl, externalHttpsUrl, menuTemplate,
   isBlockedShortcut, resolveWindowState, crashDecision,
+  gpuFlagDecision, downloadDecision,
 } = require('./main-helpers.cjs');
 
 const isDev = !app.isPackaged;
@@ -33,7 +34,18 @@ if (isDev) {
 const userDataFile = (name) => path.join(app.getPath('userData'), name);
 const gpuOffFlag = () => userDataFile('disable-gpu.flag');
 let gpuDisabled = false;
-try { gpuDisabled = fs.existsSync(gpuOffFlag()); } catch { /* fresh profile */ }
+try {
+  // Round 24 C-M7: an expired flag is removed and GPU retried —
+  // a driver update since the crashes may have fixed the cause.
+  const stat = fs.statSync(gpuOffFlag());
+  const decision = gpuFlagDecision({
+    content: fs.readFileSync(gpuOffFlag(), 'utf8'),
+    mtimeMs: stat.mtimeMs,
+    now: Date.now(),
+  });
+  gpuDisabled = decision.disabled;
+  if (decision.expired) { try { fs.unlinkSync(gpuOffFlag()); } catch { /* retry anyway */ } }
+} catch { /* fresh profile / no flag */ }
 if (gpuDisabled) {
   app.disableHardwareAcceleration();
 } else {
@@ -53,15 +65,16 @@ function readJsonFile(file) {
 function writeJsonFile(file, value) {
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.tmp`;
+    const tmp = `${file}.${process.pid}.tmp`; // round 25 C-L13
     fs.writeFileSync(tmp, JSON.stringify(value));
     fs.renameSync(tmp, file);
   } catch { /* state persistence is best-effort, never fatal */ }
 }
 
+let crashDialogOpen = 0;
 function noteCrash(kind) {
   const file = userDataFile('crash-record.json');
-  const decision = crashDecision(readJsonFile(file), Date.now());
+  const decision = crashDecision(readJsonFile(file), Date.now(), kind);
   writeJsonFile(file, { kind, count: decision.count, at: decision.at });
   return decision;
 }
@@ -89,11 +102,16 @@ function denyAllPermissions() {
    the saved path and blob URLs revoke on done, not on a timer. */
 function wireDownloadFeedback() {
   session.defaultSession.on('will-download', (_event, item, webContents) => {
+    // Round 24 C-M8: only the app's own blob downloads (backup
+    // JSON / chart PNG) proceed; anything else is cancelled.
+    const decision = downloadDecision({ url: item.getURL(), filename: item.getFilename() });
+    if (!decision.allowed) { item.cancel(); return; }
     item.once('done', (_e, state) => {
       if (webContents.isDestroyed()) return;
       webContents.send('snowball:download-done', {
         filename: item.getFilename(),
-        path: state === 'completed' ? item.getSavePath() : '',
+        // Path disclosed only for the backup (Settings shows it).
+        path: state === 'completed' && decision.disclosePath ? item.getSavePath() : '',
         state,
       });
     });
@@ -144,7 +162,13 @@ function createWindow() {
   mainWindow.on('unmaximize', queueSaveWindowState);
   mainWindow.on('close', () => { clearTimeout(saveTimer); saveWindowState(); });
 
-  const cleanRunTimer = setTimeout(clearCrashRecord, 60000);
+  // Round 24 C-M7: a crash dialog open at the 60s mark defers the
+  // clean-run clear until it closes, instead of wiping the record
+  // the dialog is acting on.
+  let cleanRunTimer = setTimeout(function clearWhenSettled() {
+    if (crashDialogOpen > 0) { cleanRunTimer = setTimeout(clearWhenSettled, 30000); return; }
+    clearCrashRecord();
+  }, 60000);
   mainWindow.on('closed', () => clearTimeout(cleanRunTimer));
 
   // No title text in the title bar (buttons stay, left side empty);
@@ -213,6 +237,7 @@ function createWindow() {
     if (mainWindow.isDestroyed()) return;
     const decision = noteCrash('renderer');
     const looping = decision.count >= 3;
+    crashDialogOpen++;
     dialog.showMessageBox(mainWindow, {
       type: 'error',
       title: 'Snowball crashed',
@@ -223,10 +248,11 @@ function createWindow() {
       defaultId: looping ? 1 : 0,
       cancelId: 1,
     }).then(({ response }) => {
+      crashDialogOpen = Math.max(0, crashDialogOpen - 1);
       if (mainWindow.isDestroyed()) return;
       if (response === 0) mainWindow.webContents.reload();
       else mainWindow.close();
-    }).catch(() => {});
+    }).catch(() => { crashDialogOpen = Math.max(0, crashDialogOpen - 1); });
   });
 
   if (isDev && !loadDist) {
@@ -262,6 +288,7 @@ app.on('child-process-gone', (_e, details) => {
   if (!win || win.isDestroyed()) return;
   const decision = noteCrash('gpu');
   const suggestOff = decision.suggestDisableGpu && !gpuDisabled;
+  crashDialogOpen++;
   dialog.showMessageBox(win, {
     type: 'error',
     title: 'Graphics crashed',
@@ -274,16 +301,17 @@ app.on('child-process-gone', (_e, details) => {
     defaultId: 0,
     cancelId: 1,
   }).then(({ response }) => {
+    crashDialogOpen = Math.max(0, crashDialogOpen - 1);
     if (response !== 0) return;
     if (suggestOff) {
       try {
         fs.mkdirSync(app.getPath('userData'), { recursive: true });
-        fs.writeFileSync(gpuOffFlag(), 'disabled after repeated GPU crashes\n');
+        fs.writeFileSync(gpuOffFlag(), JSON.stringify({ disabledAt: Date.now(), reason: 'disabled after repeated GPU crashes' }));
       } catch { /* relaunch still helps */ }
     }
     app.relaunch();
     app.quit();
-  }).catch(() => {});
+  }).catch(() => { crashDialogOpen = Math.max(0, crashDialogOpen - 1); });
 });
 
 // Single instance: focus the running window, never a second process
@@ -301,6 +329,15 @@ if (!app.requestSingleInstanceLock()) {
 }
 
 app.whenReady().then(() => {
+  // Round 25 C-L13: sweep stale state tmp files from a crash
+  // mid-rename (they were left in userData forever).
+  try {
+    for (const f of fs.readdirSync(app.getPath('userData'))) {
+      if (/\.json(\.\d+)?\.tmp$/.test(f)) {
+        try { fs.unlinkSync(path.join(app.getPath('userData'), f)); } catch { /* ignore */ }
+      }
+    }
+  } catch { /* fresh profile */ }
   // Edit-roles-only menu (round 16): no reload/zoom/devtools
   // accelerators fighting the app's own zoom.
   Menu.setApplicationMenu(Menu.buildFromTemplate(menuTemplate(!packagedLike)));
@@ -308,7 +345,8 @@ app.whenReady().then(() => {
   wireDownloadFeedback();
   if (BrowserWindow.getAllWindows().length === 0 && app.hasSingleInstanceLock()) createWindow();
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    // Round 25 C-L11: same single-instance guard as the ready path.
+    if (BrowserWindow.getAllWindows().length === 0 && app.hasSingleInstanceLock()) createWindow();
   });
 });
 

@@ -35,12 +35,28 @@ function isAppUrl(url, { isDev, appIndexPath, platform = process.platform }) {
  *  https://trusted@evil/ link must not open looking trusted).
  *  Returns the normalised URL to open, or null to drop it. mailto:,
  *  file:, javascript:, data: etc. all return null. */
+function isPrivateHost(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  if (h === '::1' || h.startsWith('fe80:') || h.startsWith('fc') && h.includes(':') || h.startsWith('fd') && h.includes(':')) return true;
+  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  return a === 10 || a === 127 || a === 0
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168)
+    || (a === 169 && b === 254)
+    || (a === 100 && b >= 64 && b <= 127);
+}
 function externalHttpsUrl(url) {
   try {
     const u = new URL(url);
     if (u.protocol !== 'https:') return null;
     if (u.username || u.password) return null;
     if (!u.hostname) return null;
+    // Round 25 C-L12: a stored note link must not open an
+    // intranet/localhost URL in the browser.
+    if (isPrivateHost(u.hostname)) return null;
     return u.href;
   } catch { return null; }
 }
@@ -87,8 +103,8 @@ function isBlockedShortcut(input, isDev) {
   if (isDev || !input || input.type !== 'keyDown') return false;
   const key = String(input.key || '').toLowerCase();
   const mod = !!(input.control || input.meta);
-  if (key === 'f5' || key === 'f12') return true;
-  if (mod && key === 'r') return true;
+  if (key === 'f5' || key === 'f12' || key === 'f11') return true; // round 25 C-L12
+  if (mod && (key === 'r' || key === 'w')) return true;
   if (mod && input.shift && (key === 'i' || key === 'j' || key === 'c')) return true;
   return false;
 }
@@ -143,14 +159,51 @@ function resolveWindowState(saved, displays) {
  *  process). A clean run clears the record (main does that after
  *  the window has stayed up). */
 const CRASH_WINDOW_MS = 10 * 60 * 1000;
-function crashDecision(record, now) {
-  const recent = record && Number.isFinite(record.at) && (now - record.at) < CRASH_WINDOW_MS;
+function crashDecision(record, now, kind = null) {
+  // Round 24 C-M7: renderer and GPU crashes no longer share one
+  // counter — a renderer loop must not arm the GPU-off offer.
+  const sameKind = !kind || !record?.kind || record.kind === kind;
+  const recent = record && sameKind && Number.isFinite(record.at) && (now - record.at) < CRASH_WINDOW_MS;
   const count = recent ? (Number(record.count) || 0) + 1 : 1;
-  return { count, at: now, suggestDisableGpu: count >= 2 };
+  return { count, at: now, kind: kind ?? record?.kind ?? null, suggestDisableGpu: count >= 2 && kind !== 'renderer' };
+}
+
+/* Round 24 C-M7: the GPU-off flag expires. It used to disable
+   hardware acceleration forever, with no way back after a driver
+   update short of deleting a file in userData by hand. After the
+   TTL the app retries GPU once; if it crashes repeatedly again
+   the dialog re-offers GPU-off and a fresh flag is written.
+   Legacy flags (plain text, no timestamp) age by file mtime. */
+const GPU_OFF_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+function gpuFlagDecision({ content = null, mtimeMs = null, now = Date.now() } = {}) {
+  let disabledAt = null;
+  try {
+    const parsed = JSON.parse(String(content ?? ''));
+    if (Number.isFinite(parsed?.disabledAt)) disabledAt = parsed.disabledAt;
+  } catch { /* legacy plain-text flag */ }
+  if (disabledAt == null && Number.isFinite(mtimeMs)) disabledAt = mtimeMs;
+  if (disabledAt == null) return { disabled: true, expired: false, disabledAt: null };
+  const expired = now - disabledAt >= GPU_OFF_TTL_MS;
+  return { disabled: !expired, expired, disabledAt };
+}
+
+/* Round 24 C-M8: downloads are restricted to what the app itself
+   produces — blob: URLs (backup JSON, chart PNG) with a matching
+   extension. Anything else (stored-content link, future XSS) is
+   cancelled instead of opening a Save As prompt. The saved path
+   is disclosed to the renderer only for the backup, whose
+   Settings panel shows where it landed; chart PNG paths are not
+   handed to page script. */
+function downloadDecision({ url = '', filename = '' } = {}) {
+  const name = String(filename ?? '');
+  const isBlob = String(url ?? '').startsWith('blob:');
+  const allowed = isBlob && /\.(json|png)$/i.test(name);
+  return { allowed, disclosePath: allowed && /^snowball-backup-.*\.json$/i.test(name) };
 }
 
 module.exports = {
   MIN_WIDTH, MIN_HEIGHT, DEFAULT_WIDTH, DEFAULT_HEIGHT,
-  isAppUrl, externalHttpsUrl, menuTemplate, isBlockedShortcut,
+  isAppUrl, externalHttpsUrl, isPrivateHost, menuTemplate, isBlockedShortcut,
   resolveWindowState, crashDecision, CRASH_WINDOW_MS,
+  gpuFlagDecision, GPU_OFF_TTL_MS, downloadDecision,
 };

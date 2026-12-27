@@ -6,6 +6,7 @@ import {
   canonicaliseStoredImageBytes, bytesToBase64,
   eventPictureRefs, sniffImageMime, sniffImageDimensions,
   isImageSizeAllowed, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS,
+  normalizeEventGridForExport,
 } from './backupParse.js';
 import { WorkerChannel } from './workerChannel.js';
 import { validateDecodableImage } from './exportChart.js';
@@ -344,6 +345,12 @@ const pumpThumbQueue = () => {
       }
       thumbLoadActive += batch.length;
       (async () => {
+        // Round 22 A-H1: capture each load's staleness guards BEFORE
+        // the batched read starts. Capturing them in apply (after
+        // getMany) made a switch/delete/replace during the read
+        // invisible: the old dataset's thumb cached under the new
+        // dataset's key, a deleted chart resurrected cross-year.
+        const guards = batch.map((e) => e.capture?.());
         let vals;
         try {
           vals = await getMany(batch.map((e) => e.batchKey));
@@ -352,7 +359,7 @@ const pumpThumbQueue = () => {
           // than treating every thumb as missing.
           vals = await Promise.all(batch.map((e) => get(e.batchKey).catch(() => undefined)));
         }
-        await Promise.all(batch.map((e, i) => e.apply(vals[i]).catch(() => {})));
+        await Promise.all(batch.map((e, i) => e.apply(vals[i], guards[i]).catch(() => {})));
       })().catch(() => {}).finally(() => {
         thumbLoadActive -= batch.length;
         for (const e of batch) finishThumbEntry(e);
@@ -384,7 +391,7 @@ const enqueueThumbLoad = (key, weekId, run, batch = null) => {
   const entry = {
     key, weekId, cancelled: false, priority: thumbPriorityOf(weekId),
     seq: thumbLoadSeq++, run,
-    batchKey: batch?.batchKey ?? null, apply: batch?.apply ?? null,
+    batchKey: batch?.batchKey ?? null, apply: batch?.apply ?? null, capture: batch?.capture ?? null,
     resolve: null, promise: null,
   };
   entry.promise = new Promise((res) => { entry.resolve = res; });
@@ -494,27 +501,46 @@ export const healEventThumbTier = async (eventId, rowId, colId) => {
   await del(eventThumbKey(eventId, rowId, colId)).catch(() => {});
   return getEventCellImage(eventId, rowId, colId);
 };
+/** Img-error heal for an event picture medium (round 23 B2). */
+export const healEventMediumTier = async (eventId, rowId, colId) => {
+  const cacheKey = `${eventId}|${rowId}|${colId}`;
+  eventMedLoadInflight.delete(cacheKey);
+  const prev = eventMedUrlCache.get(cacheKey);
+  if (prev) revokeBlobUrl(prev);
+  eventMedUrlCache.delete(cacheKey);
+  await del(eventMedKey(eventId, rowId, colId)).catch(() => {});
+  return getEventCellMediumImage(eventId, rowId, colId);
+};
 export const loadThumb = (weekId, dayName) => {
-  const key = thumbKey(weekId, dayName);
+  const datasetAtEnqueue = currentDatasetId;
+  const key = thumbKey(weekId, dayName, datasetAtEnqueue);
   if (memCache.get(key) instanceof Blob) return Promise.resolve();
   return enqueueThumbLoad(key, weekId, null, {
     batchKey: key,
-    apply: (val) => loadThumbInner(weekId, dayName, val),
+    // Round 22 A-H1: guards captured by the pump just before
+    // getMany (see pumpThumbQueue), keyed to the dataset this load
+    // was enqueued for — never re-resolved against a later switch.
+    capture: () => {
+      const iKey = imgKey(weekId, dayName, datasetAtEnqueue);
+      return {
+        key, iKey, datasetAtStart: datasetAtEnqueue,
+        epoch: imgEpochs.get(iKey) ?? 0,
+        generation: thumbGeneration,
+        dsGen: datasetGeneration(datasetAtEnqueue),
+      };
+    },
+    apply: (val, guard) => loadThumbInner(weekId, dayName, val, guard),
   });
 };
-const loadThumbInner = async (weekId, dayName, prefetchedVal) => {
-  const key = thumbKey(weekId, dayName);
-  const iKey = imgKey(weekId, dayName);
+const loadThumbInner = async (weekId, dayName, prefetchedVal, guard) => {
+  // LOW34 (round 8) + round 22 A-H1: epoch + dataset + thumb
+  // generation captured BEFORE the batched read — a
+  // replace/delete/switch during getMany must not let the OLD
+  // thumb land in the cache (the sentinel check alone missed a
+  // replace, which writes a placeholder, not 'DELETED').
+  const { key, iKey, epoch, datasetAtStart, generation, dsGen } = guard;
   const entry = thumbLoadInflight.get(key);
   const dropped = () => entry?.cancelled;
-  // LOW34 (round 8): capture the cell epoch + dataset + thumb
-  // generation — a replace/delete/switch during the read must not let
-  // the OLD thumb land in the cache (the sentinel check alone missed
-  // a replace, which writes a placeholder, not 'DELETED').
-  const epoch = imgEpochs.get(iKey) ?? 0;
-  const datasetAtStart = currentDatasetId;
-  const generation = thumbGeneration;
-  const dsGen = datasetGeneration(datasetAtStart); // round 13: wipe of same dataset
   try {
     const val = prefetchedVal;
     if ((imgEpochs.get(iKey) ?? 0) !== epoch
@@ -929,6 +955,11 @@ const eventImgKey = (eventId, rowId, colId) => `sb_ev_${eventId}__img_${rowId}_$
 // never the full original (fullscreen loads the original on open).
 // Derived key — backup excludes it, regenerates on demand.
 const eventThumbKey = (eventId, rowId, colId) => `sb_ev_${eventId}__thumb_${rowId}_${colId}`;
+// Round 23 B2/A-M2: event detail inline tier — 1600px medium, like
+// journal detail (grid = 480px thumb, fullscreen = original).
+// Derived key — backup excludes it, regenerates on demand; the
+// original Blob is never re-encoded or replaced by it.
+const eventMedKey = (eventId, rowId, colId) => `sb_ev_${eventId}__med_${rowId}_${colId}`;
 const isEventEntry = (e) => e && typeof e === 'object' && typeof e.id === 'string' && e.id !== '' && typeof e.name === 'string' && e.name !== '' && typeof e.index === 'string' && e.index !== '';
 export const getEvents = () => {
   const raw = memCache.get('sb_events');
@@ -1380,6 +1411,24 @@ const cacheEventImgUrl = (cacheKey, url) => {
     if (oldUrl) revokeBlobUrl(oldUrl);
   }
 };
+// Round 23: medium URLs are bigger; keep only a detail page's worth
+// (current + neighbours stepped through), LRU like journal mediums.
+const eventMedUrlCache = new Map();
+const EVENT_MED_URL_CACHE_MAX = 10;
+const cacheEventMedUrl = (cacheKey, url) => {
+  eventMedUrlCache.delete(cacheKey);
+  eventMedUrlCache.set(cacheKey, url);
+  while (eventMedUrlCache.size > EVENT_MED_URL_CACHE_MAX) {
+    const [oldKey, oldUrl] = eventMedUrlCache.entries().next().value;
+    eventMedUrlCache.delete(oldKey);
+    if (oldUrl) revokeBlobUrl(oldUrl);
+  }
+};
+const dropEventMedUrl = (cacheKey) => {
+  const prev = eventMedUrlCache.get(cacheKey);
+  if (prev) revokeBlobUrl(prev);
+  eventMedUrlCache.delete(cacheKey);
+};
 /** Revoke every cached picture URL of one event and drop the entries.
  *  EventGrid calls this on unmount so reopening the event re-reads the
  *  Blobs instead of reusing a revoked URL (L4); deleteEvent uses it too. */
@@ -1389,6 +1438,9 @@ export const revokeEventCellImages = (eventId) => {
       if (url) { try { URL.revokeObjectURL(url); } catch { /* already revoked */ } }
       eventImgUrlCache.delete(cacheKey);
     }
+  }
+  for (const cacheKey of [...eventMedUrlCache.keys()]) {
+    if (cacheKey.startsWith(`${eventId}|`)) dropEventMedUrl(cacheKey);
   }
 };
 /** Round 14 thumb eviction: release ONE cell's cached picture URL
@@ -1403,6 +1455,7 @@ export const releaseEventCellImage = (eventId, rowId, colId) => {
     try { URL.revokeObjectURL(url); } catch { /* already revoked */ }
     eventImgUrlCache.delete(cacheKey);
   }
+  dropEventMedUrl(cacheKey);
 };
 let saveGeneration = 0; // whole-database import epoch only (A-M11: format/delete no longer bump it)
 const eventImgChains = new Map(); // cacheKey -> chain serialising picture set/delete
@@ -1470,6 +1523,11 @@ export const setEventCellImage = (eventId, rowId, colId, rawFile) => chainEventI
   const thumbOk = thumb instanceof Blob && thumb !== file;
   if (thumbOk) await set(eventThumbKey(eventId, rowId, colId), thumb).catch(() => {});
   else await del(eventThumbKey(eventId, rowId, colId)).catch(() => {});
+  // Round 23: a replaced picture's medium is stale — drop tier +
+  // cached URL; detail regenerates it from the new original.
+  eventMedLoadInflight.delete(cacheKey);
+  dropEventMedUrl(cacheKey);
+  await del(eventMedKey(eventId, rowId, colId)).catch(() => {});
   const prev = eventImgUrlCache.get(cacheKey);
   if (prev) revokeBlobUrl(prev);
   const url = URL.createObjectURL(thumbOk ? thumb : file);
@@ -1534,6 +1592,63 @@ export const getEventCellImage = (eventId, rowId, colId) => {
   eventImgLoadInflight.set(cacheKey, load);
   return load;
 };
+const eventMedLoadInflight = new Map(); // cacheKey -> promise (dedupe)
+/** Round 23 B2/A-M2: 1600px medium for the event detail page inline
+ *  chart (the grid thumb is 480px — soft in the ~920px detail
+ *  frame). Backfilled from the original once and persisted as a
+ *  derived tier; an original already <=1600px is served exact
+ *  (no re-encode, no second copy). Null when there is no picture
+ *  or derivation is unavailable — caller falls back to the thumb.
+ *  The original Blob is never touched. */
+export const getEventCellMediumImage = (eventId, rowId, colId) => {
+  const cacheKey = `${eventId}|${rowId}|${colId}`;
+  if (eventMedUrlCache.has(cacheKey)) {
+    const url = eventMedUrlCache.get(cacheKey);
+    cacheEventMedUrl(cacheKey, url); // LRU touch
+    return Promise.resolve(url);
+  }
+  if (eventMedLoadInflight.has(cacheKey)) return eventMedLoadInflight.get(cacheKey);
+  const gen = eventGeneration(eventId);
+  const wipeGen = saveGeneration;
+  const stale = () => deletedEventIds.has(eventId) || globalWipe
+    || gen !== eventGeneration(eventId) || wipeGen !== saveGeneration;
+  const load = (async () => {
+    try {
+      const rawMed = await get(eventMedKey(eventId, rowId, colId)).catch(() => null);
+      let blob = rawMed != null ? await derivativeBlobOk(rawMed) : null;
+      if (!blob && rawMed != null && !stale()) {
+        await del(eventMedKey(eventId, rowId, colId)).catch(() => {}); // corrupt tier: regenerate
+      }
+      if (!blob) {
+        const original = await canonicaliseStoredImage(await get(eventImgKey(eventId, rowId, colId)));
+        if (!original || stale()) return null;
+        const medium = await createMedium(original).catch(() => null);
+        if (stale()) return null;
+        if (medium instanceof Blob && medium !== original) {
+          blob = medium;
+          trackDerivedWrite(set(eventMedKey(eventId, rowId, colId), medium));
+        } else {
+          // Original fits the medium tier (or derivation
+          // unavailable): serve it exact, store no copy.
+          blob = original;
+          await del(eventMedKey(eventId, rowId, colId)).catch(() => {});
+        }
+      }
+      if (stale()) return null;
+      const url = URL.createObjectURL(blob);
+      if (eventMedLoadInflight.get(cacheKey) !== load) {
+        revokeBlobUrl(url);
+        return eventMedUrlCache.get(cacheKey) ?? null;
+      }
+      cacheEventMedUrl(cacheKey, url);
+      return url;
+    } finally {
+      eventMedLoadInflight.delete(cacheKey);
+    }
+  })();
+  eventMedLoadInflight.set(cacheKey, load);
+  return load;
+};
 export const getEventCellBlob = async (eventId, rowId, colId) => get(eventImgKey(eventId, rowId, colId));
 /** Full-original object URL for the fullscreen lightbox/download.
  *  Caller owns the URL and must revoke it on close. */
@@ -1553,8 +1668,11 @@ export const deleteEventCellImage = (eventId, rowId, colId) => chainEventImg(`${
     try { URL.revokeObjectURL(prev); } catch { /* already revoked */ }
     eventImgUrlCache.delete(cacheKey);
   }
+  eventMedLoadInflight.delete(cacheKey);
+  dropEventMedUrl(cacheKey);
   await del(eventImgKey(eventId, rowId, colId));
   await del(eventThumbKey(eventId, rowId, colId)).catch(() => {});
+  await del(eventMedKey(eventId, rowId, colId)).catch(() => {});
 });
 
 /** Delete a whole column from an event grid: the column and every cell
@@ -2518,6 +2636,8 @@ const initStorageInner = async (onProgress, gen) => {
   // may hold different pictures under the same cell, so drop the cache.
   for (const url of eventImgUrlCache.values()) if (url) URL.revokeObjectURL(url);
   eventImgUrlCache.clear();
+  for (const url of eventMedUrlCache.values()) if (url) URL.revokeObjectURL(url);
+  eventMedUrlCache.clear();
   // M1: same treatment for the cross-year thumbnail cache.
   clearGroupThumbCache();
   setupWeekSaveFlush(); // perf 3: a pending debounced save must survive a reload
@@ -2671,7 +2791,7 @@ const initStorageInner = async (onProgress, gen) => {
     const orphans = allKeys.filter((k) => {
       if (typeof k !== 'string' || !k.startsWith('sb_ev_')) return false;
       const rest = k.slice('sb_ev_'.length);
-      const imgAt = rest.search(/__(img|thumb)_/);
+      const imgAt = rest.search(/__(img|thumb|med)_/);
       const id = imgAt === -1 ? rest : rest.slice(0, imgAt);
       return !registered.has(id);
     });
@@ -3052,6 +3172,12 @@ const clearPredecodeThumbs = () => {
   for (const hit of predecodeCache.values()) hit.img.src = '';
   predecodeCache.clear();
   predecodeBytes = 0;
+  // Round 24 A-M6: queued jobs dropped here must release their
+  // inflight keys, or those thumbs never pre-decode again after
+  // a switch away and back. Active decodes keep theirs — their
+  // completion handler deletes the key (and discards the stale
+  // decode by blob/URL identity).
+  for (const job of predecodeQueue) predecodeInflight.delete(job.key);
   predecodeQueue.length = 0;
 };
 const evictPredecode = () => {
@@ -3153,7 +3279,13 @@ export const getStoredThumbFor = (datasetId, weekId, dayName) => {
   // unbounded burst of IndexedDB reads either.
   const load = enqueueThumbLoad(`group|${tKey}`, weekId, null, {
     batchKey: tKey,
-    apply: (rawThumb) => getStoredThumbForInner(datasetId, weekId, dayName, rawThumb),
+    // Round 22 A-H1: guards captured before getMany, as loadThumb.
+    capture: () => ({
+      epoch: groupThumbEpochs.get(tKey) ?? 0,
+      generation: groupThumbGeneration,
+      dsGen: datasetGeneration(datasetId),
+    }),
+    apply: (rawThumb, guard) => getStoredThumbForInner(datasetId, weekId, dayName, rawThumb, guard),
   })
     .then(() => groupThumbUrlCache.get(tKey) ?? null);
   groupThumbInflight.set(tKey, load);
@@ -3161,7 +3293,7 @@ export const getStoredThumbFor = (datasetId, weekId, dayName) => {
   load.then(done, done);
   return load;
 };
-const getStoredThumbForInner = async (datasetId, weekId, dayName, prefetchedThumb) => {
+const getStoredThumbForInner = async (datasetId, weekId, dayName, prefetchedThumb, guard) => {
   const tKey = `sb_ds_${datasetId}__thumb_${weekId}_${dayName}`;
   if (groupThumbUrlCache.has(tKey)) {
     // LOW36 (round 8): a hit is a use — move it to the newest end so
@@ -3172,13 +3304,14 @@ const getStoredThumbForInner = async (datasetId, weekId, dayName, prefetchedThum
     groupThumbUrlCache.set(tKey, hit);
     return hit;
   }
-  const epoch = groupThumbEpochs.get(tKey) ?? 0;
-  const generation = groupThumbGeneration; // round 13 HIGH5
-  const dsGen = datasetGeneration(datasetId);
+  // Round 13 HIGH5 + round 22 A-H1: captured before the batched
+  // read, so a delete/replace/wipe during getMany is stale here.
+  const { epoch, generation, dsGen } = guard;
   const stale = () => (groupThumbEpochs.get(tKey) ?? 0) !== epoch
     || generation !== groupThumbGeneration
     || datasetGeneration(datasetId) !== dsGen
     || datasetWiping(datasetId);
+  if (stale()) return null;
   let url = null;
   const rawThumb = prefetchedThumb ?? null;
   // A-M1: validate the tier (legacy string thumbs included); a
@@ -3227,6 +3360,18 @@ const getStoredThumbForInner = async (datasetId, weekId, dayName, prefetchedThum
     groupThumbNegative.add(tKey);
   }
   return url;
+};
+
+/** Round 24 B14: img-error heal for a cross-year thumb (group /
+ *  All-years) — drop the tier + cached URL + negative entry and
+ *  regenerate from the original, mirroring healThumbTier for the
+ *  journal grid. A truncated thumb that sniffed clean used to
+ *  settle the cell on "No Trade" for the session. */
+export const healGroupThumbTier = async (datasetId, weekId, dayName) => {
+  const tKey = `sb_ds_${datasetId}__thumb_${weekId}_${dayName}`;
+  revokeGroupThumbFor(weekId, dayName, datasetId);
+  await del(tKey).catch(() => {});
+  return getStoredThumbFor(datasetId, weekId, dayName);
 };
 
 export const getStoredImgAsync = async (weekId, dayName) => {
@@ -5485,7 +5630,22 @@ const exportDatabaseInner = async (onProgress) => {
     }
     return false; // bigint/function/symbol/undefined leaf
   };
+  const gridNormaliseWarned = new Set();
   const encodeNonImageValue = (k, v) => {
+    // Round 22 A-L3: damaged detail/empty shapes in a stored event
+    // grid are normalised (with a warning) in the backup copy, so
+    // a save-free export stays re-importable. Unknown cell types /
+    // fields ride byte-faithful; stored data is untouched. The
+    // snapshot re-read below encodes through here too, so both
+    // passes hash the same normalised form.
+    if (k.startsWith('sb_ev_') && !isImageKey(k) && v && typeof v === 'object') {
+      v = normalizeEventGridForExport(v, (m) => {
+        const warnKey = `${k}|${m}`;
+        if (gridNormaliseWarned.has(warnKey)) return;
+        gridNormaliseWarned.add(warnKey);
+        exportWarnings.push(m);
+      });
+    }
     if (isPlainJson(v ?? null)) return JSON.stringify(v ?? null);
     if (!nonJsonValues.includes(k)) {
       nonJsonValues.push(k);

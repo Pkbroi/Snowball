@@ -19,6 +19,18 @@
  * main thread's module state.
  */
 
+/* Round 22 C-M5: annotation caps. Sanitize capped pencil points
+   and comment box size but not mark count or comment text — a
+   crafted/damaged backup with 50k marks or a 5MB comment imported
+   and then taxed every render, keystroke lookup and PNG export.
+   Caps are generous for real charts (2,000 marks, 10,000 comment
+   characters) and always warn when they cut (sanitizeAnnotations
+   on load/persist, parseBackup on import) — never silent loss.
+   Defined here (the pure module) so import and sanitize enforce
+   exactly the same numbers. */
+export const MAX_ANNOTATIONS = 2000;
+export const MAX_COMMENT_TEXT = 10000;
+
 /** Parse a data-URL into { mime, bytes }. Handles the legacy forms
  *  the old slice-based parser mangled: no ';base64' (percent-encoded
  *  SVG/text payloads), parameters before ';base64', and a missing
@@ -187,7 +199,7 @@ export function sniffImageDimensions(bytes, mime = sniffImageMime(bytes)) {
     }
     if (mime === 'image/avif') {
       // Find the ispe box (image spatial extents) in the head.
-      const limit = Math.min(bytes.length - 12, 65536);
+      const limit = Math.min(bytes.length - 12, 1048576);
       for (let o = 4; o < limit; o++) {
         if (bytes[o] === 0x69 && bytes[o + 1] === 0x73 && bytes[o + 2] === 0x70 && bytes[o + 3] === 0x65) {
           return ok(u32be(o + 8), u32be(o + 12)); // version/flags, then w/h
@@ -345,7 +357,7 @@ export async function validateImageBlob(blob, knownBytes = null, decodeFn = null
  *  (measured 2026-12-25) — so charts that display fine were
  *  exported as "unreadable" warnings. Resolves {width,height}
  *  or null (no DOM, load error, timeout). */
-export function decodeImageViaImg(blob, timeoutMs = 10000) {
+export function decodeImageViaImg(blob, timeoutMs = 3000) {
   if (typeof document === 'undefined' || typeof Image === 'undefined'
     || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function'
     // jsdom's Image never fires load/error for blob: URLs — the
@@ -494,6 +506,19 @@ export async function validateImageBlobDetailed(blob, knownBytes = null, decodeF
     if (!sniffedMime) throw new Error('not image data');
     return { mime, viaDisplay: false };
   }
+  // Round 24 A-M7: size BEFORE the display decode. The 64KB head
+  // can miss the size (JPEG SOF behind a large EXIF block, AVIF
+  // ispe deep in the file); scan up to 1MB of header first so an
+  // oversize damaged chart is refused from its header instead of
+  // being fully expanded by <img> and only then measured. The
+  // stall bound is the 3s img timeout above (was 10s per chart).
+  if (!headerDims) {
+    const ext = knownBytes ?? new Uint8Array(await blob.slice(0, 1048576).arrayBuffer().catch(() => new ArrayBuffer(0)));
+    const extDims = sniffedMime ? sniffImageDimensions(ext, mime) : null;
+    if (extDims && !isImageSizeAllowed(extDims.width, extDims.height)) {
+      throw tooLarge(extDims.width, extDims.height);
+    }
+  }
   const shown = await decodeImageViaImg(blob);
   if (shown) {
     if (!isImageSizeAllowed(shown.width, shown.height)) throw tooLarge(shown.width, shown.height);
@@ -579,10 +604,10 @@ export function summariseWarnings(warnings) {
  *  contains '__thumb_' is never mistaken for a derived tier. */
 export const isDerivedKey = (k) => typeof k === 'string'
   && (/^sb_ds_[^_]+(?:_[^_]+)*?__(thumb|med)_.+$/.test(k)
-    // Round 11: event pictures gained a thumbnail tier
-    // (sb_ev_<id>__thumb_<row>_<col>); derived, excluded/promoted
+    // Round 11/23: event pictures have thumbnail + medium tiers
+    // (sb_ev_<id>__thumb|med_<row>_<col>); derived, excluded/promoted
     // exactly like dataset tiers.
-    || /^sb_ev_[^_]+(?:_[^_]+)*?__thumb_.+$/.test(k));
+    || /^sb_ev_[^_]+(?:_[^_]+)*?__(thumb|med)_.+$/.test(k));
 export const isImageKey = (k) => typeof k === 'string'
   && (/^sb_ds_[^_]+(?:_[^_]+)*?__img_.+$/.test(k)
     || /^sb_ev_[^_]+(?:_[^_]+)*?__img_.+$/.test(k));
@@ -601,7 +626,7 @@ export const eventPictureRefs = (entries) => {
   const refs = new Set();
   const malformed = [];
   for (const [k, v] of entries) {
-    if (typeof k !== 'string' || !k.startsWith('sb_ev_') || k.includes('__img_') || k.includes('__thumb_')) continue;
+    if (typeof k !== 'string' || !k.startsWith('sb_ev_') || k.includes('__img_') || k.includes('__thumb_') || k.includes('__med_')) continue;
     const eventId = k.slice('sb_ev_'.length);
     const rows = v && typeof v === 'object' && Array.isArray(v.rows) ? v.rows : [];
     for (const row of rows) {
@@ -634,6 +659,103 @@ export const sha256HexOf = async (data) => {
  *  from the guarded view. Reject before the wipe, naming the entry.
  *  Unknown extra fields are preserved (forward compatibility) —
  *  only known fields with the wrong type reject. */
+/* Round 22 A-L2/A-L3: a stored event grid can carry damaged
+   detail/empty shapes (detail:"…", empty:"yes", non-string
+   notes/tags) that load-sanitize warns about and normalises —
+   but a save-free export copied them verbatim into a backup
+   this build's import then rejected: export of own data was
+   not re-importable. Export normalises ONLY those known-shape
+   fields on known cell types (behaviour-preserving: truthy
+   empty stays empty, scalar notes/tags become their text),
+   names every change through onWarn, and leaves unknown cell
+   types and unknown fields byte-faithful. Stored data itself
+   is untouched; export still never rejects a stored value. */
+export function normalizeEventGridForExport(grid, onWarn = null) {
+  if (!grid || typeof grid !== 'object' || !Array.isArray(grid.rows)) return grid;
+  let changed = false;
+  const rows = grid.rows.map((row) => {
+    if (!row || typeof row !== 'object' || !row.cells || typeof row.cells !== 'object') return row;
+    let rowChanged = false;
+    const cells = {};
+    for (const [colId, cell] of Object.entries(row.cells)) {
+      if (!cell || typeof cell !== 'object' || (cell.t !== 'text' && cell.t !== 'image')) {
+        cells[colId] = cell; // unknown/future type: byte-faithful
+        continue;
+      }
+      let next = cell;
+      const patch = (fields) => { next = { ...next, ...fields }; rowChanged = true; changed = true; };
+      if (cell.empty != null && typeof cell.empty !== 'boolean') {
+        patch(cell.empty ? { empty: true } : {});
+        if (!cell.empty) { const { empty: _e, ...rest } = next; next = rest; }
+        onWarn?.(`An event cell had a damaged empty flag (${JSON.stringify(cell.empty)}); it was backed up as ${cell.empty ? 'empty' : 'not empty'}, matching how the app already treated it.`);
+      }
+      if (cell.detail != null) {
+        if (typeof cell.detail !== 'object' || Array.isArray(cell.detail)) {
+          const { detail: _d, ...rest } = next; next = rest; rowChanged = true; changed = true;
+          onWarn?.('An event cell had damaged detail data that could not be read; it was left out of the backup (the cell and its picture were backed up normally).');
+        } else {
+          const detail = { ...cell.detail };
+          let detailChanged = false;
+          if (detail.notes != null && typeof detail.notes !== 'string') {
+            if (typeof detail.notes === 'number' || typeof detail.notes === 'boolean') {
+              detail.notes = String(detail.notes);
+              onWarn?.('An event cell detail note was stored as a non-text value; it was backed up as its text.');
+            } else {
+              delete detail.notes;
+              onWarn?.('An event cell detail note was damaged and could not be read; it was left out of the backup.');
+            }
+            detailChanged = true;
+          }
+          if (detail.tags != null) {
+            if (!Array.isArray(detail.tags)) {
+              delete detail.tags; detailChanged = true;
+              onWarn?.('An event cell detail tag list was damaged and could not be read; it was left out of the backup.');
+            } else if (detail.tags.some((t) => typeof t !== 'string')) {
+              const kept = [];
+              for (const t of detail.tags) {
+                if (typeof t === 'string') kept.push(t);
+                else if (typeof t === 'number' || typeof t === 'boolean') kept.push(String(t));
+              }
+              detail.tags = kept; detailChanged = true;
+              onWarn?.('An event cell had damaged detail tags; readable tags were backed up as text and unreadable ones were left out.');
+            }
+          }
+          if (detailChanged) patch({ detail });
+        }
+      }
+      cells[colId] = next;
+    }
+    return rowChanged ? { ...row, cells } : row;
+  });
+  return changed ? { ...grid, rows } : grid;
+}
+
+/* Round 22 C-M5 (import half): cap mark count / comment text in
+   a backup's annotation lists, warning per entry. Runs after
+   checksum verification, so the file still verifies as written;
+   the cut is named in the import warnings, never silent. */
+export function capAnnotationList(list, key, warnings) {
+  if (!Array.isArray(list)) return list;
+  let out = list;
+  if (list.length > MAX_ANNOTATIONS) {
+    warnings.push(`The marks stored under "${key}" numbered ${list.length.toLocaleString()}, over the ${MAX_ANNOTATIONS.toLocaleString()}-mark limit, so only the first ${MAX_ANNOTATIONS.toLocaleString()} were restored. The rest could not be kept.`);
+    out = list.slice(0, MAX_ANNOTATIONS);
+  }
+  let textCut = 0;
+  out = out.map((mark) => {
+    if (mark && typeof mark === 'object' && mark.type === 'comment'
+      && typeof mark.text === 'string' && mark.text.length > MAX_COMMENT_TEXT) {
+      textCut++;
+      return { ...mark, text: mark.text.slice(0, MAX_COMMENT_TEXT) };
+    }
+    return mark;
+  });
+  if (textCut) {
+    warnings.push(`${textCut} comment mark(s) stored under "${key}" were over the ${MAX_COMMENT_TEXT.toLocaleString()}-character limit and were shortened to fit. The rest of that text could not be kept.`);
+  }
+  return out;
+}
+
 export function validateBackupShapes(otherEntries) {
   const bad = (k, what) => {
     throw new Error(`Invalid backup: the entry stored under "${k}" is malformed (${what}). Nothing was changed.`);
@@ -641,7 +763,7 @@ export function validateBackupShapes(otherEntries) {
   const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
   for (const [k, v] of otherEntries) {
     // Event grid document: sb_ev_<id> (pictures are image entries).
-    if (k.startsWith('sb_ev_') && !k.includes('__img_') && !k.includes('__thumb_')) {
+    if (k.startsWith('sb_ev_') && !k.includes('__img_') && !k.includes('__thumb_') && !k.includes('__med_')) {
       if (!isObj(v)) bad(k, 'event grid is not an object');
       if (!Array.isArray(v.cols) || v.cols.length === 0) bad(k, 'event grid cols is not a non-empty list');
       if (!Array.isArray(v.rows) || v.rows.length === 0) bad(k, 'event grid rows is not a non-empty list');
@@ -661,7 +783,14 @@ export function validateBackupShapes(otherEntries) {
         if (r.h != null && !Number.isFinite(r.h)) bad(k, 'event grid row height is not a number');
         if (r.cells != null && !isObj(r.cells)) bad(k, 'event grid row cells is not an object');
         for (const cell of Object.values(r.cells ?? {})) {
-          if (!isObj(cell) || (cell.t !== 'text' && cell.t !== 'image')) bad(k, 'event grid cell has an unknown type');
+          if (!isObj(cell) || typeof cell.t !== 'string' || cell.t === '') bad(k, 'event grid cell has no type');
+          // Round 22 A-M5: unknown/future cell types are accepted
+          // and preserved byte-faithful (render-empty, like
+          // sanitizeEventGrid) — rejecting them made the A-M17
+          // preservation unreachable via backup and walled off
+          // backups written by a newer build. Known types keep
+          // strict known-field validation below.
+          if (cell.t !== 'text' && cell.t !== 'image') continue;
           if (cell.t === 'text' && cell.v != null && typeof cell.v !== 'string') bad(k, 'event grid text cell is not text');
           if (cell.t === 'image' && cell.ann != null && !Array.isArray(cell.ann)) bad(k, 'event grid image marks are not a list');
           if (cell.empty != null && typeof cell.empty !== 'boolean') bad(k, 'event grid cell empty flag is not a boolean');
@@ -1074,7 +1203,7 @@ export const parseBackup = async (
       normalised = normalised.filter(([k]) => {
         if (!k.startsWith('sb_ev_')) return true;
         const rest = k.slice('sb_ev_'.length);
-        const imgAt = rest.search(/__(img|thumb)_/);
+        const imgAt = rest.search(/__(img|thumb|med)_/);
         const id = imgAt === -1 ? rest : rest.slice(0, imgAt);
         if (!currentEventIds.has(id)) return true;
         droppedKeys.add(k);
@@ -1115,7 +1244,7 @@ export const parseBackup = async (
       for (const [k] of normalised) {
         if (!k.startsWith('sb_ev_')) continue;
         const rest = k.slice('sb_ev_'.length);
-        const imgAt = rest.search(/__(img|thumb)_/);
+        const imgAt = rest.search(/__(img|thumb|med)_/);
         const id = imgAt === -1 ? rest : rest.slice(0, imgAt);
         if (!eventIds.has(id)) {
           throw new Error(`Invalid backup: it contains data for event "${id}", which is not in the events list. Nothing was changed.`);
@@ -1132,7 +1261,7 @@ export const parseBackup = async (
     const orphans = normalised.filter(([k]) => {
       if (!k.startsWith('sb_ev_')) return false;
       const rest = k.slice('sb_ev_'.length);
-      const imgAt = rest.search(/__(img|thumb)_/);
+      const imgAt = rest.search(/__(img|thumb|med)_/);
       const id = imgAt === -1 ? rest : rest.slice(0, imgAt);
       return !registered.has(id);
     });
@@ -1404,6 +1533,36 @@ export const parseBackup = async (
   }
   if (cryptoUnavailable) {
     warnings.push('Checksums could not be verified in this browser, so the backup was imported unverified.');
+  }
+
+  // Round 22 C-M5: cap crafted/damaged annotation lists at import
+  // (ann_ entries + event image-cell marks), warning per entry.
+  // After checksum verification above, so a backup still verifies
+  // exactly as written; sanitizeAnnotations enforces the same caps
+  // for anything already stored.
+  for (const entry of otherEntries) {
+    const [k, v] = entry;
+    if (/^sb_ds_[^_]+(?:_[^_]+)*?__ann_/.test(k) && Array.isArray(v)) {
+      entry[1] = capAnnotationList(v, k, warnings);
+    } else if (k.startsWith('sb_ev_') && !k.includes('__img_') && !k.includes('__thumb_') && !k.includes('__med_')
+      && v && typeof v === 'object' && Array.isArray(v.rows)) {
+      let gridChanged = false;
+      const rows = v.rows.map((row) => {
+        if (!row || typeof row !== 'object' || !row.cells || typeof row.cells !== 'object') return row;
+        let rowChanged = false;
+        const cells = {};
+        for (const [colId, cell] of Object.entries(row.cells)) {
+          if (cell && typeof cell === 'object' && cell.t === 'image' && Array.isArray(cell.ann)) {
+            const capped = capAnnotationList(cell.ann, k, warnings);
+            if (capped !== cell.ann) { cells[colId] = { ...cell, ann: capped }; rowChanged = true; continue; }
+          }
+          cells[colId] = cell;
+        }
+        if (rowChanged) gridChanged = true;
+        return rowChanged ? { ...row, cells } : row;
+      });
+      if (gridChanged) entry[1] = { ...v, rows };
+    }
   }
 
   return { otherEntries, imageBlobs, importTargetId, wipeAll, wipePrefix, skippedEmptyImages, warnings: summariseWarnings(warnings), keptGlobals: [...keptGlobalKeys] };

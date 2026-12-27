@@ -13,8 +13,11 @@ export default defineConfig({
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
-  workers: process.env.CI ? 1 : undefined,
-  reporter: 'html',
+  // Round 25 C-L17: cap local workers (host-CPU count was the
+  // load condition behind known flakes); list + junit alongside
+  // html so a run's result is readable without opening a report.
+  workers: process.env.CI ? 1 : 2,
+  reporter: [['list'], ['html', { open: 'never' }], ['junit', { outputFile: 'test-results/junit.xml' }]],
   use: {
     baseURL: 'http://localhost:5173',
     trace: 'retain-on-failure',

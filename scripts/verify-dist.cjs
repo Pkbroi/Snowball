@@ -37,6 +37,28 @@ if (fs.existsSync(indexHtml)) {
 
 const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 if (!pkg.version || pkg.version === '0.0.0') problems.push(`package version is not real (${pkg.version})`);
+// Round 25 C-L10: pin packaging identity + CSP directives, not
+// just CSP presence — a silent appId/target/icon/CSP widening
+// must fail the build here.
+if (pkg.build?.appId !== 'com.snowball.tradingjournal') problems.push(`build.appId changed (${pkg.build?.appId})`);
+if (pkg.build?.asar === false) problems.push('build.asar must not be disabled');
+const winTargets = pkg.build?.win?.target || [];
+for (const t of ['nsis', 'portable']) {
+  if (!winTargets.includes(t)) problems.push(`build.win.target must include ${t}`);
+}
+if (!pkg.build?.icon || !fs.existsSync(path.join(root, pkg.build.icon))) {
+  problems.push(`build.icon missing on disk (${pkg.build?.icon})`);
+}
+if (fs.existsSync(indexHtml)) {
+  const html2 = fs.readFileSync(indexHtml, 'utf8');
+  const csp2 = html2.match(/http-equiv="Content-Security-Policy" content="([^"]+)"/)?.[1] || '';
+  for (const dir of ['default-src', 'script-src', 'img-src', 'connect-src', 'worker-src', 'object-src', 'base-uri']) {
+    if (!new RegExp(`(^|;)\\s*${dir}\\s`).test(csp2)) problems.push(`CSP missing ${dir} directive`);
+  }
+  if (/worker-src[^;]*\*/.test(csp2) || /connect-src[^;]*\*/.test(csp2)) {
+    problems.push('CSP worker-src/connect-src must not allow *');
+  }
+}
 const fuses = pkg.build?.electronFuses || {};
 for (const [key, want] of Object.entries({
   runAsNode: false,
@@ -44,6 +66,8 @@ for (const [key, want] of Object.entries({
   enableNodeCliInspectArguments: false,
   enableEmbeddedAsarIntegrityValidation: true,
   onlyLoadAppFromAsar: true,
+  enableCookieEncryption: true,
+  grantFileProtocolExtraPrivileges: true,
 })) {
   if (fuses[key] !== want) problems.push(`electronFuses.${key} must be ${want} (got ${fuses[key]})`);
 }

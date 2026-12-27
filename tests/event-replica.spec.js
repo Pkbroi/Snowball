@@ -96,10 +96,14 @@ test('events replica: headings, notes, chart detail, fixed roles, carryover', as
   await expect(page.locator('[data-testid="event-detail-notes"] .ql-editor')).toContainText('Strong open');
   await page.getByTestId('event-detail-back').click();
 
-  // Add column from first column lands in the middle; first/last delete fixed.
+  // Add column from first column lands in the middle; first/last
+  // delete fixed. Round 23 B10: "add left" of the first column is
+  // disabled (it inserted on the right of the label); add-right
+  // is the accurate side.
   await page.getByTestId('event-cell-r1-c1').click({ button: 'right' });
   await expect(page.getByTestId('ev-ctx-del-col')).toBeDisabled();
-  await page.getByTestId('ev-ctx-add-left').click();
+  await expect(page.getByTestId('ev-ctx-add-left')).toBeDisabled();
+  await page.getByTestId('ev-ctx-add-right').click();
   await expect(page.getByTestId('event-grid')).toContainText('4 rows · 8 columns');
   const roles = await page.evaluate(() => [...document.querySelectorAll('[data-testid^="event-cell-r1-"]')]
     .map((el) => el.dataset.cellRole));

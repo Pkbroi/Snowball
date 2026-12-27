@@ -383,3 +383,28 @@ body { overscroll-behavior: none; }
   .animate-spin { animation: none !important; }
   .animate-expand { animation: none !important; }
 }
+
+/* Round 23 B12: keyboard-focused cells clear the sticky heading /
+   weekday rows instead of sliding underneath them. */
+[data-kb-cell] { scroll-margin-top: 56px; scroll-margin-left: 8px; scroll-margin-right: 8px; }
+
+/* Round 25 C-L15: Windows high-contrast / reduced-transparency —
+   drop glass blur/translucency so text stays on solid ground. */
+@media (prefers-reduced-transparency: reduce) {
+  .glass-header, .glass-cell, .lb-glass-panel, .lb-glass-btn, .lb-float-btn {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+}
+@media (forced-colors: active) {
+  .glass-header, .glass-cell, .lb-glass-panel, .lb-glass-btn, .lb-float-btn,
+  .glass-capsule, .detail-glass-btn {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    box-shadow: none !important;
+    forced-color-adjust: none;
+  }
+  button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
+    outline: 2px solid Highlight !important;
+  }
+}

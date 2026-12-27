@@ -11,9 +11,16 @@ const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), select:not([di
 // input in Settings must not become a trap stop). Computed style,
 // not layout rects, so it also holds under jsdom.
 const isVisible = (el) => {
+  if (typeof el.checkVisibility === 'function') {
+    return el.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true });
+  }
   const cs = getComputedStyle(el);
   return cs.display !== 'none' && cs.visibility !== 'hidden';
 };
+
+// Round 25 C-L14: nested traps — only the topmost (most recently
+// mounted) trap handles Tab; the ones beneath stay quiet.
+const trapStack = [];
 
 export function useDialogTrap() {
   const ref = useRef(null);
@@ -21,11 +28,13 @@ export function useDialogTrap() {
     const panel = ref.current;
     if (!panel) return undefined;
     const opener = document.activeElement;
+    trapStack.push(panel);
     if (!panel.contains(document.activeElement)) {
       panel.querySelector(FOCUSABLE)?.focus();
     }
     const onKey = (e) => {
       if (e.key !== 'Tab') return;
+      if (trapStack[trapStack.length - 1] !== panel) return;
       const items = [...panel.querySelectorAll(FOCUSABLE)]
         .filter((el) => isVisible(el) || el === document.activeElement);
       if (items.length === 0) { e.preventDefault(); return; }
@@ -41,6 +50,8 @@ export function useDialogTrap() {
     };
     document.addEventListener('keydown', onKey, true);
     return () => {
+      const i = trapStack.indexOf(panel);
+      if (i >= 0) trapStack.splice(i, 1);
       document.removeEventListener('keydown', onKey, true);
       if (opener && typeof opener.focus === 'function' && document.contains(opener)) {
         opener.focus();

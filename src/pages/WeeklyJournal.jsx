@@ -22,7 +22,7 @@ import {
   retainThumbUrl, releaseThumbUrl, noteGridScroll, isGridScrolling,
   resolveMediumAsync, getSearchIndex, flushWeekDoc, normalizeRichTextHtml,
   hasStoredThumb, hasStoredChart, loadThumb, scheduleThumbEviction, cancelThumbEviction,
-  getRuleScores, getParameters, onWeekSaveStatus, setAnnotations, collectIndexTags, healThumbTier, getSearchDataVersion
+  getRuleScores, getParameters, onWeekSaveStatus, setAnnotations, collectIndexTags, healThumbTier, healGroupThumbTier, getSearchDataVersion
 } from '../data/storage.js';
 import EventGrid from './EventGrid.jsx';
 import { scoreParamMap, scoreVerdict } from '../data/rules.js';
@@ -138,7 +138,12 @@ const SearchBox = forwardRef(function SearchBox({ committed, onCommit, disabled,
     }
     items = items.slice(0, 8);
     if (items.length === 0) { setAcOpen(false); setAcToken(null); return; }
-    setAcToken({ start: tokenStart, end: cursor, items });
+    // Round 24 B13: a bare-token tag pick inserts tag=<name> (the
+    // suggestion searches BY that tag) — unless already inside a
+    // tag=(...) group, where the bare name is the correct syntax.
+    const inTagGroup = /tag=\([^)]*$/.test(value.slice(0, start).toLowerCase());
+    const bareTag = tokenStart === start && !inTagGroup;
+    setAcToken({ start: tokenStart, end: cursor, items, bareTag });
     setAcIndex(0);
     setAcOpen(true);
   }, []);
@@ -151,7 +156,8 @@ const SearchBox = forwardRef(function SearchBox({ committed, onCommit, disabled,
   }, [acTags]);
   const acPick = useCallback((item) => {
     if (!acToken) return;
-    const insert = item.name === 'tag=' ? 'tag=' : `${item.name} `;
+    const insert = item.name === 'tag=' ? 'tag='
+      : acToken.bareTag ? `tag=${item.name} ` : `${item.name} `;
     const next = draft.slice(0, acToken.start) + insert + draft.slice(acToken.end);
     handleChange(next);
     if (item.name === 'tag=') {
@@ -168,7 +174,10 @@ const SearchBox = forwardRef(function SearchBox({ committed, onCommit, disabled,
     if (!acOpen || !acToken) return;
     if (e.key === 'ArrowDown') { e.preventDefault(); setAcIndex((i) => (i + 1) % acToken.items.length); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); setAcIndex((i) => (i - 1 + acToken.items.length) % acToken.items.length); }
-    else if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); acPick(acToken.items[acIndex]); }
+    else if (e.key === 'Enter') { e.preventDefault(); acPick(acToken.items[acIndex]); }
+    // Round 24 B13: Tab leaves the field (closing suggestions)
+    // instead of being trapped into picking one.
+    else if (e.key === 'Tab') { setAcOpen(false); setAcToken(null); }
     else if (e.key === 'Escape') { e.preventDefault(); setAcOpen(false); }
   }, [acOpen, acToken, acIndex, acPick]);
 
@@ -194,8 +203,8 @@ const SearchBox = forwardRef(function SearchBox({ committed, onCommit, disabled,
         placeholder="Search… tag=(gapup+loss) + loss"
       />
       {draft && (
-        <button onClick={clear} aria-label="Clear search"
-          className="absolute right-2 text-white hover:text-primary transition-colors">
+        <button onClick={clear} aria-label="Clear search" disabled={disabled}
+          className="absolute right-2 text-white hover:text-primary transition-colors disabled:opacity-40">
           <span aria-hidden="true" className="material-symbols-outlined text-[16px]">close</span>
         </button>
       )}
@@ -770,6 +779,7 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
     }
     sessionStorage.setItem('sb_last_week_id', weekId);
     sessionStorage.setItem('sb_last_day', day.day);
+    sessionStorage.setItem('sb_last_dataset_id', getCurrentDataset().id);
     navigate(`/trade/${weekId}`, {
       state: {
         weekId,
@@ -1310,7 +1320,7 @@ function SettingsModal({ onClose }) {
       <div
         ref={dialogRef} role="dialog" aria-modal="true" aria-label="Settings"
         data-testid="settings-panel"
-        className="absolute top-[60px] right-4 w-[380px] max-h-[calc(100vh-76px)] overflow-y-auto custom-scrollbar bg-black border border-[#262626] rounded-xl shadow-2xl flex flex-col p-4 gap-3"
+        className="absolute top-[60px] right-4 w-[380px] max-w-[calc(100vw-2rem)] max-h-[calc(100vh-76px)] overflow-y-auto custom-scrollbar bg-black border border-[#262626] rounded-xl shadow-2xl flex flex-col p-4 gap-3"
       >
         {/* Header */}
         <div className="flex items-center justify-between">
@@ -1702,27 +1712,68 @@ const sameCrossCell = (a, b) => (
   && a.week.weekId === b.week.weekId
   && a.week.params === b.week.params
   && a.day.day === b.day.day
+  && a.day.hasChart === b.day.hasChart
   && a.day.date === b.day.date
   && a.day.rules === b.day.rules
   && (a.day.tags ?? []).join('\u0001') === (b.day.tags ?? []).join('\u0001')
 );
+/* Round 24 B14: cross-year thumb load with bounded retry + heal.
+   A failed load used to settle the cell on "No Trade" until
+   remount, and a truncated thumb that sniffed clean was never
+   regenerated (the journal DayCell heals; group/all did not).
+   Null/reject while a chart exists retries twice with backoff;
+   an <img> error heals the tier once per URL. */
+function useCrossThumb(week, day, enabled) {
+  const [thumbState, setThumbState] = useState({ key: '', url: null });
+  const cellKey = `${week.datasetId}|${week.weekId}|${day.day}`;
+  const thumb = thumbState.key === cellKey ? thumbState.url : null;
+  const healedRef = useRef('');
+  useEffect(() => {
+    let cancelled = false;
+    let timer = null;
+    retainGroupThumb(week.datasetId, week.weekId, day.day);
+    if (enabled) {
+      const attempt = (n) => {
+        getStoredThumbFor(week.datasetId, week.weekId, day.day)
+          .then((u) => {
+            if (cancelled) return;
+            if (u) { setThumbState({ key: cellKey, url: u }); return; }
+            if (day.hasChart !== false && n < 2) {
+              timer = setTimeout(() => { if (!cancelled) attempt(n + 1); }, n === 0 ? 600 : 1800);
+              return;
+            }
+            setThumbState({ key: cellKey, url: null });
+          })
+          .catch(() => {
+            if (cancelled) return;
+            if (n < 2) timer = setTimeout(() => { if (!cancelled) attempt(n + 1); }, n === 0 ? 600 : 1800);
+            else setThumbState({ key: cellKey, url: null });
+          });
+      };
+      attempt(0);
+    }
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      releaseGroupThumb(week.datasetId, week.weekId, day.day);
+    };
+  }, [cellKey, week.datasetId, week.weekId, day.day, day.hasChart, enabled]);
+  const onThumbError = useCallback(() => {
+    if (!thumb || healedRef.current === thumb) return;
+    healedRef.current = thumb;
+    healGroupThumbTier(week.datasetId, week.weekId, day.day)
+      .then((url) => { if (url && url !== thumb) setThumbState({ key: cellKey, url }); })
+      .catch(() => {});
+  }, [thumb, cellKey, week.datasetId, week.weekId, day.day]);
+  return { thumb, thumbState, cellKey, onThumbError };
+}
 const GroupDayCell = memo(function GroupDayCell({ week, day, onOpen, evaluation = false, rowIndex = 0, colIndex = 0 }) {
   // Round 8 MED25: key the thumb to this cell (same pattern as
   // AllYearDayCell) — Virtuoso reuses the component for another
   // week/day while scrolling, and the old unkeyed state showed the
   // previous cell's chart until the new thumb landed. A failed load
   // settles on "No Trade" instead of an unhandled rejection.
-  const [thumbState, setThumbState] = useState({ key: '', url: null });
-  const cellKey = `${week.datasetId}|${week.weekId}|${day.day}`;
-  const thumb = thumbState.key === cellKey ? thumbState.url : null;
-  useEffect(() => {
-    let cancelled = false;
-    retainGroupThumb(week.datasetId, week.weekId, day.day);
-    getStoredThumbFor(week.datasetId, week.weekId, day.day)
-      .then((u) => { if (!cancelled) setThumbState({ key: cellKey, url: u }); })
-      .catch(() => { if (!cancelled) setThumbState({ key: cellKey, url: null }); });
-    return () => { cancelled = true; releaseGroupThumb(week.datasetId, week.weekId, day.day); };
-  }, [cellKey, week.datasetId, week.weekId, day.day]);
+  const { thumb, thumbState, cellKey, onThumbError } = useCrossThumb(week, day, true);
   return (
     <div
       data-testid={`group-cell-${week.datasetId}-${week.weekId}-${day.day}`}
@@ -1742,7 +1793,7 @@ const GroupDayCell = memo(function GroupDayCell({ week, day, onOpen, evaluation 
         front={(
         <div className="absolute inset-0 overflow-hidden" style={{ backfaceVisibility: 'hidden' }}>
           {thumb ? (
-            <img alt="" src={thumb} decoding="async" loading="eager" draggable={false}
+            <img alt="" src={thumb} decoding="async" loading="eager" draggable={false} onError={onThumbError}
               fetchPriority={isVisibleThumbWeek(`${week.datasetId}|${week.weekId}`) ? 'high' : 'low'}
               className="w-full h-full object-contain opacity-90" />
           ) : thumbState.key !== cellKey && day.hasChart !== false ? (
@@ -2055,19 +2106,9 @@ function CrossYearView({ testid, scrollId, title, subtitle, totalText, emptyText
    the year's own view / detail page, as before. Virtualised like the
    normal grid, so every year stays reachable by scrolling. */
 const AllYearDayCell = memo(function AllYearDayCell({ week, day, onOpen, matchesSearch = false, searchActive = false, evaluation = false, rowIndex = 0, colIndex = 0 }) {
-  const [thumbState, setThumbState] = useState({ key: '', url: null });
-  const cellKey = `${week.datasetId}|${week.weekId}|${day.day}`;
-  const thumb = thumbState.key === cellKey ? thumbState.url : null;
-  useEffect(() => {
-    let cancelled = false;
-    retainGroupThumb(week.datasetId, week.weekId, day.day);
-    if (day.hasChart && !(searchActive && !matchesSearch)) {
-      getStoredThumbFor(week.datasetId, week.weekId, day.day)
-        .then((u) => { if (!cancelled) setThumbState({ key: cellKey, url: u }); })
-        .catch(() => { if (!cancelled) setThumbState({ key: cellKey, url: null }); });
-    }
-    return () => { cancelled = true; releaseGroupThumb(week.datasetId, week.weekId, day.day); };
-  }, [cellKey, week.datasetId, week.weekId, day.day, day.hasChart, searchActive, matchesSearch]);
+  const { thumb, thumbState, cellKey, onThumbError } = useCrossThumb(
+    week, day, !!(day.hasChart && !(searchActive && !matchesSearch)),
+  );
   // Matching-cells search (2026-12-22): empty gap, as in DayCell.
   if (searchActive && !matchesSearch) {
     return (
@@ -2094,7 +2135,7 @@ const AllYearDayCell = memo(function AllYearDayCell({ week, day, onOpen, matches
         front={(
         <div className={`absolute inset-0 rounded border overflow-hidden ${thumb || (day.hasChart && thumbState.key !== cellKey) ? 'border-outline-variant/50 bg-surface-container-lowest' : 'border-outline-variant/50 border-dashed bg-surface-container-lowest flex flex-col items-center justify-center gap-[calc(2px*var(--tz))]'}`} style={{ backfaceVisibility: 'hidden' }}>
           {thumb ? (
-            <img alt="" src={thumb} decoding="async" loading="eager" draggable={false}
+            <img alt="" src={thumb} decoding="async" loading="eager" draggable={false} onError={onThumbError}
               fetchPriority={isVisibleThumbWeek(`${week.datasetId}|${week.weekId}`) ? 'high' : 'low'}
               className="w-full h-full object-contain opacity-90 hover:opacity-100" />
           ) : day.hasChart && thumbState.key !== cellKey ? (
@@ -2358,7 +2399,7 @@ function EventSettingsPanel({ event, onClose, onRenamed, onDeleted }) {
     return () => document.removeEventListener('keydown', fn);
   }, [onClose, confirming, saving]);
   return (
-    <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="Event settings" data-testid="event-settings" className="fixed right-4 top-[60px] z-50 w-[320px] rounded-lg border border-[#262626] bg-black shadow-2xl p-4 flex flex-col gap-3">
+    <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="Event settings" data-testid="event-settings" className="fixed right-4 top-[60px] z-50 w-[320px] max-w-[calc(100vw-2rem)] rounded-lg border border-[#262626] bg-black shadow-2xl p-4 flex flex-col gap-3">
       <div className="flex justify-between items-center">
         <span className="font-bold text-white text-[14px]">Event settings</span>
         <button onClick={onClose} aria-label="Close settings" className="w-7 h-7 flex items-center justify-center rounded-full text-white/60 hover:text-white hover:bg-[#2f2f2f] transition-colors">
@@ -2552,9 +2593,18 @@ export default function WeeklyJournal() {
   const [stackRefresh, setStackRefresh] = useState(0);
 
   const [dateFilter, setDateFilter] = useState(() => {
+    // Round 25 B17: shape-validate the restored filter — a stale/
+    // damaged value used to flow into the row filter unchecked.
     try {
       const saved = sessionStorage.getItem('sb_date_filter');
-      return saved ? JSON.parse(saved) : null;
+      const v = saved ? JSON.parse(saved) : null;
+      const iso = (x) => typeof x === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x);
+      if (v?.type === 'date' && iso(v.date)) return { type: 'date', date: v.date };
+      if (v?.type === 'range' && iso(v.from) && iso(v.to) && v.from <= v.to) {
+        return { type: 'range', from: v.from, to: v.to };
+      }
+      if (saved) sessionStorage.removeItem('sb_date_filter');
+      return null;
     } catch {
       return null;
     }
@@ -2644,6 +2694,10 @@ export default function WeeklyJournal() {
 
   const targetWeekId = location.state?.returnWeekId || sessionStorage.getItem('sb_last_week_id');
   const targetDay = location.state?.returnDay || sessionStorage.getItem('sb_last_day');
+  // Round 24 B15: week ids repeat across datasets — the return
+  // target carries its dataset so All-years highlight/initial
+  // index cannot land on the same week id in the wrong year.
+  const targetDatasetId = location.state?.returnDatasetId || sessionStorage.getItem('sb_last_dataset_id');
 
   const isRestoringRef = useRef(Boolean(sessionStorage.getItem('sb_scroll_left') || sessionStorage.getItem('sb_scroll_top') || targetWeekId));
   // Scan fix #25: epoch for the scroll-restore loop below — a dataset
@@ -2689,6 +2743,7 @@ export default function WeeklyJournal() {
       }
       sessionStorage.removeItem('sb_last_week_id');
       sessionStorage.removeItem('sb_last_day');
+      sessionStorage.removeItem('sb_last_dataset_id');
       // Scan fix #25: the old dataset's scroll position must not be
       // restored onto the new one. Remove the saved keys AND cancel
       // the in-flight restore loop (it captured its targets when it
@@ -2726,6 +2781,13 @@ export default function WeeklyJournal() {
   }, [activeEventId]);
   const [showNewEvent, setShowNewEvent] = useState(false);
   const activeEvent = events.find((e) => e.id === activeEventId) ?? null;
+  // Round 25 B17: a restored event id that no longer exists is
+  // dropped instead of being written back forever.
+  useEffect(() => {
+    if (activeEventId && !events.some((e) => e.id === activeEventId)) {
+      setActiveEventId(null);
+    }
+  }, [activeEventId, events]);
   const eventMode = activeEvent !== null;
   const eventGridRef = useRef(null);
   const refreshEvents = useCallback(() => setEvents(getEvents()), []);
@@ -2845,6 +2907,7 @@ export default function WeeklyJournal() {
     // original loads only for fullscreen.
     sessionStorage.setItem('sb_last_week_id', week.weekId);
     sessionStorage.setItem('sb_last_day', dayEntry.day);
+    sessionStorage.setItem('sb_last_dataset_id', week.datasetId);
     const [weekStart = '', weekEnd = ''] = (week.label || '').split(' – ');
     navigate(`/trade/${week.weekId}`, {
       state: {
@@ -2896,9 +2959,11 @@ export default function WeeklyJournal() {
       if (targetWeekId && targetDay) {
         // Normal cell, or the stacked All-years cell (its testid
         // carries the dataset id before the week id).
-        cellEl = container.querySelector(`[data-testid="day-cell-${targetWeekId}-${targetDay}"]`)
-          || container.querySelector(`[data-testid^="all-day-cell-"][data-testid$="-${targetWeekId}-${targetDay}"]`)
-          || container.querySelector(`[data-testid^="group-cell-"][data-testid$="-${targetWeekId}-${targetDay}"]`);
+        cellEl = (targetDatasetId && (container.querySelector(`[data-testid="all-day-cell-${targetDatasetId}-${targetWeekId}-${targetDay}"]`)
+            || container.querySelector(`[data-testid="group-cell-${targetDatasetId}-${targetWeekId}-${targetDay}"]`)))
+          || container.querySelector(`[data-testid="day-cell-${targetWeekId}-${targetDay}"]`)
+          || (!targetDatasetId && (container.querySelector(`[data-testid^="all-day-cell-"][data-testid$="-${targetWeekId}-${targetDay}"]`)
+            || container.querySelector(`[data-testid^="group-cell-"][data-testid$="-${targetWeekId}-${targetDay}"]`)));
       }
 
       let restored = false;
@@ -2934,8 +2999,21 @@ export default function WeeklyJournal() {
         // composes with the ring and clears cleanly.
         cellEl.style.outline = '2px solid #ffffff';
         cellEl.style.outlineOffset = '2px';
+        // Round 25 B18: Virtuoso can recycle this node for another
+        // week inside the 2s window — clear the outline as soon as
+        // the node's identity changes, not only at expiry.
+        const outlinedId = cellEl.dataset.testid;
+        const outlineTimer = setInterval(() => {
+          if (!cellEl.isConnected || cellEl.dataset.testid !== outlinedId) {
+            cellEl.style.outline = ''; cellEl.style.outlineOffset = '';
+            clearInterval(outlineTimer);
+          }
+        }, 100);
         setTimeout(() => {
-          if (cellEl) { cellEl.style.outline = ''; cellEl.style.outlineOffset = ''; }
+          clearInterval(outlineTimer);
+          if (cellEl && cellEl.dataset.testid === outlinedId) {
+            cellEl.style.outline = ''; cellEl.style.outlineOffset = '';
+          }
         }, 2000);
 
         finishRestore();
@@ -2969,6 +3047,11 @@ export default function WeeklyJournal() {
     // wins immediately — the loop used to yank them back for up to
     // ~0.5s (CrossYearView already cancelled; the main grid did not).
     const cancelOnInput = (e) => {
+      // Round 25 B18: Space typed in search / a click on a header
+      // control must not cancel scroll restore.
+      const t = e.target;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+      if (e.type === 'pointerdown' && t?.closest?.('button, a, [role="menu"], [role="dialog"]')) return;
       if (e.type === 'keydown'
         && !['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(e.key)) return;
       if (epoch !== restoreEpochRef.current) return;
@@ -2990,7 +3073,7 @@ export default function WeeklyJournal() {
       scrollParent.removeEventListener('pointerdown', cancelOnInput);
       window.removeEventListener('keydown', cancelOnInput);
     };
-  }, [scrollParent, targetWeekId, targetDay]);
+  }, [scrollParent, targetWeekId, targetDay, targetDatasetId]);
 
   // Persist scroll position on unmount — but only while the container is
   // still in the document. This cleanup runs after the node is detached,
@@ -3119,7 +3202,15 @@ export default function WeeklyJournal() {
     // lose the new week.
     const saved = setExtraWeeks(extras);
     setAllTrades([...trades, ...extras]);
-    try { await saved; } catch (e) { console.warn('Add week failed:', e); alert('Could not save the new week. Please try again.'); }
+    try { await saved; } catch (e) {
+      // Round 24 B16: roll the UI back to storage (setExtraWeeks
+      // already rolled its cache back) — the optimistic row used
+      // to stay, inviting a duplicate on "try again".
+      console.warn('Add week failed:', e);
+      if (getCurrentDataset().id === currentDataset.id) setAllTrades([...trades, ...getExtraWeeks()]);
+      alert('Could not save the new week, so it was not added. Please try again.');
+      return;
+    }
 
     // Stability round 4: in All the new row sits in the current
     // year's chunk, not at the stack bottom — leave All so the row
@@ -3144,9 +3235,9 @@ export default function WeeklyJournal() {
 
     // Scroll the new row into view
     setTimeout(() => {
-      gridBottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      gridBottomRef.current?.scrollIntoView({ behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'end' });
     }, 80);
-  }, [clearSearch, clearGroup]);
+  }, [clearSearch, clearGroup, currentDataset.id]);
 
   /* ── Insert a row above / below a given row ── */
   const insertRow = useCallback(async (weekId, position) => {
@@ -3160,7 +3251,12 @@ export default function WeeklyJournal() {
     // then await the IndexedDB write.
     const saved = setExtraWeeks(next);
     setAllTrades([...trades, ...next]);
-    try { await saved; } catch (e) { console.warn('Insert week failed:', e); alert('Could not save the new week. Please try again.'); }
+    try { await saved; } catch (e) {
+      console.warn('Insert week failed:', e);
+      if (getCurrentDataset().id === currentDataset.id) setAllTrades([...trades, ...getExtraWeeks()]);
+      alert('Could not save the new week, so it was not added. Please try again.');
+      return;
+    }
 
     // Scan fix #7: same as addRow — an inserted row is empty, so while
     // searching it would be filtered out and the journal would look
@@ -3173,9 +3269,9 @@ export default function WeeklyJournal() {
     // The new row sits next to the clicked row, which is already
     // visible, so only scroll when it landed off-screen.
     requestAnimationFrame(() => {
-      document.querySelector(`[data-testid="week-row-${newWeek.id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      document.querySelector(`[data-testid="week-row-${newWeek.id}"]`)?.scrollIntoView({ behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'nearest' });
     });
-  }, [clearSearch, clearGroup]);
+  }, [clearSearch, clearGroup, currentDataset.id]);
 
   /* ── Delete row ── */
   const deleteRow = useCallback(async (weekId) => {
@@ -3187,9 +3283,15 @@ export default function WeeklyJournal() {
       const saved = setExtraWeeks(extras);
       const removed = deleteWeekData(weekId);
       setAllTrades([...trades, ...extras]);
-      try { await Promise.all([saved, removed]); } catch (e) { console.warn('Delete week failed:', e); alert('Could not delete the week. It may reappear when you reload.'); }
+      try { await Promise.all([saved, removed]); } catch (e) {
+        // Round 24 B16: resync the UI with the stored week list —
+        // a failed delete used to hide the row until reload.
+        console.warn('Delete week failed:', e);
+        if (getCurrentDataset().id === currentDataset.id) setAllTrades([...trades, ...getExtraWeeks()]);
+        alert('Could not delete the week. Please check it and try again.');
+      }
     }
-  }, []);
+  }, [currentDataset.id]);
 
   /* ── Week-cell context menu (right-click → insert row above/below) ── */
   const handleWeekContextMenu = useCallback((e, weekId) => {
@@ -3480,12 +3582,15 @@ export default function WeeklyJournal() {
   const initialIndex = useMemo(() => {
     if (!targetWeekId) return 0;
     if (allYears) {
-      const idx = (filteredStack ?? []).findIndex((w) => w.weekId === targetWeekId);
+      const stack = filteredStack ?? [];
+      const idx = targetDatasetId
+        ? stack.findIndex((w) => w.datasetId === targetDatasetId && w.weekId === targetWeekId)
+        : stack.findIndex((w) => w.weekId === targetWeekId);
       return idx >= 0 ? idx : 0;
     }
     const idx = filtered.findIndex((t) => t.id === targetWeekId);
     return idx >= 0 ? idx : 0;
-  }, [filtered, filteredStack, allYears, targetWeekId]);
+  }, [filtered, filteredStack, allYears, targetWeekId, targetDatasetId]);
 
   // Scroll round A: publish the visible/restored weeks as the
   // thumb priority hint — preload, the load queue and backfill
@@ -3598,7 +3703,7 @@ export default function WeeklyJournal() {
 
               {/* Inline search bar — matte black with bold white text, like the header buttons */}
               <SearchBox ref={searchBoxRef} committed={search} onCommit={setSearch} disabled={!!activeGroup} draftRef={searchDraftRef} />
-              {search && !eventMode && !activeGroup && (
+              {search && parsedQuery && !eventMode && !activeGroup && (
                 <span aria-live="polite" data-testid="search-matched-count" className="text-[11px] font-label-sm text-on-surface-variant shrink-0 whitespace-nowrap">
                   {matchedDayCount} matched
                 </span>

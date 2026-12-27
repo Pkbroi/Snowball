@@ -29,12 +29,12 @@ test('tag autocomplete: tag= option, narrowing, pick, fresh phrase', async ({ pa
   await page.keyboard.type('e');
   await expect(page.getByTestId('ac-item-trap')).toHaveCount(0);
   await page.getByTestId('ac-item-trend').click();
-  await expect(input).toHaveValue('trend ');
+  await expect(input).toHaveValue('tag=trend '); // round 24 B13: bare pick searches by tag
   // Fresh phrase after the space.
   await page.keyboard.type('g');
   await expect(page.getByTestId('ac-item-gapup')).toBeVisible();
   await page.keyboard.press('Enter');
-  await expect(input).toHaveValue('trend gapup ');
+  await expect(input).toHaveValue('tag=trend tag=gapup ');
   // tag= path.
   await input.fill('');
   await page.keyboard.type('t');
@@ -42,6 +42,8 @@ test('tag autocomplete: tag= option, narrowing, pick, fresh phrase', async ({ pa
   await expect(input).toHaveValue('tag=');
   await page.keyboard.type('lo');
   await expect(page.getByTestId('ac-item-loss')).toBeVisible();
+  // Round 24 B13: Tab leaves the field instead of picking.
   await page.keyboard.press('Tab');
-  await expect(input).toHaveValue('tag=loss ');
+  await expect(input).toHaveValue('tag=lo');
+  await expect(input).not.toBeFocused();
 });

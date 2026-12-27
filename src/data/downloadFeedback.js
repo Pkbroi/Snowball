@@ -8,6 +8,17 @@
    In a plain browser (dev) there is no bridge: the 60s timer
    fallback keeps the round-15 behaviour. */
 
+// Round 25 C-L18: suggested download name is length-capped,
+// trailing dots/spaces trimmed, and always ends .png (PNG bytes
+// must not land under a .jpg name from a long event/week label).
+export function sanitizeDownloadName(name) {
+  let base = String(name ?? 'Snowball chart').replace(/\.png$/i, '');
+  base = base.replace(/[\\/:*?"<>|]+/g, '-').replace(/[.\s]+$/, '').trim() || 'Snowball chart';
+  if (base.length > 176) base = base.slice(0, 176).replace(/[.\s]+$/, '');
+  return `${base}.png`;
+}
+
+
 const FALLBACK_REVOKE_MS = 60000;
 const pending = []; // [{ filename, url, timer }]
 let bridgeWired = false;
@@ -28,7 +39,11 @@ function wireBridge() {
     // Match by filename; the user may rename in the Save As dialog,
     // so fall back to the oldest pending download (downloads are
     // effectively one-at-a-time from this UI).
-    const entry = pending.find((p) => p.filename === filename) || pending[0];
+    // Round 24 C-M8: the rename fallback only fires when exactly
+    // one download is pending — with several, guessing revoked
+    // the wrong blob URL.
+    const entry = pending.find((p) => p.filename === filename)
+      || (pending.length === 1 ? pending[0] : null);
     if (entry) revoke(entry);
   });
 }

@@ -2,14 +2,14 @@ import { useRef, useState, useCallback, useEffect, useMemo, useImperativeHandle,
 import { useLenis } from '../hooks/useLenis.js';
 import { useNavigate, useParams, useLocation } from 'react-router-dom';
 import { getTradeById, DAYS } from '../data/trades.js';
-import { getStoredThumb, getStoredImgAsync, reloadStoredImg, resolveMediumAsync, getImageMeta, formatBytes, preloadNeighbourImages, setStoredImg, fileToDataUrl, getNotes, setNotes, normalizeRichTextHtml, getTags, setTags, getTradeDate, setTradeDate, getAnnotations, setAnnotations, getRuleScores, setRuleScores, getParameters, setParameters, flushAllWeekDocs, flushWeekDoc, evictDetailImageUrls, getExtraWeeks, onWeekSaveStatus, isValidTradeDate, healMediumTier } from '../data/storage.js';
+import { getStoredThumb, getStoredImgAsync, reloadStoredImg, resolveMediumAsync, getImageMeta, formatBytes, preloadNeighbourImages, setStoredImg, fileToDataUrl, getNotes, setNotes, normalizeRichTextHtml, getTags, setTags, getTradeDate, setTradeDate, getAnnotations, setAnnotations, getRuleScores, setRuleScores, getParameters, setParameters, flushAllWeekDocs, flushWeekDoc, evictDetailImageUrls, getExtraWeeks, onWeekSaveStatus, isValidTradeDate, healMediumTier, getCurrentDataset } from '../data/storage.js';
 import { openMenuFromKeyboard, useMenuPattern } from '../components/useDialogTrap.js';
 import { scoreParamMap, scoreVerdict } from '../data/rules.js';
 import ErrorBoundary from '../components/ErrorBoundary.jsx';
 import { validateDecodableImage, sanitizeAnnotations, drainTruncationWarnings } from '../data/exportChart.js';
 import ChartLightbox from '../components/ChartLightbox.jsx';
 import ReadOnlyMarks from '../components/ReadOnlyMarks.jsx';
-import { sanitizeRichTextHtml, inlineBlobImages } from '../data/sanitizeHtml.js';
+import { sanitizeRichTextHtml, createBlobInlineQueue } from '../data/sanitizeHtml.js';
 
 // The Quill editor (~200KB) loads only when the notes section is needed
 // (perf step 8) — see the mount logic in TradeDetail below. TradeDetail
@@ -138,13 +138,18 @@ function TagEditInput({ tag, onCommit, onCancel }) {
 
 function ParamPointsInput({ param, onCommit }) {
   const [draft, setDraft] = useState(null);
+  const cancelledRef = useRef(false);
   return (
     <input
       type="number" min={1} max={99}
       value={draft ?? String(param.points)}
       onChange={(e) => setDraft(e.target.value)}
-      onBlur={() => { const d = draft; setDraft(null); if (d != null && String(d).trim() !== '') onCommit(param.id, d); }}
-      onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+      onBlur={() => { const d = draft; setDraft(null); if (!cancelledRef.current && d != null && String(d).trim() !== '') onCommit(param.id, d); cancelledRef.current = false; }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') e.currentTarget.blur();
+        // Round 25 B20: Escape cancels the points edit.
+        else if (e.key === 'Escape') { cancelledRef.current = true; setDraft(null); e.currentTarget.blur(); }
+      }}
       data-testid={`param-points-${param.id}`} aria-label={`Points for ${param.label}`}
       title="Points for this parameter"
       className="w-12 bg-black border border-[#262626] rounded-full px-2 py-1 text-[11px] font-bold text-white text-center focus:outline-none"
@@ -238,10 +243,12 @@ export default function TradeDetail() {
   const handleBack = () => {
     sessionStorage.setItem('sb_last_week_id', weekId);
     sessionStorage.setItem('sb_last_day', dayName);
+    sessionStorage.setItem('sb_last_dataset_id', getCurrentDataset().id);
     navigate(search ? `/?q=${encodeURIComponent(search)}` : '/', {
       state: {
         returnWeekId: weekId,
         returnDay: dayName,
+        returnDatasetId: getCurrentDataset().id,
         search,
       }
     });
@@ -289,6 +296,7 @@ export default function TradeDetail() {
   // week. Such a week steps within itself only: its place in the
   // journal order is unknown, so no cross-week jump is guessed.
   const dayList = useMemo(() => {
+    void dayName; // re-derive on day step (round 25 B20)
     const seen = new Set();
     const weeks = getExtraWeeks().filter((w) => {
       if (!w || w.id == null || seen.has(w.id)) return false;
@@ -298,7 +306,7 @@ export default function TradeDetail() {
     const list = weeks.flatMap((w) => DAYS.map((d) => ({ weekId: w.id, day: d })));
     if (weekId && !seen.has(weekId)) return DAYS.map((d) => ({ weekId, day: d }));
     return list;
-  }, [weekId]);
+  }, [weekId, dayName]); // round 25 B20: re-derive on day step
   const dayIndex = dayList.findIndex((p) => p.weekId === weekId && p.day === dayName);
   const prevDay = dayIndex > 0 ? dayList[dayIndex - 1] : null;
   const nextDay = dayIndex >= 0 && dayIndex < dayList.length - 1 ? dayList[dayIndex + 1] : null;
@@ -310,6 +318,7 @@ export default function TradeDetail() {
     if (!day) return;
     sessionStorage.setItem('sb_last_week_id', t.id);
     sessionStorage.setItem('sb_last_day', target.day);
+    sessionStorage.setItem('sb_last_dataset_id', getCurrentDataset().id);
     navigate(`/trade/${t.id}`, {
       state: { weekId: t.id, weekStart: t.weekStart, weekEnd: t.weekEnd, remarks: t.remarks, search, day },
     });
@@ -322,7 +331,7 @@ export default function TradeDetail() {
       if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const t = e.target;
-      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.tagName === 'BUTTON' || t.isContentEditable)) return;
       if (document.querySelector('[data-testid="chart-lightbox"]')) return;
       e.preventDefault();
       goToDay(e.key === 'ArrowLeft' ? prevDay : nextDay);
@@ -410,6 +419,8 @@ export default function TradeDetail() {
   }, [weekId, dayName]);
   const persistAnnotations = useCallback(async (next) => {
     const clean = sanitizeAnnotations(next, (m) => alert(m));
+    const queued = drainTruncationWarnings();
+    if (queued.length) alert(queued.join('\n'));
     setAnnotationsState(clean);
     // Awaited: a mark placed then a reload in the same instant used to
     // lose the mark. This fires once per gesture (place / drag end /
@@ -777,11 +788,20 @@ export default function TradeDetail() {
      The notes section has two faces that never mix: the notes editor,
      and the parameter set that values the day. The Notes/Evaluation
      switch in the header flips between them. */
-  const [notesView, setNotesView] = useState('notes');
+  // Round 25 B17: Notes/Evaluation flip persists like the journal
+  // toggle (session), instead of resetting on every cell visit.
+  const [notesView, setNotesView] = useState(() =>
+    sessionStorage.getItem('sb_detail_notes_view') === 'evaluation' ? 'evaluation' : 'notes');
+  useEffect(() => { sessionStorage.setItem('sb_detail_notes_view', notesView); }, [notesView]);
   const [evalParams, setEvalParams] = useState(() => getParameters());
   const addParameter = useCallback(async (name, points) => {
     const trimmed = (name || '').trim();
     if (!trimmed) return;
+    // Round 25 B20: duplicate parameter names are refused.
+    if (evalParams.some((p) => p.label.toLowerCase() === trimmed.toLowerCase())) {
+      alert(`A parameter named "${trimmed}" already exists.`);
+      return;
+    }
     const param = {
       id: `param-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       short: trimmed.slice(0, 12),
@@ -793,7 +813,7 @@ export default function TradeDetail() {
     let next;
     setEvalParams((prev) => { next = [...prev, param]; return next; });
     await setParameters(next);
-  }, []);
+  }, [evalParams]);
   const deleteParameter = useCallback(async (paramId) => {
     let next;
     setEvalParams((prev) => { next = prev.filter((p) => p.id !== paramId); return next; });
@@ -862,12 +882,16 @@ export default function TradeDetail() {
   const saveEditParameter = useCallback(async (name, points) => {
     const trimmed = (name || '').trim();
     if (!trimmed || !editingParamId) return;
+    if (evalParams.some((p) => p.id !== editingParamId && p.label.toLowerCase() === trimmed.toLowerCase())) {
+      alert(`A parameter named "${trimmed}" already exists.`);
+      return;
+    }
     const pts = Math.max(1, Math.min(99, Number(points) || 1));
     let next;
     setEvalParams((prev) => { next = prev.map((p) => (p.id === editingParamId ? { ...p, label: trimmed, short: trimmed.slice(0, 12), points: pts } : p)); return next; });
     await setParameters(next);
     setEditingParamId(null);
-  }, [editingParamId]);
+  }, [editingParamId, evalParams]);
   const cancelEditParameter = useCallback(() => setEditingParamId(null), []);
 
   // Lazy editor mount (perf step 8): the notes section starts as a
@@ -907,7 +931,7 @@ export default function TradeDetail() {
   // changed, compared after entity/whitespace normalisation — so a
   // format-only edit (bolding a word) still saves, while the mount
   // echo does not, and the "Saved ✓" flash only fires on a real save.
-  const blobInlineRef = useRef({ converting: false, latest: null });
+  const [blobInlineQueue] = useState(createBlobInlineQueue);
   // B-M7: cache the stored value's normalised form — normalising
   // BOTH sides per keystroke is string work over megabytes when
   // notes embed data-URL images. The stored side only changes when
@@ -923,7 +947,9 @@ export default function TradeDetail() {
         if (norm !== cache.norm) {
           setNotes(weekId, dayName, html);
           cache.raw = html; cache.norm = norm;
-          triggerSaveIndicator();
+          // B9: a conversion landing after a day step saved the
+          // old day — don't flash "Saved" over the new one.
+          if (dayKeyRef.current === `${weekId}|${dayName}`) triggerSaveIndicator();
         }
       }
       // Placeholder/drop-fallback path re-reads stored notes.
@@ -931,35 +957,20 @@ export default function TradeDetail() {
     };
     // A-M15: a live blob: embed (picture copied from inside the
     // app) is inlined to a data: URL before storage — stored
-    // blob: URLs die on reload. Conversion is async; keep only
-    // the latest value so typing during it is never overwritten,
-    // and drop the result if the day changed meanwhile.
+    // blob: URLs die on reload. Round 22 B9: conversion goes
+    // through the shared per-key queue and saves to THIS day
+    // (weekId/dayName captured here) even if the user steps to
+    // another day mid-conversion — the old code dropped the
+    // edit entirely in that window. A later non-blob edit
+    // cancels the pending conversion so it cannot overwrite it.
+    const dayKey = `${weekId}|${dayName}`;
     if (/blob:/i.test(val)) {
-      const state = blobInlineRef.current;
-      state.latest = val;
-      if (state.converting) return;
-      state.converting = true;
-      const startDayKey = dayKeyRef.current;
-      (async () => {
-        try {
-          let current = state.latest;
-          for (;;) {
-            const inlined = await inlineBlobImages(current);
-            if (state.latest === current) {
-              if (dayKeyRef.current === startDayKey) save(inlined);
-              break;
-            }
-            current = state.latest; // typed more during conversion
-          }
-        } finally {
-          state.converting = false;
-          state.latest = null;
-        }
-      })();
+      blobInlineQueue.push(dayKey, val, (inlined) => save(inlined));
       return;
     }
+    blobInlineQueue.cancel(dayKey);
     save(val);
-  }, [weekId, dayName, triggerSaveIndicator]);
+  }, [weekId, dayName, triggerSaveIndicator, blobInlineQueue]);
 
   /* ── Trade Date ── */
   const handleDateChange = (e) => {
@@ -1497,7 +1508,11 @@ export default function TradeDetail() {
                   </button>
                   <button
                     role="menuitem"
-                    onClick={() => { deleteParameter(ctxMenu.paramId); closeParamMenuAndReturn(); }}
+                    onClick={() => {
+                      const param = evalParams.find((p) => p.id === ctxMenu.paramId);
+                      if (!window.confirm(`Delete parameter "${param?.label ?? ''}"? Its scores on every day will no longer count.`)) return;
+                      deleteParameter(ctxMenu.paramId); closeParamMenuAndReturn();
+                    }}
                     data-testid="param-ctx-delete"
                     className="text-[12px] font-bold text-white rounded-full px-3 py-1.5 border border-[#262626] hover:bg-[#2f2f2f] text-left"
                   >

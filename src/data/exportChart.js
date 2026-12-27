@@ -1,4 +1,6 @@
-import { MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS, isImageSizeAllowed } from './backupParse.js';
+import { MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS, isImageSizeAllowed, MAX_ANNOTATIONS, MAX_COMMENT_TEXT } from './backupParse.js';
+
+export { MAX_ANNOTATIONS, MAX_COMMENT_TEXT };
 
 // Full-quality chart export: the stored original image plus the annotation
 // marks, composited on a canvas at the image's NATIVE size and saved as a
@@ -76,10 +78,33 @@ const sanitizeCache = new WeakMap();
 export const MAX_PENCIL_POINTS = 20000;
 const warnedTruncationIds = new Set();
 const queuedTruncationWarnings = [];
+// Round 24 C-M6: the warned set is bounded (oldest evicted) and
+// keys carry the truncated size/content, so the same mark id on
+// another chart truncating differently still warns, and a long
+// session cannot grow the set without limit.
+const rememberTruncationWarning = (key) => {
+  if (warnedTruncationIds.size >= 512) {
+    warnedTruncationIds.delete(warnedTruncationIds.values().next().value);
+  }
+  warnedTruncationIds.add(key);
+};
 export const drainTruncationWarnings = () => queuedTruncationWarnings.splice(0);
 
 export function sanitizeAnnotations(input, onTruncate = null) {
   if (!Array.isArray(input)) return [];
+  // Round 22 C-M5: cap mark count (comment text capped per mark
+  // below). Warn once per (first mark, count) per session — the
+  // same crafted list re-sanitised per preview frame must not
+  // alert per frame, and the capped output re-sanitises clean.
+  if (input.length > MAX_ANNOTATIONS) {
+    const warnKey = `count:${input[0]?.id ?? ''}:${input.length}`;
+    if (!warnedTruncationIds.has(warnKey)) {
+      rememberTruncationWarning(warnKey);
+      const msg = `This chart had ${input.length.toLocaleString()} marks, over the ${MAX_ANNOTATIONS.toLocaleString()}-mark limit, so only the first ${MAX_ANNOTATIONS.toLocaleString()} were kept. The rest could not be kept.`;
+      if (onTruncate) onTruncate(msg); else queuedTruncationWarnings.push(msg);
+    }
+    input = input.slice(0, MAX_ANNOTATIONS);
+  }
   const seen = new Set();
   const out = [];
   input.forEach((raw, index) => {
@@ -119,8 +144,9 @@ export function sanitizeAnnotations(input, onTruncate = null) {
     } else if (raw.type === 'pencil') {
       const valid = (Array.isArray(raw.points) ? raw.points : [])
         .filter((pt) => Array.isArray(pt) && Number.isFinite(pt[0]) && Number.isFinite(pt[1]));
-      if (valid.length > MAX_PENCIL_POINTS && !warnedTruncationIds.has(id)) {
-        warnedTruncationIds.add(id);
+      const pencilWarnKey = `pencil:${id}:${valid.length}:${valid[0]?.[0]},${valid[0]?.[1]}:${valid[valid.length - 1]?.[0]},${valid[valid.length - 1]?.[1]}`;
+      if (valid.length > MAX_PENCIL_POINTS && !warnedTruncationIds.has(pencilWarnKey)) {
+        rememberTruncationWarning(pencilWarnKey);
         const msg = `A pencil mark had ${valid.length.toLocaleString()} points, over the ${MAX_PENCIL_POINTS.toLocaleString()}-point limit, so it was shortened to the first ${MAX_PENCIL_POINTS.toLocaleString()} points. The rest of that stroke could not be kept.`;
         if (onTruncate) onTruncate(msg); else queuedTruncationWarnings.push(msg);
       }
@@ -133,7 +159,18 @@ export function sanitizeAnnotations(input, onTruncate = null) {
       const x = clampPct(raw.x);
       const y = clampPct(raw.y);
       if (x == null || y == null) { if (cacheable) sanitizeCache.set(raw, null); return; }
-      const ann = { id, type: 'comment', x, y, text: typeof raw.text === 'string' ? raw.text : '' };
+      // Round 22 C-M5: comment text cap, warned once per mark.
+      let text = typeof raw.text === 'string' ? raw.text : '';
+      if (text.length > MAX_COMMENT_TEXT) {
+        const warnKey = `comment:${id}:${text.length}:${text.slice(0, 32)}`;
+        if (!warnedTruncationIds.has(warnKey)) {
+          rememberTruncationWarning(warnKey);
+          const msg = `A comment mark had ${text.length.toLocaleString()} characters, over the ${MAX_COMMENT_TEXT.toLocaleString()}-character limit, so it was shortened to fit. The rest of that text could not be kept.`;
+          if (onTruncate) onTruncate(msg); else queuedTruncationWarnings.push(msg);
+        }
+        text = text.slice(0, MAX_COMMENT_TEXT);
+      }
+      const ann = { id, type: 'comment', x, y, text };
       const w = clampBox(raw.w, 40, 4000);
       const h = clampBox(raw.h, 24, 4000);
       if (w != null) ann.w = w;

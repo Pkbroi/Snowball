@@ -132,7 +132,9 @@ describe('backup shape validation (M9)', () => {
   it('rejects wrong-type event grid / extra_weeks / week doc fields', () => {
     bad([['sb_ev_e1', { cols: 'nope', rows: [] }]], /malformed/);
     bad([['sb_ev_e1', { cols: [{ id: 'c1' }, { id: 'c1' }], rows: [{ id: 'r1', cells: {} }] }]], /duplicate column/);
-    bad([['sb_ev_e1', { cols: [{ id: 'c1' }], rows: [{ id: 'r1', cells: { c1: { t: 'video' } } }] }]], /unknown type/);
+    // Round 22 A-M5: unknown/future cell types are accepted and
+    // preserved; a cell with no type at all still rejects.
+    bad([['sb_ev_e1', { cols: [{ id: 'c1' }], rows: [{ id: 'r1', cells: { c1: { payload: 1 } } }] }]], /no type/);
     bad([[`${P}extra_weeks`, 'not-a-list']], /extra weeks is not a list/);
     bad([[`${P}extra_weeks`, [{ id: 'w1' }, { id: 'w1' }]]], /duplicate ids/);
     bad([[`${P}wk_w1`, { days: { Monday: { tags: 'gapup' } } }]], /tags is not a list/);

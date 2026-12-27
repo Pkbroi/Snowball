@@ -2925,3 +2925,383 @@ event-replica-{wide,narrow,detail}.png in your_files.
 Deferred: Evaluation/date capsule on event detail (not in
 spec); search still highlights text cells only (headings/detail
 notes not searched).
+
+## Round 22 — data safety (2026-12-27, scan snowball-scan-2026-12-27)
+Step log (UTC): 16:08 scan partitions A/B/C read + code inspection;
+16:08–16:10 fixes (storage/backupParse/exportChart/sanitizeHtml/
+EventGrid/TradeDetail/ChartLightbox) + unit tests; 16:11 vitest
+full; 16:12 build + verify-dist + lint; 16:12–16:14 Playwright
+round-22 spec (2 selector/assertion fixes in the spec itself);
+16:14–16:15 targeted regression Playwright; 16:15 ledger.
+Fixed:
+- A-H1 (HIGH): batched thumb reads capture staleness guards in
+  the pump BEFORE getMany (journal loadThumb keyed to enqueue
+  dataset; cross-year getStoredThumbFor epoch/generation/dsGen),
+  so switch/delete/replace during the batch cannot cache the
+  wrong/resurrected thumb. Unit: gated getMany + switch/delete.
+- A-M1/B5: delete-picture rollback restores when the cell is
+  absent OR still the stripped detail placeholder (merging
+  detail edited meanwhile); a replaced picture is left alone.
+  Stripped placeholder keeps detail + unknown fields, drops marks.
+- A-M3/B4 + A-M4: detail edit preserves legacy text / unknown
+  cell type and content; persistCellAnnotations, replacePicture,
+  editText (incl. text-clear) and delete-picture spread the
+  current cell — unknown/future fields and detail survive every
+  handler; only the named change (ann/empty/v) is applied.
+- A-M5: backup import accepts unknown/future event cell types
+  byte-faithful (render-empty); typeless cells and known-type
+  wrong-shape fields still reject pre-wipe. Round-15 test updated.
+- B6: event-detail notes use the journal blob:-inline + sanitize
+  pipeline (shared per-cell queue in sanitizeHtml.js, mount-echo
+  suppression, image-file drop inserts validated data: URL).
+- B9: journal notes blob conversion saves to the captured day
+  even after a day step mid-conversion (shared per-key queue;
+  latest wins per key; later non-blob edit cancels stale work).
+- A-L1: event tag rename onto an existing tag merges
+  (case-insensitive, journal-style); add dedupes case-insensitively;
+  stored duplicates merge on sanitize with a warning.
+- A-L2/A-L3: damaged detail/empty warn on load-sanitize
+  (coerce readable scalars, name anything dropped); export
+  normalises only those known-shape fields in the backup copy
+  with warnings (unknown types/fields byte-faithful, stored data
+  untouched, export never rejects), so a save-free export of own
+  data re-imports. Import stays strict for known types.
+- C-M5: mark-count cap 2,000 + comment-text cap 10,000 chars in
+  sanitizeAnnotations and at backup import (ann_ + event marks,
+  after checksum verification), always warning when cut;
+  comment textarea maxLength matches. Event annotation persist
+  now surfaces cap warnings immediately.
+Originals never re-encoded; export never rejects stored values.
+Files: src/data/storage.js, src/data/backupParse.js,
+src/data/exportChart.js, src/data/sanitizeHtml.js,
+src/pages/EventGrid.jsx, src/pages/TradeDetail.jsx,
+src/components/ChartLightbox.jsx, new
+src/data/storage-round22.test.js (10), new
+tests/stability-round-22.spec.js (3), storage-round15.test.js
+unknown-type expectation updated.
+Verified: vitest 362/362 (31 files), build + verify-dist pass,
+lint 0 errors / 23 warnings (baseline), Playwright round-22
+3/3, event-replica + event-grid-edit + event-lock-lightbox +
+backup-roundtrip 9/9.
+Deferred by name (rounds 23–25 per scan plan, unchanged):
+B1 marks contain math, A-M2/B2 event medium tier, B3 column-role
+guard, B7 detail round-trip, B8/B10/B11/B12 event keyboard/
+heading/window items, C-M1..M4 lightbox, C-M6 pencil-cap timing/
+warning drain, C-M7 GPU flag, C-M8 download path, A-M6 pre-decode
+inflight leak, A-M7 displayable-export decode, remaining LOWs.
+Not pushed, no exe (per instruction).
+
+## Round 23 — events replica correctness (2026-12-27, scan snowball-scan-2026-12-27)
+Step log (UTC): 16:16 scan B + code inspection; 16:16–16:19 fixes
+(storage/backupParse/EventGrid/eventWindow/kbNav/index.css) + unit
+tests; 16:19–16:21 Playwright round-23 spec + screenshots; 16:20
+vitest full; 16:21 build + verify-dist + lint; 16:21–16:26 targeted
+regression Playwright (2 stale add-left expectations updated to
+B10 behaviour, rerun green); 16:26 ledger.
+Fixed:
+- B1: event-detail marks overlay uses object-contain letterbox
+  math (containRect in eventWindow.js, shared with grid cells);
+  natural size keyed by cell+URL and detail keyed by cell, so a
+  stale size never places the next chart's marks. Frame measured
+  via ResizeObserver.
+- A-M2/B2 + user high-res: event detail inline chart is a 1600px
+  medium tier (sb_ev_<id>__med_<row>_<col>, derived: backup
+  excludes it, promotes it over thumb when original missing,
+  import/orphan-sweep id parsing updated; original untouched,
+  <=1600px original served exact, thumb shows until medium lands
+  and is the fallback; corrupt medium heals once; replace/delete
+  drop the tier). Verified naturalWidth 1600 for a 2400px chart.
+- User detail layout: Back/title/prev-next moved into the panel
+  header row above the chart (no second top row pushing content
+  down); detail drops the grid's 1481px min-width so chart+notes
+  centre on screen wide and narrow. Screenshots:
+  your_files/event-detail-fixed-wide.png,
+  your_files/event-detail-fixed-narrow.png (marks line+arrow on
+  the letterboxed picture).
+- B3: column-delete guard (columnDeleteBlock) — first/last fixed
+  at any size incl. legacy <=2-col, last-middle delete blocked
+  while a remaining cell carries detail; detail-bearing cells
+  open detail even in a notes column, plain notes pictures still
+  fullscreen (legacy display preserved).
+- B7: detail open saves grid scroll (ref + session
+  sb_event_detail_<eventId>, validated on load — reload returns
+  to the detail), Back restores scroll and returns focus to the
+  cell (keep segment mounts it outside the window); focus moves
+  to Back on open.
+- B8: tag draft/editing reset per cell (detail keyed by cell);
+  Escape cancels tag edit via editingTagRef guard so unmount-blur
+  cannot commit it.
+- B10: heading row windowed with the columns (spacers, one Tab
+  stop), heading right-click is a column menu (no Delete row),
+  add-column impossible sides disabled with reasons (labels no
+  longer insert opposite), delete-column tooltip states the
+  actual block, 500 col/row caps give feedback (menu disabled +
+  title, addRow/addColumn alert).
+- B11: picture cells + detail frame show the journal skeleton
+  until the image lands; grid imgs eager with visible/overscan
+  fetchPriority split; dragover setState only on target change;
+  Alt+Arrow resize saves debounced (scheduleEventGridSave).
+- B12: kbNav Left/Right scrolls horizontally + retries across
+  the event column window (wrap only at the true edge, scrolling
+  to the opposite edge first); focusCell inline-nearest +
+  scroll-margin clears sticky heading rows.
+Files: src/data/storage.js, src/data/backupParse.js,
+src/pages/EventGrid.jsx, src/pages/eventWindow.js,
+src/utils/kbNav.js, src/index.css, new
+src/data/storage-round23.test.js (11), new
+tests/stability-round-23.spec.js (3), event-replica +
+event-lock-lightbox add-left expectations updated (B10).
+Verified: vitest 373/373 (32 files), build + verify-dist pass,
+lint 0 errors / 23 warnings (baseline), Playwright round-23 3/3,
+event-replica + event-grid-edit + event-lock-lightbox +
+stability-round-22 11/11 (9 first pass + 2 updated-spec reruns).
+Deferred by name: browser-history Back for event detail (session
+restore only, no URL/history entry); B9 remainder (detail
+arrow-key stepping, zoom scaling detail width); heading-keystroke
+grid re-render (windowed headings only); rounds 24–25 items
+unchanged (C-M1..M4, C-M6, C-M7, C-M8, A-M6, A-M7, remaining LOWs).
+Not pushed, no exe (per instruction).
+
+## Round 24 — lightbox/shell/perf (2026-12-27, scan snowball-scan-2026-12-27)
+Step log (UTC): 16:27 scan C + A-M6/M7 + B13-B16 read + code
+inspection; 16:28-16:29 fixes (ChartLightbox/exportChart/EventGrid/
+TradeDetail/main/main-helpers/preload/downloadFeedback/storage/
+backupParse/WeeklyJournal/main.jsx/index.html) + unit tests;
+16:30 vitest full; 16:30 build + verify-dist + lint (3 new
+exhaustive-deps warnings fixed, back to 23 baseline);
+16:31-16:38 Playwright round-24 + autocomplete + targeted
+regression (capture-retarget bug found by the new spec and fixed:
+pointer capture only on the pan surface, backdrop close checks
+the pre-capture press target); 16:39-16:41 reruns + rebuild +
+ledger.
+Fixed:
+- C-M1: comment resize uses raw screen-px delta + displayed
+  (zoomed) picture bounds — stored w/h are screen px
+  (counter-scaled render), so the dragged edge now follows the
+  cursor at any zoom (was lagging by 1/zoom).
+- C-M2: arrows counter-scaled (26px wrapper x --lb-inv, svg
+  fills); line selected endpoint squares counter-scaled (10px).
+- C-M3: pan pointer capture on the pan surface only + buttons
+  check on pan/mark-drag/resize/trend-end/pencil move — a missed
+  pointer-up no longer turns hover into pan/drag/draw.
+- C-M4: backdrop close timer cleared on unmount (cannot close a
+  reopened lightbox); clear-all arm timer stored, cancelled on
+  disarm/unmount (re-arm inside 3s not cut short, no setState
+  after unmount).
+- C-M6: pencil stops at 20,000 points while drawing; queued
+  truncation warnings drain in context (lightbox mount, event +
+  detail persist); warned set bounded (512, oldest evicted) with
+  content-scoped keys (same id truncating differently re-warns).
+- C-M7: GPU-off flag expires after 30 days (JSON disabledAt;
+  legacy plain-text flag ages by mtime) and is removed for a GPU
+  retry; renderer/GPU crash counters separated (renderer loop no
+  longer arms GPU-off); clean-run clear defers while a crash
+  dialog is open.
+- C-M8: will-download restricted to app blob downloads
+  (.json/.png), others cancelled; saved path disclosed only for
+  snowball-backup-*.json (main + preload defence in depth);
+  downloadFeedback rename-fallback revoke only when exactly one
+  download is pending.
+- A-M6: clearPredecodeThumbs releases queued jobs' inflight keys
+  (active decodes keep theirs) — switch away/back no longer
+  loses pre-decode for a queueful of hint thumbs.
+- A-M7: displayable-export fallback scans up to 1MB of header
+  for dimensions before the <img> decode (JPEG SOF behind EXIF /
+  AVIF ispe; AVIF ispe scan widened to 1MB) and refuses oversize
+  from the header; img stall bound 10s -> 3s per damaged chart.
+- Cheap LOWs: Inter 900 imported (latin + latin-ext; matte/glass
+  900 is now real, not faux-bold); empty stylesheet link removed
+  from index.html; B13 search count hidden for term-less queries
+  (tag=, +), bare-token tag pick inserts tag=<name> (bare inside
+  tag=(...)), Tab leaves the field instead of picking, clear
+  button disabled in a group; B14 cross-year cells retry a
+  failed thumb twice with backoff and heal a broken tier on img
+  error (healGroupThumbTier; sameCrossCell compares hasChart);
+  B15 return target carries dataset id (session + router state)
+  so All-years initial index/highlight cannot land on a repeated
+  week id in the wrong year; B16 add/insert/delete week failure
+  rolls the UI back to the stored week list (same-dataset
+  guarded) instead of diverging until reload.
+Originals untouched; look unchanged (arrow/comment sizes at fit
+identical; Inter 900 is the specified weight).
+Files: src/components/ChartLightbox.jsx, src/data/exportChart.js,
+src/data/storage.js, src/data/backupParse.js,
+src/data/downloadFeedback.js, src/pages/WeeklyJournal.jsx,
+src/pages/TradeDetail.jsx, src/pages/EventGrid.jsx, src/main.jsx,
+index.html, main.cjs, main-helpers.cjs, preload.cjs, new
+src/data/storage-round24.test.js (9), new
+tests/stability-round-24.spec.js (4), search-autocomplete.spec.js
+expectations updated to B13 behaviour.
+Verified: vitest 382/382 (33 files), build + verify-dist pass,
+lint 0 errors / 23 warnings (baseline), Playwright round-24 4/4,
+search-autocomplete 1/1, targeted regression batch 45/48
+(annotations/comment/download/search/all-years/groups/event-
+lock/font; the 2 annotation failures were the capture-retarget
+bug above, fixed and rerun green 2/2).
+Deferred by name: search-matching-cells ArrowDown focus failure
+(journal search spec, fails consistently before/after this round
+— kbNav untouched here; round-23 B12 era, for round 25);
+A-M7 residual (header truly unreadable + strict decode fails
+still expands via <img> before the size check, now bounded by
+the 3s stall cap; bytes preserved either way); B16 delete
+partial-failure (list save vs data delete can still half-apply;
+UI resyncs to the stored list and alerts); GPU retry is
+time-based only (no UI to clear the flag early); remaining
+round-25 LOWs unchanged.
+Not pushed, no exe (per instruction).
+## Round 25 — residue + final disposition (2026-12-27, scan snowball-scan-2026-12-27)
+Step log (UTC): 16:41 scan partitions A/B/C + BUG-REPORT rounds
+22-24 read; 16:41-16:42 search-matching-cells reproduced (1 fail:
+ArrowRight wrap, not ArrowDown — Wed->Tue wrap over mounted gaps);
+16:42-16:44 fixes (kbNav/EventGrid/WeeklyJournal/TradeDetail/
+ChartLightbox/downloadFeedback/main/main-helpers/useDialogTrap/
+verify-dist/package/playwright/index.css) + unit tests;
+16:44 Playwright search-matching-cells + round-25 spec;
+16:45 vitest full; 16:46 build + verify-dist + lint (2 new
+warnings fixed, gate tightened to exact 23); 16:46- targeted
+regression Playwright; ledger + final disposition below.
+Priority fix — search-matching-cells focus failure: round 23 B12
+horizontal-window logic treated mounted search gaps (data-kb-gap)
+as unmounted columns, scrolled nowhere, restored focus, and never
+wrapped to the next row. kbNav now only treats a column with
+nothing mounted at that row (no cell, no gap) as off-window;
+mounted gaps skip to the wrap. ArrowDown nearest-below verified
+in the same spec + unit test.
+Fixed:
+- B9 remainder: event-detail ArrowLeft/Right step charts (never
+  while typing/on controls/lightbox), Escape returns to grid,
+  focus lands on the new chart frame after a step, detail width
+  scales with zoom (920px x zoom, capped at panel width).
+- Heading keystroke re-render: HeadingInput local draft, commit
+  debounced 400ms / blur / unmount; keystrokes no longer setGrid
+  the whole mounted window.
+- B17: restored sb_date_filter shape-validated (bad value dropped);
+  stale sb_active_event cleared instead of written back; detail
+  Notes/Evaluation flip persisted (sb_detail_notes_view).
+- B18: restore outline clears immediately if Virtuoso recycles
+  the node (testid watch); Space in search / header-control clicks
+  no longer cancel scroll restore.
+- B20: detail arrow-step excludes buttons/selects; parameter
+  delete confirms (scores stop counting); duplicate parameter
+  names refused on add/edit; points Escape cancels; dayList
+  re-derives on day step.
+- B22: add/insert-week smooth scroll honours reduced motion;
+  settings/event-settings panels capped to viewport width.
+- C-L1: comment placement clamps by 180px box vs fit rect (was
+  flat 86%); arrows clamp to 2-98% (no half-off-picture).
+- C-L2: pencil sampling + trendline minimum zoom-aware;
+  getCoalescedEvents replayed for fast strokes.
+- C-L3: toolbar Delete/Clear hand focus to Select tool instead
+  of dropping to body; roving tab stop follows last-focused tool.
+- C-L4: roving-mark id computed once per render (was O(n^2) some).
+- C-L5: lightbox stage willChange only while zoomed.
+- C-L7: dead template assets deleted (hero.png, vite.svg,
+  favicon.svg, icons.svg; unreferenced). Full icon font + .b64
+  kept as subset-regeneration source.
+- C-L8: lint gate --max-warnings 29 -> 23 (exact baseline).
+- C-L9: engines node>=20 + packageManager pinned.
+- C-L10: verify-dist pins appId, asar-not-disabled, win targets,
+  icon on disk, CSP directive presence + no worker/connect *,
+  cookie-encryption + file-protocol fuse values.
+- C-L11: activate handler gets the single-instance guard.
+- C-L12: external-open refuses localhost/private/intranet hosts;
+  F11 + Ctrl+W blocked packaged.
+- C-L13: window-state tmp is per-pid; stale tmp swept at startup.
+- C-L14: dialog traps stack — only topmost handles Tab;
+  isVisible via checkVisibility where available.
+- C-L15: prefers-reduced-transparency + forced-colors CSS drops
+  glass blur/shadows, Highlight focus outline.
+- C-L17: Playwright workers capped at 2 local (was host CPU);
+  list + junit reporters alongside html.
+- C-L18: download suggested name length-capped (180), trailing
+  dots/spaces trimmed, .png forced (sanitizeDownloadName).
+Originals untouched; look unchanged at zoom 1 / fit.
+Files: src/utils/kbNav.js, src/pages/EventGrid.jsx,
+src/pages/WeeklyJournal.jsx, src/pages/TradeDetail.jsx,
+src/components/ChartLightbox.jsx, src/data/downloadFeedback.js,
+src/components/useDialogTrap.js, src/index.css, main.cjs,
+main-helpers.cjs, scripts/verify-dist.cjs, package.json,
+playwright.config.js, deleted 4 dead assets, new
+src/data/storage-round25.test.js (4), new
+tests/stability-round-25.spec.js (3).
+Also fixed (found by annotations regression): pointer capture
+retargeted the overlay click to the lightbox container, so
+empty-chart click-to-close never fired (round 24 capture era);
+container click now applies the overlay guards when the press
+started on the overlay.
+Verified: vitest 386/386 (34 files), build + verify-dist pass
+(new pins included), lint 0 errors / 23 warnings (exact gate),
+Playwright search-matching-cells 3/3 (was 1 consistent failure),
+round-25 3/3, targeted regression round-22/23/24 + event-replica
++ evaluation 13/14 then evaluation 3/3 after updating its
+param-delete step for the new B20 confirm, annotations 22/23
+then the empty-click test green after the capture fix.
+Not pushed, no exe (per instruction).
+### Final disposition — scan 2026-12-27 (61 new findings, rounds 22-25)
+41 fixed / 16 partial / 4 deferred-by-name. Never claim all fixed.
+Partial = named residual remains; deferred = not attempted, reason given.
+58 rows cover 61 findings (A-M1/B5, A-M2/B2, A-M3/B4 merged).
+Pre-2026-12-27 deferred ledgers (2025-12-25 scan, scroll A-D,
+loading B, events-replica Evaluation/date/search-scope) unchanged
+and still open as ledgered there; not re-counted here.
+
+| ID | Sev | Finding | Status | Round / residual |
+|---|---|---|---|---|
+| A-H1 | H | Batched thumb guards after read | Fixed | R22 |
+| A-M1/B5 | M | Delete-picture rollback with detail | Fixed | R22 |
+| A-M2/B2 | M | Event detail 480px thumb | Fixed | R23 1600px medium |
+| A-M3/B4 | M | Detail edit destroys legacy text | Fixed | R22 |
+| A-M4 | M | Handlers drop unknown cell fields | Fixed | R22 |
+| A-M5 | M | Import rejects unknown cell types | Fixed | R22 |
+| A-M6 | M | Pre-decode inflight leak | Fixed | R24 |
+| A-M7 | M | Displayable-export oversize/stall | Partial | R24 header scan + 3s cap; header-unreadable + strict-fail still expands via img before size check, bytes preserved |
+| A-L1 | L | Event tag rename duplicates | Fixed | R22 merge |
+| A-L2 | L | Non-object detail silently dropped | Fixed | R22 warn/coerce |
+| A-L3 | L | getEventGrid detail/empty normalise | Fixed | R22 export normalise + warn |
+| A-L4 | L | Headings editable while locked | Deferred | By design (lock = structural, content edits stay); change only on user word |
+| B1 | M | Event-detail marks letterbox | Fixed | R23 contain math |
+| B3 | M | Delete to <=2 cols strands detail | Fixed | R23 column guard |
+| B6 | M | Event notes blob:/sanitize bypass | Fixed | R22 shared pipeline |
+| B7 | M | Event detail scroll/focus/URL round-trip | Partial | R23 scroll/focus/session restore; no browser-history/URL entry |
+| B8 | L | Event tag draft/Escape divergence | Fixed | R22/R23 |
+| B9 | L | Event-detail keyboard/zoom gaps | Fixed | R23 role/Enter; R25 arrows/Escape/zoom width |
+| B10 | L | Heading row/menu semantics | Fixed | R23 windowed + R25 draft commit |
+| B11 | L | Event image placeholder/priority | Fixed | R23 |
+| B12 | M | kbNav Left/Right column window | Fixed | R23 + R25 gap-wrap correction |
+| B13 | L | Search count/autocomplete edges | Fixed | R24 |
+| B14 | L | Cross-year thumb heal/retry | Fixed | R24 |
+| B15 | L | All-years return wrong year | Fixed | R24 dataset-carrying target |
+| B16 | L | Week add/insert/delete divergence | Partial | R24 UI rollback; delete list-vs-data can still half-apply, UI resyncs + alerts |
+| B17 | L | Persistence session-only/unvalidated | Partial | R25 validation + stale-event clear + detail flip persist; session-only across restart remains (scope decision) |
+| B18 | L | Restore outline recycled cell | Fixed | R25 identity watch + cancel scope |
+| B19 | M | Journal blob notes day-step drop | Fixed | R22 per-day queue |
+| B20 | L | Detail keyboard/param residue | Partial | R25 all named items; dayList refreshes on step, not live while stationary |
+| B21 | L | Event resize drag whole-window render | Deferred | Transform/preview path risks geometry/windowing; memo cells + heading draft mitigate |
+| B22 | L | Reduced-motion smooth + panel overflow | Fixed | R25 |
+| B23 | L | Tab-stop residue | Deferred | Heading one-stop done R23; week labels/remarks/chips/params remain tabbable (a11y tradeoff, needs design call) |
+| C-M1 | M | Comment resize lags at zoom | Fixed | R24 |
+| C-M2 | M | Arrows not counter-scaled | Fixed | R24 |
+| C-M3 | M | Missed pointer-up hover-pan | Fixed | R24 capture + buttons checks |
+| C-M4 | M | Backdrop timer closes reopened | Fixed | R24 timer cleanup |
+| C-M5 | M | No mark/comment caps | Fixed | R22 caps + warnings |
+| C-M6 | M | Pencil cap timing/warning queue | Fixed | R24 |
+| C-M7 | M | GPU-off permanent | Partial | R24 30-day expiry + kind split; no UI to clear early |
+| C-M8 | M | Download unrestricted/path disclosure | Fixed | R24 allowlist + backup-only path |
+| C-L1 | L | Comment/arrow placement clamp | Fixed | R25 fit-rect clamp |
+| C-L2 | L | Pencil sampling zoom-blind | Fixed | R25 zoom-aware + coalesced |
+| C-L3 | L | Toolbar focus disable/roving | Fixed | R25 focus hand-off |
+| C-L4 | L | Per-render O(n^2) annotation work | Partial | R25 some() hoisted; keystroke map + label slice remain (bounded by R22 caps) |
+| C-L5 | L | willChange/blur/drop-shadow cost | Partial | R25 willChange zoom-only; blur + drop-shadow kept (look) |
+| C-L6 | L | Inter 900 faux-bold | Fixed | R24 real 900 imported |
+| C-L7 | L | Empty stylesheet + dead assets | Partial | R24 link removed; R25 4 dead assets deleted; full font/.b64 kept as subset source |
+| C-L8 | L | Lint gate slack/thin rules | Partial | R25 exact max-warnings; oxlint rule set still thin, exhaustive-deps partial |
+| C-L9 | L | Caret deps/no pins/dual target/version | Partial | R25 engines/packageManager; ranges kept (lockfile pins), both targets shipped, version bump is a release call |
+| C-L10 | L | verify-dist shallow pins | Fixed | R25 identity/CSP/fuse pins |
+| C-L11 | L | Single-instance activate/dev origin | Partial | R25 activate guard; dev localhost identity check deferred (dev only) |
+| C-L12 | L | External-open hosts/F11/Ctrl+W | Fixed | R25 private-host refusal + shortcut block |
+| C-L13 | L | Window-state sync fs/tmp | Partial | R25 pid tmp + startup sweep; sync write on debounce/close remains |
+| C-L14 | L | Dialog nested trap/isVisible cost | Fixed | R25 trap stack + checkVisibility |
+| C-L15 | L | Glass !important/forced-colors/font | Partial | R25 forced-colors + reduced-transparency; glass overrides + font-display block kept (look/ligatures) |
+| C-L16 | L | Bundle first-load chunks | Deferred | EventGrid/lightbox lazy split risks event-mode flash for ~52KB local parse; Quill already lazy |
+| C-L17 | L | Test config workers/reporters/waits | Partial | R25 workers cap + list/junit; waitForTimeout surface + screenshot assertions remain |
+| C-L18 | L | Download naming/export approx | Partial | R25 name hygiene; export radius/font approx + Inter-load fallback remain |

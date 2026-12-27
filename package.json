@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "node scripts/decode-font.cjs && vite",
     "build": "vite build",
-    "lint": "oxlint --max-warnings=29",
+    "lint": "oxlint --max-warnings=23",
     "preview": "vite preview",
     "electron:dev": "concurrently -k \"cross-env BROWSER=none npm run dev\" \"wait-on http://localhost:5173 && electron .\"",
     "electron:build": "npm run build && node scripts/verify-dist.cjs && electron-builder",
@@ -98,5 +98,9 @@
     "vite": "^8.2.2",
     "vitest": "^4.1.11",
     "wait-on": "^9.1.0"
-  }
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "packageManager": "npm@10.9.4"
 }

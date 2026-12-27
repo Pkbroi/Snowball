@@ -10,6 +10,10 @@ import '@fontsource/inter/latin-600.css';
 import '@fontsource/inter/latin-ext-600.css';
 import '@fontsource/inter/latin-700.css';
 import '@fontsource/inter/latin-ext-700.css';
+// Round 24 C-L6: matte/glass buttons specify font-weight 900 —
+// import the real weight instead of faux-bold synthesis.
+import '@fontsource/inter/latin-900.css';
+import '@fontsource/inter/latin-ext-900.css';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { HashRouter } from 'react-router-dom';
