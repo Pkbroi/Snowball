@@ -101,6 +101,45 @@ describe('round 17 useMenuPattern', () => {
     expect(document.activeElement).toBe(q('trigger'));
   });
 
+  it('outside press closes without swallowing the click; inside/trigger presses stay', async () => {
+    const q = await render();
+    const press = async (el, button = 0) => {
+      await act(async () => {
+        el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button }));
+      });
+    };
+    await act(async () => { q('trigger').click(); });
+    await nextFrame();
+    await press(q('item-b')); // inside the menu: stays
+    expect(q('menu')).not.toBeNull();
+    await press(q('rename')); // form field inside (groups rename): stays
+    expect(q('menu')).not.toBeNull();
+    await press(q('trigger')); // trigger press: its click toggles, so stay
+    expect(q('menu')).not.toBeNull();
+    await press(q('after')); // outside: closes…
+    expect(q('menu')).toBeNull();
+    // …and the outside control still gets its click (not hindered).
+    let afterClicks = 0;
+    q('after').addEventListener('click', () => { afterClicks += 1; });
+    await act(async () => { q('trigger').click(); });
+    await nextFrame();
+    await press(q('after'));
+    await act(async () => { q('after').click(); });
+    expect(q('menu')).toBeNull();
+    expect(afterClicks).toBe(1);
+    // Right-button press outside closes too (fresh context menu follows).
+    await act(async () => { q('trigger').click(); });
+    await nextFrame();
+    await press(q('after'), 2);
+    expect(q('menu')).toBeNull();
+    // Trigger click still toggles shut.
+    await act(async () => { q('trigger').click(); });
+    await nextFrame();
+    await press(q('trigger'));
+    await act(async () => { q('trigger').click(); });
+    expect(q('menu')).toBeNull();
+  });
+
   it('pick via closeAndReturn returns focus to the trigger', async () => {
     const q = await render();
     await act(async () => { q('trigger').click(); });

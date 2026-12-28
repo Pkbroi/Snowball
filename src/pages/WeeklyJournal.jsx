@@ -113,7 +113,25 @@ const SearchBox = forwardRef(function SearchBox({ committed, onCommit, disabled,
   const [acOpen, setAcOpen] = useState(false);
   const [acIndex, setAcIndex] = useState(0);
   const [acToken, setAcToken] = useState(null); // { start, end, items }
+  const acListRef = useRef(null);
   const acMenuRect = useAnchorRect(acOpen && !!acToken, inputRef);
+  // Outside press closes the suggestions at once (2026-12-28, same
+  // rule as every dropdown): the input's blur timeout alone left
+  // the list up for 120ms — and indefinitely when the press landed
+  // somewhere that never took focus. Presses in the input or on a
+  // suggestion are the pick/typing path and stay; the press itself
+  // is untouched, so the clicked control still works.
+  useEffect(() => {
+    if (!acOpen) return undefined;
+    const onPointerDown = (e) => {
+      if (inputRef.current?.contains(e.target)) return;
+      if (acListRef.current?.contains(e.target)) return;
+      setAcOpen(false);
+      setAcToken(null);
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => document.removeEventListener('pointerdown', onPointerDown, true);
+  }, [acOpen]);
 
   const setDraftBoth = useCallback((val) => {
     setDraft(val);
@@ -236,7 +254,7 @@ const SearchBox = forwardRef(function SearchBox({ committed, onCommit, disabled,
         </button>
       )}
       {acOpen && acToken && acMenuRect && createPortal(
-        <div id="search-autocomplete-listbox" role="listbox" aria-label="Tag suggestions" data-testid="search-autocomplete" style={{ position: 'fixed', left: acMenuRect.left, top: acMenuRect.bottom + 6, width: acMenuRect.width }} className="z-50 rounded-lg border border-[#262626] bg-black shadow-2xl py-1 overflow-hidden">
+        <div ref={acListRef} id="search-autocomplete-listbox" role="listbox" aria-label="Tag suggestions" data-testid="search-autocomplete" style={{ position: 'fixed', left: acMenuRect.left, top: acMenuRect.bottom + 6, width: acMenuRect.width }} className="z-50 rounded-lg border border-[#262626] bg-black shadow-2xl py-1 overflow-hidden">
           {acToken.items.map((item, i) => (
             <button
               key={item.name} id={`ac-option-${i}`} role="option" aria-selected={i === acIndex} tabIndex={-1}
@@ -2630,6 +2648,7 @@ function NewEventModal({ onClose, onCreated }) {
 function EventSettingsPanel({ event, onClose, onRenamed, onDeleted }) {
   // Round 17: trapped like Settings (was Tab-escapable, no Escape).
   const dialogRef = useDialogTrap();
+  const panelRef = useRef(null);
   const [name, setName] = useState(event.name);
   const [confirming, setConfirming] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -2642,8 +2661,27 @@ function EventSettingsPanel({ event, onClose, onRenamed, onDeleted }) {
     document.addEventListener('keydown', fn);
     return () => document.removeEventListener('keydown', fn);
   }, [onClose, confirming, saving]);
+  // Outside press closes, like the Settings panel's backdrop click
+  // and every dropdown (2026-12-28) — this panel has no backdrop,
+  // so it used to stay up until its × was clicked. Mirrors Escape:
+  // while the delete confirmation is showing, an outside press
+  // only steps back from the confirmation; while a rename is
+  // saving it does nothing. The settings button itself is exempt
+  // (its click toggles the panel), and the press is never blocked,
+  // so the clicked control still works.
+  useEffect(() => {
+    const onPointerDown = (e) => {
+      if (saving) return;
+      if (panelRef.current?.contains(e.target)) return;
+      if (e.target?.closest?.('[data-testid="settings-btn"]')) return;
+      if (confirming) setConfirming(false);
+      else onClose();
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => document.removeEventListener('pointerdown', onPointerDown, true);
+  }, [onClose, confirming, saving]);
   return (
-    <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="Event settings" data-testid="event-settings" className="fixed right-4 top-[60px] z-50 w-[320px] max-w-[calc(100vw-2rem)] rounded-lg border border-[#262626] bg-black shadow-2xl p-4 flex flex-col gap-3">
+    <div ref={(el) => { dialogRef.current = el; panelRef.current = el; }} role="dialog" aria-modal="true" aria-label="Event settings" data-testid="event-settings" className="fixed right-4 top-[60px] z-50 w-[320px] max-w-[calc(100vw-2rem)] rounded-lg border border-[#262626] bg-black shadow-2xl p-4 flex flex-col gap-3">
       <div className="flex justify-between items-center">
         <span className="font-bold text-white text-[14px]">Event settings</span>
         <button onClick={onClose} aria-label="Close settings" className="w-7 h-7 flex items-center justify-center rounded-full text-white/60 hover:text-white hover:bg-[#2f2f2f] transition-colors">
@@ -3598,28 +3636,15 @@ export default function WeeklyJournal() {
     setWeekCtxMenu({ weekId, x, y });
   }, []);
 
-  // Close the week context menu on an outside press, Escape, any scroll,
-  // or a right-click that is not on another Week cell (that one re-opens
-  // the menu at the new cell instead).
+  // Outside press / Escape close via useMenuPattern (a right-click
+  // on another Week cell closes on the press, then its contextmenu
+  // re-opens at the new cell). Scroll still closes here: the menu
+  // is fixed-positioned and would detach from its row.
   useEffect(() => {
     if (!weekCtxMenu) return;
-    const onPointerDown = (e) => {
-      if (weekCtxMenuRef.current?.contains(e.target)) return;
-      setWeekCtxMenu(null);
-    };
     const onScroll = () => setWeekCtxMenu(null);
-    const onContextMenu = (e) => {
-      if (e.target?.closest?.('[data-testid^="week-label-"]')) return;
-      setWeekCtxMenu(null);
-    };
-    window.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('scroll', onScroll, true);
-    window.addEventListener('contextmenu', onContextMenu);
-    return () => {
-      window.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('scroll', onScroll, true);
-      window.removeEventListener('contextmenu', onContextMenu);
-    };
+    return () => window.removeEventListener('scroll', onScroll, true);
   }, [weekCtxMenu]);
 
   /* ── Keyboard shortcuts ── */
@@ -4291,7 +4316,7 @@ export default function WeeklyJournal() {
                 +
               </button>
 
-              <button onClick={() => setShowSettings(true)} data-testid="settings-btn" aria-label="Settings" aria-haspopup="dialog" aria-expanded={showSettings} className="w-9 h-9 flex items-center justify-center rounded-full bg-black border border-black text-white hover:bg-[#1a1a1a] transition-colors" title="Settings">
+              <button onClick={() => setShowSettings((o) => !o)} data-testid="settings-btn" aria-label="Settings" aria-haspopup="dialog" aria-expanded={showSettings} className="w-9 h-9 flex items-center justify-center rounded-full bg-black border border-black text-white hover:bg-[#1a1a1a] transition-colors" title="Settings">
                 <span aria-hidden="true" className="material-symbols-outlined">settings</span>
               </button>
             </div>

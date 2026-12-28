@@ -92,8 +92,19 @@ export function openMenuFromKeyboard(e, open) {
    - closeAndReturn() is for item picks: focus returns to the
      trigger before any dialog the pick opens mounts, so that
      dialog's trap records the trigger as its opener.
-   Outside-click close stays with the caller (mouse users clicked
-   somewhere deliberate; yanking focus back would fight them). */
+   - a pointer press outside the menu AND its trigger closes it
+     (2026-12-28: the Index/Groups backdrops sit BELOW the z-30
+     header, so clicking anywhere in the header — another dropdown,
+     Year, Settings, zoom — left the list open until a pick; the
+     right-click menus each had their own copy of this or none).
+     The press is never prevented or stopped: the clicked control
+     still receives it (another dropdown opens, a drag/resize
+     starts, a cell selects), and focus is not yanked back —
+     mouse users clicked somewhere deliberate. Presses inside the
+     menu (items, rename/save fields, its scrollbar) and on the
+     trigger (whose click toggles) are ignored. Where a caller
+     keeps a backdrop (Index/Groups/event), a press on the grid
+     still lands on the backdrop and only closes, as before. */
 const MENU_ITEMS = '[role="menuitem"]:not([disabled]), [data-menu-item]:not([disabled])';
 const POPOVER_FOCUSABLE = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
 
@@ -177,9 +188,23 @@ export function useMenuPattern({ open, onClose, anchorRef, menuRef, trap = false
       next?.focus();
     };
     document.addEventListener('keydown', onKey, true);
+    // Outside press closes (see header comment). Capture phase so
+    // the close lands before the clicked control's own handlers —
+    // opening another menu then leaves only that one open — while
+    // leaving the event itself untouched for that control, for
+    // drag/resize starts, and for a right-click that opens a fresh
+    // context menu at the new spot (its contextmenu follows).
+    const onPointerDown = (e) => {
+      const t = e.target;
+      if (menuRef.current?.contains(t)) return;
+      if (anchorRef?.current?.contains(t)) return;
+      onCloseRef.current();
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
     return () => {
       cancelAnimationFrame(raf);
       document.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('pointerdown', onPointerDown, true);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, trap, initial]);

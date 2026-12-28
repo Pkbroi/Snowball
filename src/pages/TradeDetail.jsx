@@ -873,14 +873,6 @@ export default function TradeDetail() {
     const y = Math.max(0, Math.min(e.clientY - rect.top + face.scrollTop, face.scrollHeight - 120));
     setCtxMenu({ paramId, x, y });
   }, []);
-  useEffect(() => {
-    if (!ctxMenu) return;
-    const onDown = (e) => {
-      if (ctxMenuRef.current && !ctxMenuRef.current.contains(e.target)) setCtxMenu(null);
-    };
-    document.addEventListener('mousedown', onDown);
-    return () => document.removeEventListener('mousedown', onDown);
-  }, [ctxMenu]);
   const startEditParameter = (param) => {
     setCtxMenu(null);
     setEditingParamId(param.id);
@@ -1031,14 +1023,6 @@ export default function TradeDetail() {
     const y = e.clientY - rect.top + 4;
     setTagMenu({ tag, x, y, weekId, dayName });
   };
-  useEffect(() => {
-    if (!tagMenu) return;
-    const onDown = (e) => {
-      if (tagMenuRef.current && !tagMenuRef.current.contains(e.target)) setTagMenu(null);
-    };
-    document.addEventListener('mousedown', onDown);
-    return () => document.removeEventListener('mousedown', onDown);
-  }, [tagMenu]);
   const startEditTag = (tag) => {
     setTagMenu(null);
     editingTagRef.current = { tag, weekId, dayName };

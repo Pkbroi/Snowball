@@ -3374,3 +3374,52 @@ trust + view-state → 14:08 P2 startup/smoothness → 14:18 wrap-up →
 - Cross-year cells: no medium intent preload (medium is current-dataset).
 - Earlier deferred/partial ledgers unchanged except B17 (closed) and
   C-L16 bundle split (closed by lazy EventGrid).
+
+## Dropdown outside-click close (2026-12-28, head c99641c0)
+
+User report: clicking outside an open dropdown list should close it;
+lists stayed open until something was selected. Audit of every
+list/menu/popover:
+
+- **Broken:** Index + Groups header lists — their click backdrops are
+  z-20, under the z-30 header, so any header click (the other
+  dropdown, Year, Settings, zoom, search) never reached the backdrop
+  and the list stayed open (two lists could be open at once).
+  Event-settings panel had no backdrop at all and stayed until its ×.
+  Search autocomplete relied on a 120ms blur timeout (indefinite when
+  the press took no focus).
+- **Already correct, verified:** week/tag/parameter/event-cell context
+  menus (own outside handlers / backdrop), Settings + modal dialogs
+  (backdrop click), native Year select, remarks Quill header picker
+  (Quill closes it), lightbox mark delete × (empty-chart click).
+
+Fix, one consistent rule:
+- `useMenuPattern` now owns outside-press close for every menu using
+  it (Index, Groups, week/tag/parameter/event context menus): a
+  capture-phase `pointerdown` outside menu + trigger closes; inside
+  presses (items, rename/save fields, menu scrollbar) and trigger
+  presses (click toggles) are ignored. The press is never prevented
+  or stopped — the clicked control still works (another dropdown
+  opens, zoom zooms, drag/resize starts, right-click opens a fresh
+  context menu), focus is not yanked back, keyboard pattern
+  unchanged. Existing backdrops kept: a press on the grid still lands
+  on the backdrop and only closes, as before. The three duplicate
+  per-menu outside handlers (week/tag/parameter) were removed; week
+  scroll-close kept.
+- Search autocomplete: same outside-press close, immediate; input /
+  suggestion presses stay, pick unchanged.
+- Event settings: outside press closes (mirrors Escape — during the
+  delete confirmation it only steps back; while saving, nothing);
+  settings button now toggles the panel.
+
+Verification: vitest 423/423 (39 files; +1 outside-press unit test),
+build + verify-dist OK (25 assets), lint 0 errors / 23 warnings =
+baseline. New `tests/dropdown-outside-close.spec.js` 6/6 — each list:
+inside click stays, outside click closes, pick/selection works,
+outside control still acts, keyboard Escape/arrows intact, groups
+rename/save form, event-settings confirm step-back. Targeted
+existing specs green (header-menus, autocomplete, tag-edit,
+insert-row, settings, event-grid-edit, groups-preview); four
+seed/reload flakes in those batches passed on isolated rerun.
+Screenshot: dropdown-outside-close-index.png (your_files).
+Not pushed, no exe (parent ships).
