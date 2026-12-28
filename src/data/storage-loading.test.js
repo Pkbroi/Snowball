@@ -4,7 +4,7 @@ import {
   initStorage, loadThumbnails, loadThumb, cancelThumbLoad,
   hasThumbBlob, setThumbPriorityWeeks, setVisibleThumbWeeks,
   isVisibleThumbWeek, subscribeThumbsForWeek, flushThumbsNotify,
-  thumbPredecodeStats, getStoredThumbFor,
+  thumbPredecodeStats, getStoredThumbFor, hintCrossYearPredecode,
 } from './storage';
 
 // Loading option B (proposal snowball-loading-proposal.md):
@@ -122,5 +122,40 @@ describe('loading option B', () => {
     expect(stats.count).toBeGreaterThan(0);
     expect(stats.count).toBeLessThanOrEqual(120);
     expect(stats.bytes).toBeLessThanOrEqual(48 * 1024 * 1024);
+  });
+
+  it('Package 2: cross-year (All/Groups) thumbs pre-decode under the shared cap', async () => {
+    class FakeImage {
+      constructor() { this.naturalWidth = 480; this.naturalHeight = 270; }
+      set src(v) { this._src = v; }
+      get src() { return this._src; }
+      decode() { return Promise.resolve(); }
+    }
+    vi.stubGlobal('Image', FakeImage);
+    const blob = thumbBlob();
+    const other = 'sb_ds_nifty-50_2025__';
+    for (let w = 0; w < 6; w++) {
+      for (const d of ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday']) {
+        await set(`${other}thumb_week-c${w}_${d}`, blob);
+        await set(`${other}img_week-c${w}_${d}`, blob);
+      }
+    }
+    setVisibleThumbWeeks(['nifty-50_2025|week-c0', 'nifty-50_2025|week-c1']);
+    const urls = await Promise.all(
+      Array.from({ length: 6 }, (_, w) => getStoredThumbFor('nifty-50_2025', `week-c${w}`, 'Monday')),
+    );
+    expect(urls.every((u) => typeof u === 'string')).toBe(true);
+    hintCrossYearPredecode(
+      Array.from({ length: 6 }, (_, w) => ({ datasetId: 'nifty-50_2025', weekId: `week-c${w}`, dayName: 'Monday' })),
+    );
+    await settle(300);
+    const stats = thumbPredecodeStats();
+    expect(stats.crossYear).toBeGreaterThan(0);
+    expect(stats.count).toBeLessThanOrEqual(120);
+    expect(stats.bytes).toBeLessThanOrEqual(48 * 1024 * 1024);
+    // Switch/init clears cross-year decodes with the group cache.
+    await initStorage();
+    await settle(100);
+    expect(thumbPredecodeStats().crossYear).toBe(0);
   });
 });

@@ -84,9 +84,11 @@ test('persistence validation: bad date filter and stale event id are dropped', a
   await page.reload();
   await expect(page.locator('[data-testid^="week-row-"]').first()).toBeVisible({ timeout: 30000 });
   await page.waitForTimeout(500);
+  // Seeded in sessionStorage above (legacy location): migration +
+  // validation must drop them from BOTH stores.
   const stored = await page.evaluate(() => ({
-    filter: sessionStorage.getItem('sb_date_filter'),
-    event: sessionStorage.getItem('sb_active_event'),
+    filter: localStorage.getItem('sb_date_filter') ?? sessionStorage.getItem('sb_date_filter'),
+    event: localStorage.getItem('sb_active_event') ?? sessionStorage.getItem('sb_active_event'),
   }));
   expect(stored.filter).toBeNull();
   expect(stored.event).toBeNull();

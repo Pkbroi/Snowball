@@ -75,7 +75,8 @@ test.describe('Medium / full image URL eviction (perf 2)', () => {
 
     for (const { weekId, day } of visits) {
       await page.evaluate(({ weekId, day }) => {
-        sessionStorage.setItem('sb_last_day', day);
+        localStorage.setItem('sb_last_week_id', weekId);
+        localStorage.setItem('sb_last_day', day);
         location.hash = `#/trade/${weekId}`;
       }, { weekId, day });
       await expect(page.getByTestId('chart-image-container')).toBeVisible({ timeout: 15000 });

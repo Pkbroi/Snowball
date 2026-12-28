@@ -230,9 +230,11 @@ test.describe('Stability fixes (2026-12-10)', () => {
       await d.accept();
       resolve(m);
     }));
+    await page.getByTestId('backup-import-input').setInputFiles(backupPath);
+    await expect(page.getByTestId('backup-preview')).toBeVisible({ timeout: 15000 });
     await Promise.all([
       page.waitForLoadState('load'),
-      page.locator('input[accept=".json"]').setInputFiles(backupPath),
+      page.getByTestId('backup-preview-confirm').click(),
     ]);
     // The import succeeded but warned about the skipped empty picture.
     // Negative control: without the skip, the import throws "is empty"

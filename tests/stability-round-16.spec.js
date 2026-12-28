@@ -122,10 +122,10 @@ test.describe('Round 16 security', () => {
 
       // App zoom chord still reaches the renderer (Ctrl+=).
       await page.getByTestId('add-week-btn').focus(); // not a typing target, so app chords apply
-      const zoomBefore = await page.evaluate(() => sessionStorage.getItem('sb_zoom'));
+      const zoomBefore = await page.evaluate(() => localStorage.getItem('sb_zoom'));
       await page.keyboard.press('Control+=');
       await expect.poll(
-        () => page.evaluate(() => sessionStorage.getItem('sb_zoom')),
+        () => page.evaluate(() => localStorage.getItem('sb_zoom')),
         { timeout: 5000 },
       ).not.toBe(zoomBefore);
 

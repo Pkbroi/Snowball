@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseBackup } from './backupParse.js';
+import { parseBackup, summariseParsedBackup, sha256HexOf } from './backupParse.js';
 
 // parseBackup is the shared backup parser used by importDatabase on both
 // paths (image worker, and the main-thread fallback when there is no
@@ -201,5 +201,84 @@ describe('parseBackup', () => {
       ['sb_ds_bank-nifty_2026__wk_w1', { v: 1, days: {} }],
     ]);
     await expect(parseBackup(json, OPTS)).rejects.toThrow('dataset marker');
+  });
+});
+
+describe('backup summary (verify / import preview)', () => {
+  it('counts datasets, weeks, charts, events and groups from a whole-database backup', async () => {
+    const json = JSON.stringify([
+      ['sb_datasets', [CURRENT, { id: 'nifty-50_2025', index: 'Nifty 50', year: 2025 }]],
+      ['sb_current_dataset', CURRENT.id],
+      ['sb_groups', [{ id: 'grp-1', name: 'Gap ups', query: 'tag=gapup' }]],
+      ['sb_events', [{ id: 'ev-1', name: 'Budget', index: 'Nifty 50' }]],
+      ['sb_ev_ev-1', { cols: [{ id: 'c1' }], rows: [{ id: 'r1', cells: {} }] }],
+      [`${P}extra_weeks`, [{ id: 'w1' }, { id: 'w2' }]],
+      [`${P}wk_w1`, { v: 1, days: {} }],
+      [`${P}img_w1_Monday`, IMG],
+      [`${P}img_w1_Tuesday`, IMG],
+      ['sb_ds_nifty-50_2025__wk_w9', { v: 1, days: {} }],
+      ['sb_ds_nifty-50_2025__img_w9_Friday', IMG],
+    ]);
+    const parsed = await parseBackup(json, OPTS);
+    const s = summariseParsedBackup(parsed);
+    expect(s.scope).toBe('whole');
+    expect(s.datasets.map((d) => d.label)).toEqual(['Nifty 50 · 2026', 'Nifty 50 · 2025']);
+    expect(s.weeks).toBe(3); // w1 + w2 (extra) in 2026, w9 in 2025
+    expect(s.charts).toBe(3);
+    expect(s.eventPictures).toBe(0);
+    expect(s.events).toBe(1);
+    expect(s.groups).toBe(1);
+    // No manifest: status is 'none' and the warning is carried through.
+    expect(s.manifestVersion).toBeNull();
+    expect(s.checksumStatus).toBe('none');
+    expect(s.warnings.join(' ')).toMatch(/no checksum manifest/);
+  });
+
+  it('reports verified checksums for a manifested backup, and rejects a tampered one', async () => {
+    const entries = [
+      ['sb_datasets', [CURRENT]],
+      ['sb_current_dataset', CURRENT.id],
+      ['sb_groups', []],
+      ['sb_events', []],
+      [`${P}wk_w1`, { v: 1, days: {} }],
+      [`${P}img_w1_Monday`, IMG],
+    ];
+    const imgBytes = Uint8Array.from(atob(TINY_PNG_B64), (c) => c.charCodeAt(0));
+    const manifest = { v: 2, images: {}, entries: {} };
+    for (const [k, v] of entries) {
+      manifest.entries[k] = await sha256HexOf(JSON.stringify(v));
+    }
+    manifest.images[`${P}img_w1_Monday`] = await sha256HexOf(imgBytes);
+    manifest.entries[`${P}img_w1_Monday`] = manifest.images[`${P}img_w1_Monday`];
+    const good = JSON.stringify([...entries, ['sb_backup_manifest', manifest]]);
+    const s = summariseParsedBackup(await parseBackup(good, OPTS));
+    expect(s.manifestVersion).toBe(2);
+    expect(s.checksumsVerified).toBe(true);
+    expect(s.checksumStatus).toBe('verified');
+    expect(s.warnings).toEqual([]);
+
+    const tampered = JSON.stringify([
+      ['sb_datasets', [CURRENT]],
+      ['sb_current_dataset', CURRENT.id],
+      ['sb_groups', []],
+      ['sb_events', []],
+      [`${P}wk_w1`, { v: 1, days: {}, remarks: 'changed after export' }],
+      [`${P}img_w1_Monday`, IMG],
+      ['sb_backup_manifest', manifest],
+    ]);
+    await expect(parseBackup(tampered, OPTS)).rejects.toThrow(/checksum/);
+  });
+
+  it('summarises a single-dataset backup with its target label', async () => {
+    const json = JSON.stringify([
+      ['sb_dataset', { id: 'bank-nifty_2026', index: 'Bank Nifty', year: 2026 }],
+      ['sb_ds_bank-nifty_2026__wk_w1', { v: 1, days: {} }],
+      ['sb_ds_bank-nifty_2026__img_w1_Monday', IMG],
+    ]);
+    const parsed = await parseBackup(json, OPTS);
+    const s = summariseParsedBackup(parsed, { knownDatasets: [CURRENT] });
+    expect(s.scope).toBe('single');
+    expect(s.charts).toBe(1);
+    expect(s.weeks).toBe(1);
   });
 });

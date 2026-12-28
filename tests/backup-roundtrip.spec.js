@@ -46,11 +46,15 @@ test.describe('Backup round-trip (lossless)', () => {
     expect(imgEntry1).toBeTruthy();
     expect(imgEntry1[1]).toBe(expectedDataUrl);
 
-    // Import the same file back (whole-database restore, then the app reloads).
+    // Import the same file back: choosing it shows the preview
+    // (nothing imported yet); confirming restores and reloads.
     await page.getByTestId('settings-btn').click();
+    await page.getByTestId('backup-import-input').setInputFiles(backup1Path);
+    await expect(page.getByTestId('backup-preview')).toBeVisible({ timeout: 15000 });
+    await expect(page.getByTestId('backup-preview-checksums')).toHaveText('All verified');
     await Promise.all([
       page.waitForLoadState('load'),
-      page.locator('input[accept=".json"]').setInputFiles(backup1Path),
+      page.getByTestId('backup-preview-confirm').click(),
     ]);
     await expect(page.getByTestId('search-input')).toBeVisible({ timeout: 15000 });
     // The week and its chart survived the restore.

@@ -77,6 +77,10 @@ test('front page flips to the evaluation report and back', async ({ page }) => {
   const monday = page.getByTestId(`day-cell-${w1}-Monday`);
   await expect(monday).toContainText('+4');
   await expect(monday).toContainText('5 followed · 1 broke');
+  // The score is in the cell's aria-label too (invisible batch).
+  await expect(monday).toHaveAttribute('aria-label', /evaluation score \+4, 5 followed, 1 broke/);
+  await expect(page.getByTestId(`day-cell-${w1}-Friday`))
+    .toHaveAttribute('aria-label', /evaluation not scored yet/);
   const thursday = page.getByTestId(`day-cell-${w1}-Thursday`);
   await expect(thursday).toContainText('-3');
   await expect(thursday).toContainText('1 followed · 4 broke');

@@ -78,7 +78,8 @@ test.describe('Stability round 3', () => {
     await page.goto('/');
     await page.getByTestId('add-week-btn').click();
     await expect(page.locator('[data-testid^="week-row-"]')).toHaveCount(1);
-    // A date filter no empty week can pass, restored from session.
+    // A date filter no empty week can pass, restored from the legacy
+    // session location (migration) after reload.
     await page.evaluate(() => {
       sessionStorage.setItem('sb_date_filter', JSON.stringify({ type: 'date', date: '2030-01-01' }));
     });

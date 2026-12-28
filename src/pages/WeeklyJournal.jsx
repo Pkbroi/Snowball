@@ -14,23 +14,50 @@ import {
   getRemarks, setRemarks, getRemarksPreview,
   getWeekLabel, setWeekLabel,
   getExtraWeeks, setExtraWeeks, deleteWeekData,
-  exportDatabaseBlob, importDatabase, formatDatabase, deleteDataset, deleteIndex, getTradeDate,
+  exportDatabaseBlob, prepareBackupImport, verifyBackup, importPreparedBackup, formatDatabase, deleteDataset, deleteIndex, getTradeDate,
   getDatasets, getCurrentDataset, createDataset, switchDataset, datasetIdFor, datasetLabel,
   getGroups, createGroup, deleteGroup, renameGroup, scanGroupMatches, scanGroupCounts, scanIndexStack, flushAllWeekDocs, getStoredThumbFor, retainGroupThumb, releaseGroupThumb,
   getEvents, createEvent, deleteEvent, renameEvent,
   subscribeThumbsForWeek, setThumbPriorityWeeks, cancelThumbLoad, setVisibleThumbWeeks, isVisibleThumbWeek,
-  retainThumbUrl, releaseThumbUrl, noteGridScroll, isGridScrolling,
-  resolveMediumAsync, getSearchIndex, flushWeekDoc, normalizeRichTextHtml,
+  retainThumbUrl, releaseThumbUrl, noteGridScroll, hintCrossYearPredecode,
+  preloadMediumIntent, scheduleVisibleMediumPreload, getSearchIndex, flushWeekDoc, normalizeRichTextHtml,
   hasStoredThumb, hasStoredChart, loadThumb, scheduleThumbEviction, cancelThumbEviction,
   getRuleScores, getParameters, onWeekSaveStatus, setAnnotations, collectIndexTags, healThumbTier, healGroupThumbTier, getSearchDataVersion
 } from '../data/storage.js';
-import EventGrid from './EventGrid.jsx';
 import { scoreParamMap, scoreVerdict } from '../data/rules.js';
 import { idxSlug } from '../utils/slug.js';
 import { handleKbNav, installRovingGrids } from '../utils/kbNav.js';
 import { sanitizeRichTextHtml, inlineBlobImages } from '../data/sanitizeHtml.js';
 import { trackDownload, onDownloadDone } from '../data/downloadFeedback.js';
+import { readLastExport, recordLastExport, formatLastExport, formatBackupSize } from '../data/backupTrust.js';
 import { useDialogTrap, openMenuFromKeyboard, useMenuPattern } from '../components/useDialogTrap.js';
+import { readViewState, writeViewState, removeViewState } from '../data/viewState.js';
+
+/* Package 2 (lazy EventGrid): the event grid + lightbox chunk is
+ * no longer parsed on every launch — most launches open on the
+ * journal. Prefetch on intent (hover/focus of the Indices/Events
+ * control or an event row) and on idle after first paint when
+ * events exist, so by click time the chunk is resident. A
+ * restored event mode on startup renders the Suspense fallback
+ * below (the event panel's own "Loading event…" look) — never
+ * the journal grid — for the one local chunk read. */
+let eventGridPromise = null;
+const preloadEventGrid = () => {
+  if (!eventGridPromise) {
+    eventGridPromise = import('./EventGrid.jsx');
+    eventGridPromise.catch(() => {});
+  }
+  return eventGridPromise;
+};
+const EventGrid = lazy(preloadEventGrid);
+function EventGridFallback() {
+  return (
+    <div role="status" data-testid="event-grid-loading"
+      className="bg-[#212121] border border-[#262626] rounded-xl shadow-sm flex flex-col h-full min-h-[240px]">
+      <div className="py-16 text-center text-on-surface-variant font-label-md text-label-md">Loading event…</div>
+    </div>
+  );
+}
 
 /* Header dropdown anchor (menu-clipping fix): the header scrolls
    horizontally at narrow widths (round 12), and overflow-x:auto
@@ -78,7 +105,7 @@ function useAnchorRect(open, ref) {
    parent after the same 100ms debounce. The parent mirrors the
    draft into a ref (for "save current search as group", read when
    that menu opens) and clears via the imperative handle. */
-const SearchBox = forwardRef(function SearchBox({ committed, onCommit, disabled, draftRef }, ref) {
+const SearchBox = forwardRef(function SearchBox({ committed, onCommit, disabled, draftRef, placeholder = 'Search… tag=(gapup+loss) + loss' }, ref) {
   const [draft, setDraft] = useState(committed);
   const timerRef = useRef(null);
   const inputRef = useRef(null);
@@ -200,11 +227,11 @@ const SearchBox = forwardRef(function SearchBox({ committed, onCommit, disabled,
         onKeyDown={acKeyDown}
         onChange={(e) => { handleChange(e.target.value); acCompute(e.target.value, e.target.selectionStart ?? e.target.value.length, acTags); }}
         className="w-full bg-black rounded-full border border-black py-1.5 pl-9 pr-8 text-white font-bold placeholder:text-white/50 focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent font-body-md text-body-md text-[13px] disabled:opacity-40"
-        placeholder="Search… tag=(gapup+loss) + loss"
+        placeholder={placeholder}
       />
       {draft && (
-        <button onClick={clear} aria-label="Clear search" disabled={disabled}
-          className="absolute right-2 text-white hover:text-primary transition-colors disabled:opacity-40">
+        <button onClick={clear} aria-label="Clear search" title="Clear search" disabled={disabled}
+          className="sb-hit-24 absolute right-2 text-white hover:text-primary transition-colors disabled:opacity-40">
           <span aria-hidden="true" className="material-symbols-outlined text-[16px]">close</span>
         </button>
       )}
@@ -340,6 +367,17 @@ const EvalReportFace = memo(function EvalReportFace({ scores, params: paramsProp
     </div>
   );
 });
+
+/* Evaluation score for a day cell's aria-label (invisible batch):
+   the report face is visual only, so the label carries the same
+   total / followed / broke the face shows. Empty outside
+   Evaluation view, where the chart face is what is shown. */
+function evaluationAria(evaluation, scores, params) {
+  if (!evaluation) return '';
+  const { total, followed, broke, answered } = scoreParamMap(params ?? getParameters(), scores ?? {});
+  if (answered === 0) return ', evaluation not scored yet';
+  return `, evaluation score ${total > 0 ? `+${total}` : total}, ${followed} followed, ${broke} broke`;
+}
 
 /* Round 14 flip faces: only the shown face is mounted at rest (both
    faces used to mount in every cell — chart img + report DOM in
@@ -711,20 +749,22 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
     };
   }, [weekId, day.day]);
 
-  // Hover-intent preload (perf step 9): the detail page shows the 1600px
-  // medium inline, so if the user pauses on a cell (~150ms — a deliberate
-  // hover, not a scroll-by), generate/cache its medium now and opening
-  // the trade feels instant. The timer is cancelled on leave and on
-  // unmount, so a fast scroll past rows preloads nothing. Empty cells
-  // have no chart, so they preload nothing. Already-cached mediums are
-  // a cheap no-op inside resolveMediumAsync.
+  // Hover/focus-intent preload (perf step 9, Package 2 P8): the
+  // detail page shows the 1600px medium inline, so if the user
+  // pauses on a cell (~100ms — a deliberate hover or keyboard
+  // focus, not a scroll-by / arrow pass), queue its medium now
+  // and opening the trade feels instant. The bounded intent
+  // queue in storage yields while scrolling, so intent during a
+  // fling waits for the lull instead of competing (and drops if
+  // stale). Timer cancelled on leave/blur/unmount. Empty cells
+  // preload nothing; cached mediums are a no-op in the queue.
   const hoverTimerRef = useRef(null);
   const handleMouseEnter = useCallback(() => {
-    if (!cellImg || isGridScrolling()) return; // round C: never compete with scroll
+    if (!cellImg) return;
     if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
     hoverTimerRef.current = setTimeout(() => {
-      resolveMediumAsync(weekId, day.day).catch(() => {});
-    }, 150);
+      preloadMediumIntent(weekId, day.day);
+    }, 100);
   }, [cellImg, weekId, day.day]);
   const handleMouseLeave = useCallback(() => {
     if (hoverTimerRef.current) {
@@ -774,12 +814,12 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
     // fullscreen, as designed.
     const container = document.querySelector('[data-testid="main-scroll-container"]');
     if (container) {
-      sessionStorage.setItem('sb_scroll_top', container.scrollTop.toString());
-      sessionStorage.setItem('sb_scroll_left', container.scrollLeft.toString());
+      writeViewState('sb_scroll_top', container.scrollTop.toString());
+      writeViewState('sb_scroll_left', container.scrollLeft.toString());
     }
-    sessionStorage.setItem('sb_last_week_id', weekId);
-    sessionStorage.setItem('sb_last_day', day.day);
-    sessionStorage.setItem('sb_last_dataset_id', getCurrentDataset().id);
+    writeViewState('sb_last_week_id', weekId);
+    writeViewState('sb_last_day', day.day);
+    writeViewState('sb_last_dataset_id', getCurrentDataset().id);
     navigate(`/trade/${weekId}`, {
       state: {
         weekId,
@@ -834,10 +874,12 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
         tabIndex={0}
         className={`glass-cell relative border-r border-[#262626] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer focus:ring-1 focus:ring-inset focus:ring-outline transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
         data-testid={`day-cell-${weekId}-${day.day}`} data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex}
-        role="button" aria-label={`${day.day}${getTradeDate(weekId, day.day) ? ` ${fmtGroupDate(getTradeDate(weekId, day.day))}` : ''}, chart${day.outcome ? `, outcome ${day.outcome}` : ''}. Press Enter to open`}
+        role="button" aria-label={`${day.day}${getTradeDate(weekId, day.day) ? ` ${fmtGroupDate(getTradeDate(weekId, day.day))}` : ''}, chart${day.outcome ? `, outcome ${day.outcome}` : ''}${evaluationAria(evaluation, ruleScores)}. Press Enter to open`}
         onDoubleClick={goToDetail}
         onMouseEnter={handleMouseEnter}
         onMouseLeave={handleMouseLeave}
+        onFocus={handleMouseEnter}
+        onBlur={handleMouseLeave}
         // Bug 3: the image branch used to have no drop/paste handlers, so
         // dropping a file onto a cell that already had a chart navigated
         // the whole app away to the raw image. Same handlers as the empty
@@ -871,7 +913,7 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
                 Loading round P5: fetchPriority splits visible
                 (high) vs overscan (low) so the first screen wins
                 decode scheduling over rows not yet on screen. */}
-            <img alt="" src={cellImg} decoding="async" loading="eager"
+            <img alt={`${day.day}${getTradeDate(weekId, day.day) ? ` ${fmtGroupDate(getTradeDate(weekId, day.day))}` : ''} chart${day.outcome ? `, outcome ${day.outcome}` : ''}`} src={cellImg} decoding="async" loading="eager"
               fetchPriority={isVisibleThumbWeek(weekId) ? 'high' : 'low'} draggable={false} onLoad={() => {
                 markThumbUrlLoaded(cellImg);
               }}
@@ -906,10 +948,12 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
       tabIndex={0}
       className={`glass-cell relative border-r border-[#262626] overflow-hidden p-[calc(4px*var(--tz))] outline-none cursor-pointer focus:ring-1 focus:ring-inset focus:ring-outline transition-colors hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] aspect-[1916/1000] ${matchesSearch ? 'ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10' : ''}`}
       data-testid={`day-cell-${weekId}-${day.day}`} data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex}
-      role="button" aria-label={`${day.day}${getTradeDate(weekId, day.day) ? ` ${fmtGroupDate(getTradeDate(weekId, day.day))}` : ''}, ${chartExists ? 'chart loading' : 'no chart'}. Press Enter to open`}
+      role="button" aria-label={`${day.day}${getTradeDate(weekId, day.day) ? ` ${fmtGroupDate(getTradeDate(weekId, day.day))}` : ''}, ${chartExists ? 'chart loading' : 'no chart'}${evaluationAria(evaluation, ruleScores)}. Press Enter to open`}
       onDoubleClick={goToDetail}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
+      onFocus={handleMouseEnter}
+      onBlur={handleMouseLeave}
       onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
       // Scan fix #12: see the image branch — dragleave fires when the
       // pointer crosses into a child element too.
@@ -1024,7 +1068,7 @@ const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWe
             onClick={() => onDeleteWeek(trade.id)}
             data-testid={`delete-week-${trade.id}`}
             aria-label={`Delete week ${weekStart} ${weekEnd}`}
-            className="absolute top-1 right-1 opacity-0 group-hover/del:opacity-100 focus:opacity-100 hover:bg-error/20 hover:text-error text-on-surface-variant p-0.5 rounded transition-all"
+            className="sb-hit-24 sb-hover-reveal absolute top-1 right-1 opacity-0 group-hover/del:opacity-100 group-focus-within/del:opacity-100 focus:opacity-100 hover:bg-error/20 hover:text-error text-on-surface-variant p-0.5 rounded transition-all"
             title="Delete custom week"
           >
             <span aria-hidden="true" className="material-symbols-outlined text-[calc(14px*var(--tz))]">delete</span>
@@ -1115,7 +1159,7 @@ const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWe
           {remarksPreview || <span className="text-on-surface-variant/70 font-normal">Click to add remarks…</span>}
         </div>
         <span aria-hidden="true"
-          className="absolute top-[calc(6px*var(--tz))] right-[calc(6px*var(--tz))] opacity-0 group-hover/rem:opacity-60 transition-opacity text-on-surface-variant p-[calc(2px*var(--tz))] rounded bg-surface-container/50"
+          className="sb-hover-reveal-60 absolute top-[calc(6px*var(--tz))] right-[calc(6px*var(--tz))] opacity-0 group-hover/rem:opacity-60 group-focus-within/rem:opacity-60 transition-opacity text-on-surface-variant p-[calc(2px*var(--tz))] rounded bg-surface-container/50"
         >
           <span aria-hidden="true" className="material-symbols-outlined text-[calc(14px*var(--tz))]">open_in_full</span>
         </span>
@@ -1123,6 +1167,90 @@ const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWe
     </div>
   );
 });
+
+
+/* Backup preview / verify result (backup trust UX): shown after a
+ * backup file has been parsed and validated, BEFORE anything is
+ * wiped. Import mode: Cancel leaves the database untouched,
+ * "Import this backup" runs the prepared (single-parse) import.
+ * Verify mode: read-only check, Close only. */
+function BackupPreviewDialog({ mode, filename, size, summary, onCancel, onConfirm }) {
+  const dialogRef = useDialogTrap();
+  const cancelRef = useRef(null);
+  // Focus Cancel/Close first: Enter by reflex must never import.
+  useEffect(() => { cancelRef.current?.focus(); }, []);
+  const checksumText = summary.checksumStatus === 'verified'
+    ? (summary.manifestVersion === 1
+      ? 'Image checksums verified (older backup format)'
+      : 'All verified')
+    : summary.checksumStatus === 'none'
+      ? 'No checksum manifest — contents not verified'
+      : 'Could not be verified in this browser';
+  const warnings = [...summary.warnings];
+  if (summary.skippedEmptyImages.length > 0) {
+    warnings.push(`${summary.skippedEmptyImages.length} empty image${summary.skippedEmptyImages.length === 1 ? '' : 's'} (0-byte) ${mode === 'import' ? 'will be' : 'would be'} skipped; the rest ${mode === 'import' ? 'imports' : 'would import'} normally.`);
+  }
+  const row = (label, value, testid, valueClass = 'text-white') => (
+    <div className="flex items-baseline justify-between gap-4 py-2 border-b border-[#262626]">
+      <span className="text-white/60 text-[13px]">{label}</span>
+      <span data-testid={testid} className={`${valueClass} font-bold text-[13px] text-right`}>{value}</span>
+    </div>
+  );
+  return (
+    <div className="fixed inset-0 z-[70] bg-black/70 flex items-center justify-center p-4"
+      onClick={(e) => { if (e.target === e.currentTarget) onCancel(); }}>
+      <div ref={dialogRef} role="dialog" aria-modal="true"
+        aria-label={mode === 'import' ? 'Backup preview' : 'Backup verification result'}
+        data-testid="backup-preview"
+        className="bg-black border border-[#262626] rounded-xl shadow-2xl w-[480px] max-w-[calc(100vw-2rem)] max-h-[calc(100vh-3rem)] overflow-y-auto custom-scrollbar p-5 flex flex-col">
+        <h2 className="text-white font-bold text-[16px]">
+          {mode === 'import' ? 'Backup preview' : (summary.checksumStatus === 'verified' ? 'Backup verified' : 'Backup checked')}
+        </h2>
+        <p className="text-white/60 text-[12px] mt-0.5 break-all">
+          {filename}{size ? ` · ${formatBackupSize(size)}` : ''} · {mode === 'import' ? 'nothing imported yet' : 'nothing imported — your journal was not changed'}
+        </p>
+        <div className="mt-3 border-t border-[#262626]">
+          {row('Datasets', summary.datasets.map((d) => d.label).join(', ') || '—', 'backup-preview-datasets')}
+          {row('Weeks', summary.weeks, 'backup-preview-weeks')}
+          {row('Charts', summary.eventPictures > 0
+            ? `${summary.charts} · + ${summary.eventPictures} event picture${summary.eventPictures === 1 ? '' : 's'}`
+            : summary.charts, 'backup-preview-charts')}
+          {row('Events', summary.events, 'backup-preview-events')}
+          {row('Groups', summary.groups, 'backup-preview-groups')}
+          {row('Checksums', checksumText, 'backup-preview-checksums',
+            summary.checksumStatus === 'verified' ? 'text-[#4ade80]' : 'text-[#fbbf24]')}
+          {row('Warnings', warnings.length === 0 ? 'None' : warnings.length, 'backup-preview-warnings')}
+        </div>
+        {warnings.length > 0 && (
+          <div data-testid="backup-preview-warning-list" className="mt-2 flex flex-col gap-1.5 max-h-32 overflow-y-auto custom-scrollbar">
+            {warnings.map((w, i) => (
+              <p key={i} className="text-[#fbbf24] text-[12px] leading-snug">{w}</p>
+            ))}
+          </div>
+        )}
+        {mode === 'import' && (
+          <p className="text-[#dc2626] font-bold text-[13px] leading-snug mt-3">
+            {summary.scope === 'whole'
+              ? 'Importing replaces your entire local database. Do not close the app until it completes.'
+              : `This restores ${summary.datasets[0]?.label ?? 'one dataset'} only; other datasets are untouched. Groups and events are merged with your current ones, not overwritten.`}
+          </p>
+        )}
+        <div className="flex gap-3 mt-4">
+          <button ref={cancelRef} data-testid="backup-preview-cancel" onClick={onCancel}
+            className="flex-1 py-2 bg-black hover:bg-[#1a1a1a] border border-[#262626] rounded-lg text-white font-bold transition-colors">
+            {mode === 'import' ? 'Cancel' : 'Close'}
+          </button>
+          {mode === 'import' && (
+            <button data-testid="backup-preview-confirm" onClick={onConfirm}
+              className="flex-1 py-2 bg-white hover:bg-white/90 rounded-lg text-black font-bold transition-colors">
+              Import this backup
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 /* ═══════════════════════════════════════════
    Settings Modal
@@ -1132,6 +1260,7 @@ function SettingsModal({ onClose }) {
   // (scan ledger). Same trap + focus return as every dialog.
   const dialogRef = useDialogTrap();
   const fileInputRef = useRef(null);
+  const verifyInputRef = useRef(null);
   const confirmCancelRef = useRef(null);
 
   /**
@@ -1142,11 +1271,21 @@ function SettingsModal({ onClose }) {
   // Round 16: where the backup actually landed (shell reports it via
   // the preload bridge; empty in browser dev).
   const [savedPath, setSavedPath] = useState('');
+  // Backup trust UX: last-export line (localStorage, never inside a
+  // backup), the last verify result, a plain inline error, and the
+  // parsed-but-not-imported preview.
+  const [lastExport, setLastExport] = useState(() => readLastExport());
+  const [verifyResult, setVerifyResult] = useState(null); // { filename, summary }
+  const [backupError, setBackupError] = useState('');
+  const [preview, setPreview] = useState(null); // { mode, filename, size, summary, prepared? }
   useEffect(() => onDownloadDone(({ filename, path, state }) => {
     if (!filename.startsWith('snowball-backup-')) return;
     if (state === 'completed' && path) setSavedPath(path);
     else if (state === 'cancelled') setSavedPath('Download cancelled — nothing was saved.');
     else if (state === 'interrupted') setSavedPath('Download interrupted — the backup was not saved.');
+    // A cancelled/interrupted download reverts the last-export record
+    // (backupTrust); refresh the line after that listener has run.
+    setTimeout(() => setLastExport(readLastExport()), 0);
   }), []);
   const isBusy = op.status !== 'idle';
   // confirm: null | 'wipe' | 'deleteDataset' | 'delete' — the in-panel data-loss confirmation step.
@@ -1156,14 +1295,16 @@ function SettingsModal({ onClose }) {
     const handleEsc = (e) => {
       // Block Escape while an operation is running to prevent accidental cancellation
       if (e.key === 'Escape' && !isBusy) {
-        // Escape first backs out of the confirmation step, then closes the panel.
-        if (confirm) setConfirm(null);
+        // Escape first backs out of the backup preview, then the
+        // confirmation step, then closes the panel.
+        if (preview) setPreview(null);
+        else if (confirm) setConfirm(null);
         else onClose();
       }
     };
     document.addEventListener('keydown', handleEsc);
     return () => document.removeEventListener('keydown', handleEsc);
-  }, [onClose, isBusy, confirm]);
+  }, [onClose, isBusy, confirm, preview]);
 
   const currentDs = getCurrentDataset();
 
@@ -1200,6 +1341,9 @@ function SettingsModal({ onClose }) {
       // (saved path shown below); 60s timer fallback in browser dev
       // (round 15: 1s raced large downloads).
       trackDownload(url, a.download);
+      // Last-export line: recorded now the blob exists and the
+      // download was triggered; a shell-reported cancel reverts it.
+      setLastExport(recordLastExport({ size: blob.size, filename: a.download }));
 
       setOp({ status: 'idle', step: '', done: 0, total: 0 });
       // Preserved-unreadable warnings: backup downloaded, but name
@@ -1218,43 +1362,81 @@ function SettingsModal({ onClose }) {
     }
   };
 
-  const handleImport = async (e) => {
+  // Import step 1: parse + validate the chosen file and show the
+  // preview. Nothing is wiped or written until "Import this
+  // backup" is confirmed; Cancel discards the prepared parse.
+  // The File itself is passed in: the parse transfers its bytes to
+  // the worker (zero-copy) instead of turning the whole backup into
+  // a main-thread string first.
+  const handleImportFile = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    // Reset the input so the same file can be re-selected if needed
-    e.target.value = '';
+    e.target.value = ''; // same file can be re-selected
+    setBackupError('');
     try {
-      setOp({ status: 'importing', step: 'Reading file…', done: 0, total: 0 });
+      setOp({ status: 'checking', step: 'Checking backup…', done: 0, total: 0 });
       await new Promise(r => setTimeout(r, 0));
+      const prepared = await prepareBackupImport(file);
+      setOp({ status: 'idle', step: '', done: 0, total: 0 });
+      setPreview({ mode: 'import', filename: file.name, size: file.size, summary: prepared.summary, prepared });
+    } catch (err) {
+      console.error('Backup check failed:', err);
+      setOp({ status: 'idle', step: '', done: 0, total: 0 });
+      setBackupError(`This backup could not be imported: ${err.message}`);
+    }
+  };
 
-      setOp(s => ({ ...s, step: 'Parsing backup data…' }));
-      // Yield before the import so the UI can update. The File itself
-      // is passed in: importDatabase transfers its bytes to the worker
-      // (zero-copy) instead of turning the whole backup into a
-      // main-thread string first.
+  // Verify-only: same parse + validation, summary shown, parsed
+  // data discarded. Read-only — no DB writes, nothing imported.
+  const handleVerifyFile = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = '';
+    setBackupError('');
+    try {
+      setOp({ status: 'checking', step: 'Verifying backup…', done: 0, total: 0 });
       await new Promise(r => setTimeout(r, 0));
+      const summary = await verifyBackup(file);
+      setOp({ status: 'idle', step: '', done: 0, total: 0 });
+      setVerifyResult({ filename: file.name, summary });
+      setPreview({ mode: 'verify', filename: file.name, size: file.size, summary });
+    } catch (err) {
+      console.error('Backup verify failed:', err);
+      setOp({ status: 'idle', step: '', done: 0, total: 0 });
+      setVerifyResult(null);
+      setBackupError(`This backup could not be verified: ${err.message}`);
+    }
+  };
 
-      await importDatabase(file, (done, total) => {
+  // Import step 2 (confirmed from the preview): the single parse
+  // from step 1 is written — quota preflight, wipe, restore, reload,
+  // exactly as the old one-shot import did after parsing.
+  const handleConfirmImport = async () => {
+    const prepared = preview?.prepared;
+    if (!prepared) { setPreview(null); return; }
+    setPreview(null);
+    setBackupError('');
+    try {
+      setOp({ status: 'importing', step: 'Restoring backup…', done: 0, total: 0 });
+      await new Promise(r => setTimeout(r, 0));
+      const result = await importPreparedBackup(prepared, (done, total) => {
         setOp(s => ({
           ...s,
           step: `Restoring images… ${done} / ${total}`,
           done,
           total,
         }));
-      }).then((result) => {
-        // L6: a backup with 0-byte images still imports; warn about the
-        // skipped pictures before the reload (the cells keep their
-        // metadata but no picture — re-upload the originals).
-        const skipped = result?.skippedEmptyImages ?? [];
-        const importWarnings = result?.warnings ?? [];
-        const notes = [...importWarnings];
-        if (skipped.length > 0) {
-          const shown = skipped.slice(0, 3).join('\n');
-          notes.push(`${skipped.length} empty image${skipped.length === 1 ? ' was' : 's were'} skipped (0-byte files are not valid pictures):\n${shown}${skipped.length > 3 ? `\n…and ${skipped.length - 3} more` : ''}`);
-        }
-        if (notes.length > 0) alert(`Import finished.\n\n${notes.join('\n')}`);
       });
-
+      // L6: a backup with 0-byte images still imports; warn about the
+      // skipped pictures before the reload (the cells keep their
+      // metadata but no picture — re-upload the originals).
+      const skipped = result?.skippedEmptyImages ?? [];
+      const notes = [...(result?.warnings ?? [])];
+      if (skipped.length > 0) {
+        const shown = skipped.slice(0, 3).join('\n');
+        notes.push(`${skipped.length} empty image${skipped.length === 1 ? ' was' : 's were'} skipped (0-byte files are not valid pictures):\n${shown}${skipped.length > 3 ? `\n…and ${skipped.length - 3} more` : ''}`);
+      }
+      if (notes.length > 0) alert(`Import finished.\n\n${notes.join('\n')}`);
       setOp(s => ({ ...s, step: 'Finishing up…' }));
       window.location.reload();
     } catch (err) {
@@ -1362,9 +1544,13 @@ function SettingsModal({ onClose }) {
               </div>
             )}
 
-            {(op.status === 'exporting' || op.status === 'importing') && (
+            {(op.status === 'exporting' || op.status === 'importing' || op.status === 'checking') && (
               <p className="text-[11px] text-white/60 text-center mt-1">
-                {op.status === 'exporting' ? 'Please keep this window open while exporting.' : 'Please keep this window open while importing.'}
+                {op.status === 'exporting'
+                  ? 'Please keep this window open while exporting.'
+                  : op.status === 'checking'
+                    ? 'Reading and validating the backup file. Nothing is being changed.'
+                    : 'Please keep this window open while importing.'}
               </p>
             )}
           </div>
@@ -1413,12 +1599,32 @@ function SettingsModal({ onClose }) {
                 Your whole journal — every index and every year — in one file, images at <strong className="text-white">full quality</strong>.
               </p>
               <button
+                data-testid="backup-export-btn"
                 onClick={handleExport}
                 className="w-full py-2 bg-black hover:bg-[#1a1a1a] border border-[#262626] rounded-lg text-white font-bold flex items-center justify-center gap-2 transition-colors"
               >
                 <span aria-hidden="true" className="material-symbols-outlined text-[18px]">download</span>
                 Export as JSON
               </button>
+              {lastExport && (
+                <p aria-live="polite" data-testid="last-export" className="text-white/60 text-[12px] mt-2">
+                  {formatLastExport(lastExport)}
+                </p>
+              )}
+              {verifyResult && (
+                <p aria-live="polite" data-testid="backup-verify-result"
+                  className={`text-[12px] mt-1 font-bold ${verifyResult.summary.checksumStatus === 'verified' ? 'text-[#4ade80]' : 'text-[#fbbf24]'}`}>
+                  {verifyResult.summary.checksumStatus === 'verified'
+                    ? 'Verified — checksums OK'
+                    : verifyResult.summary.checksumStatus === 'none'
+                      ? 'Checked — no checksum manifest in that file'
+                      : 'Checked — checksums could not be verified'}
+                  {verifyResult.summary.warnings.length > 0
+                    ? ` · ${verifyResult.summary.warnings.length} warning${verifyResult.summary.warnings.length === 1 ? '' : 's'}`
+                    : ''}
+                  <span className="text-white/60 font-normal"> ({verifyResult.filename})</span>
+                </p>
+              )}
               {savedPath && (
                 <p aria-live="polite" data-testid="backup-saved-path" title={savedPath} className="text-white/60 text-[12px] mt-2 break-all">
                   {savedPath.startsWith('/') || /^[A-Za-z]:/.test(savedPath) ? `Saved to: ${savedPath}` : savedPath}
@@ -1428,23 +1634,40 @@ function SettingsModal({ onClose }) {
 
             <div className="border-t border-[#262626]" />
 
-            {/* Import */}
+            {/* Import + verify */}
             <div>
               <h3 className="text-white font-bold text-[13px] tracking-wide">IMPORT DATABASE</h3>
               <p className="text-[#dc2626] font-bold text-[13px] mb-1">
                 Warning: Importing replaces your entire local database.
               </p>
               <p className="text-white/60 text-[12px] mb-2">
-                Do not close the app until it completes.
+                Preview first; nothing changes until you confirm.
               </p>
-              <input type="file" ref={fileInputRef} accept=".json" className="hidden" onChange={handleImport} />
-              <button
-                onClick={() => fileInputRef.current?.click()}
-                className="w-full py-2 bg-black hover:bg-[#1a1a1a] border border-[#262626] rounded-lg text-white font-bold flex items-center justify-center gap-2 transition-colors"
-              >
-                <span aria-hidden="true" className="material-symbols-outlined text-[18px]">upload</span>
-                Import JSON Backup
-              </button>
+              <input type="file" ref={fileInputRef} data-testid="backup-import-input" accept=".json" className="hidden" onChange={handleImportFile} />
+              <input type="file" ref={verifyInputRef} data-testid="backup-verify-input" accept=".json" className="hidden" onChange={handleVerifyFile} />
+              <div className="flex gap-2">
+                <button
+                  data-testid="backup-import-btn"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex-1 py-2 px-1 bg-black hover:bg-[#1a1a1a] border border-[#262626] rounded-lg text-white font-bold text-[13px] whitespace-nowrap flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <span aria-hidden="true" className="material-symbols-outlined text-[18px]">upload</span>
+                  Import JSON Backup
+                </button>
+                <button
+                  data-testid="backup-verify-btn"
+                  onClick={() => verifyInputRef.current?.click()}
+                  className="flex-1 py-2 px-1 bg-black hover:bg-[#1a1a1a] border border-[#262626] rounded-lg text-white font-bold text-[13px] whitespace-nowrap flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <span aria-hidden="true" className="material-symbols-outlined text-[18px]">lock</span>
+                  Verify a backup
+                </button>
+              </div>
+              {backupError && (
+                <p role="alert" data-testid="backup-error" className="text-[#dc2626] font-bold text-[12px] leading-snug mt-2">
+                  {backupError}
+                </p>
+              )}
             </div>
 
             <div className="border-t border-[#262626]" />
@@ -1491,6 +1714,16 @@ function SettingsModal({ onClose }) {
           </div>
         )}
       </div>
+      {preview && (
+        <BackupPreviewDialog
+          mode={preview.mode}
+          filename={preview.filename}
+          size={preview.size}
+          summary={preview.summary}
+          onCancel={() => setPreview(null)}
+          onConfirm={handleConfirmImport}
+        />
+      )}
     </div>
   );
 
@@ -1778,7 +2011,7 @@ const GroupDayCell = memo(function GroupDayCell({ week, day, onOpen, evaluation 
     <div
       data-testid={`group-cell-${week.datasetId}-${week.weekId}-${day.day}`}
       data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex} tabIndex={0}
-      role="button" aria-label={`${day.day}${day.date ? ` ${fmtGroupDate(day.date)}` : ''}${day.tags?.length ? `, tags ${day.tags.join(', ')}` : ''}. Press Enter to open`}
+      role="button" aria-label={`${day.day}${day.date ? ` ${fmtGroupDate(day.date)}` : ''}${day.tags?.length ? `, tags ${day.tags.join(', ')}` : ''}${evaluationAria(evaluation, day.rules ?? {}, week.params)}. Press Enter to open`}
       onClick={(e) => e.currentTarget.focus()}
       onDoubleClick={() => onOpen(week, day, thumb)}
       className="glass-cell relative border border-[#262626] rounded overflow-hidden aspect-[1916/1000] cursor-pointer bg-black hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] transition-shadow"
@@ -1793,7 +2026,7 @@ const GroupDayCell = memo(function GroupDayCell({ week, day, onOpen, evaluation 
         front={(
         <div className="absolute inset-0 overflow-hidden" style={{ backfaceVisibility: 'hidden' }}>
           {thumb ? (
-            <img alt="" src={thumb} decoding="async" loading="eager" draggable={false} onError={onThumbError}
+            <img alt={`${day.day}${day.date ? ` ${fmtGroupDate(day.date)}` : ''} chart${day.tags?.length ? `, tags ${day.tags.join(', ')}` : ''}`} src={thumb} decoding="async" loading="eager" draggable={false} onError={onThumbError}
               fetchPriority={isVisibleThumbWeek(`${week.datasetId}|${week.weekId}`) ? 'high' : 'low'}
               className="w-full h-full object-contain opacity-90" />
           ) : thumbState.key !== cellKey && day.hasChart !== false ? (
@@ -1809,7 +2042,7 @@ const GroupDayCell = memo(function GroupDayCell({ week, day, onOpen, evaluation 
       <div className="absolute bottom-0 left-0 right-0 bg-black/70 px-[calc(8px*var(--tz,1))] py-[calc(4px*var(--tz,1))]">
         <div className="text-white text-[calc(12px*var(--tz,1))] font-bold leading-tight">{day.day}{day.date ? ` · ${fmtGroupDate(day.date)}` : ''}</div>
         {day.tags.length > 0 && (
-          <div className="text-white/60 text-[calc(11px*var(--tz,1))] leading-tight truncate">{day.tags.join(' · ')}</div>
+          <div className="text-white/60 text-[calc(11px*var(--tz,1))] leading-tight truncate" title={day.tags.join(' · ')}>{day.tags.join(' · ')}</div>
         )}
       </div>
     </div>
@@ -1865,7 +2098,7 @@ function CrossYearView({ testid, scrollId, title, subtitle, totalText, emptyText
   const restoreTargetRef = useRef(null); // { id, target }
 
   const writeSaved = useCallback((key, top, z) => {
-    try { sessionStorage.setItem(key, JSON.stringify({ top, zoom: z })); } catch { /* ignore */ }
+    writeViewState(key, JSON.stringify({ top, zoom: z }));
   }, []);
   const flushSave = useCallback(() => {
     if (saveRafRef.current) { clearTimeout(saveRafRef.current); saveRafRef.current = null; }
@@ -1901,11 +2134,11 @@ function CrossYearView({ testid, scrollId, title, subtitle, totalText, emptyText
           // Fall back to the pre-round-8 title key once, so a place
           // saved before this fix is still found (then re-saved by id).
           const saved = JSON.parse(
-            sessionStorage.getItem(scrollKey)
-            || (scrollId ? sessionStorage.getItem(`sb_cross_scroll_${testid}_${title}`) : null)
+            readViewState(scrollKey)
+            || (scrollId ? readViewState(`sb_cross_scroll_${testid}_${title}`) : null)
             || 'null',
           );
-          if (saved && saved.top > 0) target = saved.zoom ? saved.top * (zoom / saved.zoom) : saved.top;
+          if (saved && Number.isFinite(saved.top) && saved.top > 0) target = Number.isFinite(saved.zoom) && saved.zoom > 0 ? saved.top * (zoom / saved.zoom) : saved.top;
         } catch { /* corrupted saved position: start at top */ }
       }
       restoreTargetRef.current = { id: restoreId, target };
@@ -1996,7 +2229,7 @@ function CrossYearView({ testid, scrollId, title, subtitle, totalText, emptyText
       style={{ '--tz': zoom, width: 'calc(100% * var(--tz))', minWidth: 'calc(1189px * var(--tz))', height: '100%' }}
     >
       <div className="flex items-center gap-[calc(12px*var(--tz))] px-[calc(16px*var(--tz))] py-[calc(12px*var(--tz))] border-b border-[#262626] flex-wrap shrink-0">
-        <span className="font-bold text-white text-[calc(15px*var(--tz))]">{title}</span>
+        <span className="font-bold text-white text-[calc(15px*var(--tz))]" title={title}>{title}</span>
         {subtitle && <span className="text-white/50 text-[calc(12px*var(--tz))] font-bold">{subtitle}</span>}
         <span className="text-white/50 text-[calc(12px*var(--tz))]">{totalText}</span>
         <button
@@ -2023,13 +2256,20 @@ function CrossYearView({ testid, scrollId, title, subtitle, totalText, emptyText
             // P5: exact visible weeks for the fetchPriority split.
             setVisibleThumbWeeks(weeks.slice(range.startIndex, range.endIndex + 1)
               .map((w) => `${w.datasetId}|${w.weekId}`));
+            // Package 2: All/Groups pre-decode parity — warm decode
+            // for visible + overscan cross-year cells already
+            // URL-resident (arrivals schedule themselves in storage).
+            hintCrossYearPredecode(
+              weeks.slice(Math.max(0, range.startIndex - 2), range.endIndex + 4)
+                .flatMap((w) => WEEKDAYS.map((dayName) => ({ datasetId: w.datasetId, weekId: w.weekId, dayName }))),
+            );
           }}
           defaultItemHeight={crossRowHeight}
           onScroll={(e) => {
             // Suppressed while restoring (a transient 0 must not
             // erase the saved place); otherwise throttled to
             // 250ms + flush on hide/unmount (scroll round D —
-            // was a sessionStorage write per frame).
+            // was a storage write per frame).
             noteGridScroll();
             const scroller = e.currentTarget;
             scroller.classList.add('sb-scrolling');
@@ -2124,7 +2364,7 @@ const AllYearDayCell = memo(function AllYearDayCell({ week, day, onOpen, matches
     <div
       data-testid={`all-day-cell-${week.datasetId}-${week.weekId}-${day.day}`}
       data-kb-cell data-kb-row={rowIndex} data-kb-col={colIndex} tabIndex={0}
-      role="button" aria-label={`${day.day}${day.date ? ` ${fmtGroupDate(day.date)}` : ''}, ${day.hasChart ? 'chart' : 'no chart'}. Press Enter to open`}
+      role="button" aria-label={`${day.day}${day.date ? ` ${fmtGroupDate(day.date)}` : ''}, ${day.hasChart ? 'chart' : 'no chart'}${evaluationAria(evaluation, day.rules ?? {}, week.params)}. Press Enter to open`}
       onClick={(e) => e.currentTarget.focus()}
       onDoubleClick={() => onOpen(week, day, thumb)}
       title="Double-click to open"
@@ -2135,7 +2375,7 @@ const AllYearDayCell = memo(function AllYearDayCell({ week, day, onOpen, matches
         front={(
         <div className={`absolute inset-0 rounded border overflow-hidden ${thumb || (day.hasChart && thumbState.key !== cellKey) ? 'border-outline-variant/50 bg-surface-container-lowest' : 'border-outline-variant/50 border-dashed bg-surface-container-lowest flex flex-col items-center justify-center gap-[calc(2px*var(--tz))]'}`} style={{ backfaceVisibility: 'hidden' }}>
           {thumb ? (
-            <img alt="" src={thumb} decoding="async" loading="eager" draggable={false} onError={onThumbError}
+            <img alt={`${day.day}${day.date ? ` ${fmtGroupDate(day.date)}` : ''} chart`} src={thumb} decoding="async" loading="eager" draggable={false} onError={onThumbError}
               fetchPriority={isVisibleThumbWeek(`${week.datasetId}|${week.weekId}`) ? 'high' : 'low'}
               className="w-full h-full object-contain opacity-90 hover:opacity-100" />
           ) : day.hasChart && thumbState.key !== cellKey ? (
@@ -2236,10 +2476,12 @@ function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDa
         data-testid="dataset-menu-btn"
         aria-label="Index and events"
         aria-haspopup="menu" aria-expanded={open}
+        onMouseEnter={preloadEventGrid}
+        onFocus={preloadEventGrid}
         onClick={() => setOpen((o) => !o)}
         className="appearance-none bg-black border border-black rounded-full pl-3 pr-7 py-1.5 text-[13px] font-label-md font-bold text-white focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer max-w-[200px] flex items-center gap-1"
       >
-        <span data-testid="dataset-menu-btn-label" className="truncate">{label}</span>
+        <span data-testid="dataset-menu-btn-label" className="truncate" title={label}>{label}</span>
         <span aria-hidden="true" className="material-symbols-outlined absolute right-2 top-1/2 -translate-y-1/2 text-[16px] text-white pointer-events-none">expand_more</span>
       </button>
       {open && (
@@ -2263,7 +2505,7 @@ function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDa
                   onClick={pick(() => onOpenDataset(idx))}
                   className={rowCls(isCurrent && !activeEventId)}
                 >
-                  <span className="truncate">{idx}</span>
+                  <span className="truncate" title={idx}>{idx}</span>
                 </button>
               );
             })}
@@ -2276,14 +2518,16 @@ function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDa
               <button
                 key={ev.id} role="menuitem"
                 data-testid={`menu-event-${ev.id}`}
+                onMouseEnter={preloadEventGrid}
+                onFocus={preloadEventGrid}
                 onClick={pick(() => onOpenEvent(ev))}
                 className={`${rowCls(activeEventId === ev.id)} flex-col !items-start !gap-0 py-2`}
               >
-                <span className="truncate w-full">{ev.name}</span>
+                <span className="truncate w-full" title={ev.name}>{ev.name}</span>
                 <span className="text-white/50 text-[11px] font-bold">{ev.index}</span>
               </button>
             ))}
-            <button role="menuitem" data-testid="menu-new-event" onClick={pick(onNewEvent)} className={rowCls(false)}>
+            <button role="menuitem" data-testid="menu-new-event" onMouseEnter={preloadEventGrid} onFocus={preloadEventGrid} onClick={pick(onNewEvent)} className={rowCls(false)}>
               <span className="text-[16px] font-black leading-none shrink-0 w-[18px] text-center">+</span>
               <span>New event</span>
             </button>
@@ -2472,11 +2716,12 @@ export default function WeeklyJournal() {
   const navigate = useNavigate();
   const search = searchParams.get('q') || '';
   const setSearch = useCallback((val) => {
-    // Stability round 4: mirror into sessionStorage so returning
+    // Stability round 4: mirror into view state so returning
     // from a cell (Back navigates to plain '/') restores the search
-    // instead of dropping it.
-    if (val) sessionStorage.setItem('sb_search', val);
-    else sessionStorage.removeItem('sb_search');
+    // instead of dropping it. B17: localStorage, so it also
+    // survives closing and reopening the app.
+    if (val) writeViewState('sb_search', val);
+    else removeViewState('sb_search');
     if (val) {
       setSearchParams({ q: val });
     } else {
@@ -2485,7 +2730,7 @@ export default function WeeklyJournal() {
   }, [setSearchParams]);
   useEffect(() => {
     if (!searchParams.get('q')) {
-      const saved = sessionStorage.getItem('sb_search');
+      const saved = readViewState('sb_search');
       if (saved) setSearchParams({ q: saved }, { replace: true });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2546,17 +2791,17 @@ export default function WeeklyJournal() {
     anchorRef: null, menuRef: weekCtxMenuRef,
   });
   const groupsMenuRect = useAnchorRect(groupsOpen, groupsAnchorRef);
-  // Selected group persists in sessionStorage (like All/Evaluation):
+  // Selected group persists in view state (like All/Evaluation):
   // entering a cell and coming back remounts the journal, and the
   // group must stay selected until the user changes it (reported
   // 2026-12-12 — it reset to the default index/year).
   const [activeGroupId, setActiveGroupId] = useState(() => {
-    const saved = sessionStorage.getItem('sb_active_group');
+    const saved = readViewState('sb_active_group');
     return saved && getGroups().some((g) => g.id === saved) ? saved : null;
   });
   useEffect(() => {
-    if (activeGroupId) sessionStorage.setItem('sb_active_group', activeGroupId);
-    else sessionStorage.removeItem('sb_active_group');
+    if (activeGroupId) writeViewState('sb_active_group', activeGroupId);
+    else removeViewState('sb_active_group');
   }, [activeGroupId]);
   // Round 19 (B-M2): seed from the module scan cache so returning
   // from a cell paints matches immediately (no Loading flash/rescan)
@@ -2579,13 +2824,13 @@ export default function WeeklyJournal() {
   const activeGroup = groups.find((g) => g.id === activeGroupId) ?? null;
 
   // Year = All: the years' rows stacked in the normal table, latest
-  // year first (scanIndexStack). Persisted in sessionStorage
+  // year first (scanIndexStack). Persisted in view state
   // (like viewMode): opening a cell and coming back remounts the
   // journal, and All must still be selected on return (reported
   // 2026-12-12 — it fell back to a single year).
-  const [allYears, setAllYears] = useState(() => sessionStorage.getItem('sb_all_years') === '1');
+  const [allYears, setAllYears] = useState(() => readViewState('sb_all_years') === '1');
   useEffect(() => {
-    sessionStorage.setItem('sb_all_years', allYears ? '1' : '0');
+    writeViewState('sb_all_years', allYears ? '1' : '0');
   }, [allYears]);
   const [allYearsStack, setAllYearsStack] = useState(
     () => peekUiScan(`stack|${getCurrentDataset().index}`) ?? null,
@@ -2596,14 +2841,14 @@ export default function WeeklyJournal() {
     // Round 25 B17: shape-validate the restored filter — a stale/
     // damaged value used to flow into the row filter unchecked.
     try {
-      const saved = sessionStorage.getItem('sb_date_filter');
+      const saved = readViewState('sb_date_filter');
       const v = saved ? JSON.parse(saved) : null;
       const iso = (x) => typeof x === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x);
       if (v?.type === 'date' && iso(v.date)) return { type: 'date', date: v.date };
       if (v?.type === 'range' && iso(v.from) && iso(v.to) && v.from <= v.to) {
         return { type: 'range', from: v.from, to: v.to };
       }
-      if (saved) sessionStorage.removeItem('sb_date_filter');
+      if (saved) removeViewState('sb_date_filter');
       return null;
     } catch {
       return null;
@@ -2611,7 +2856,7 @@ export default function WeeklyJournal() {
   });
 
   const [tableZoom, setTableZoom] = useState(() => {
-    const saved = sessionStorage.getItem('sb_zoom');
+    const saved = readViewState('sb_zoom');
     const parsed = saved ? parseFloat(saved) : 1.0;
     // Scan fix #31: the clamp here used to accept up to 4.0 while
     // zoomIn caps at 3.0 (and '+' disables at >= 4.0) — a saved 3.5
@@ -2626,15 +2871,15 @@ export default function WeeklyJournal() {
 
   // Charts vs Evaluation view: 'charts' keeps the current grid;
   // 'evaluation' flips every day cell to its rule-check report.
-  // Persisted in sessionStorage (same pattern as sb_zoom): the journal
+  // Persisted in view state (same pattern as sb_zoom): the journal
   // remounts when the user comes back from a cell, and a plain useState
   // default would reset the mode to Charts on every return trip.
   const [viewMode, setViewMode] = useState(() =>
-    sessionStorage.getItem('sb_view_mode') === 'evaluation' ? 'evaluation' : 'charts',
+    readViewState('sb_view_mode') === 'evaluation' ? 'evaluation' : 'charts',
   );
   const evaluation = viewMode === 'evaluation';
   useEffect(() => {
-    sessionStorage.setItem('sb_view_mode', viewMode);
+    writeViewState('sb_view_mode', viewMode);
   }, [viewMode]);
   // True only until the first mount commits: a zoom change remounts
   // Virtuoso (key={tableZoom} below) and must NOT re-apply
@@ -2692,18 +2937,36 @@ export default function WeeklyJournal() {
   }, [scrollParent]);
   const scrollPos = useRef({ top: 0, left: 0 });
 
-  const targetWeekId = location.state?.returnWeekId || sessionStorage.getItem('sb_last_week_id');
-  const targetDay = location.state?.returnDay || sessionStorage.getItem('sb_last_day');
+  // B17: the return target now survives restart (localStorage), so
+  // validate it like the other restored state: a dataset that no
+  // longer exists (deleted, or replaced by an import) or a
+  // non-weekday day must not hijack a fresh open — drop the stale
+  // target instead of highlighting/scrolling to a wrong cell.
+  const rawTargetWeekId = location.state?.returnWeekId || readViewState('sb_last_week_id');
+  const rawTargetDay = location.state?.returnDay || readViewState('sb_last_day');
   // Round 24 B15: week ids repeat across datasets — the return
   // target carries its dataset so All-years highlight/initial
   // index cannot land on the same week id in the wrong year.
-  const targetDatasetId = location.state?.returnDatasetId || sessionStorage.getItem('sb_last_dataset_id');
+  const rawTargetDatasetId = location.state?.returnDatasetId || readViewState('sb_last_dataset_id');
+  const targetStale = Boolean(rawTargetWeekId) && (
+    (rawTargetDatasetId && !getDatasets().some((d) => d.id === rawTargetDatasetId))
+    || (rawTargetDay && !WEEKDAYS.includes(rawTargetDay))
+  );
+  const targetWeekId = targetStale ? null : rawTargetWeekId;
+  const targetDay = targetStale ? null : rawTargetDay;
+  const targetDatasetId = targetStale ? null : rawTargetDatasetId;
+  useEffect(() => {
+    if (!targetStale) return;
+    removeViewState('sb_last_week_id');
+    removeViewState('sb_last_day');
+    removeViewState('sb_last_dataset_id');
+  }, [targetStale]);
 
-  const isRestoringRef = useRef(Boolean(sessionStorage.getItem('sb_scroll_left') || sessionStorage.getItem('sb_scroll_top') || targetWeekId));
+  const isRestoringRef = useRef(Boolean(readViewState('sb_scroll_left') || readViewState('sb_scroll_top') || targetWeekId));
   // Scan fix #25: epoch for the scroll-restore loop below — a dataset
   // switch bumps it to cancel an in-flight restore of the OLD list's
   // position (the loop reads its targets once, so removing the
-  // sessionStorage keys alone would not stop it).
+  // saved keys alone would not stop it).
   const restoreEpochRef = useRef(0);
 
   // No Lenis here: the journal grid uses NATIVE scrolling. Virtuoso is
@@ -2739,17 +3002,17 @@ export default function WeeklyJournal() {
       if (!preserveSearch) {
         clearSearch();
         setDateFilter(null);
-        sessionStorage.removeItem('sb_date_filter');
+        removeViewState('sb_date_filter');
       }
-      sessionStorage.removeItem('sb_last_week_id');
-      sessionStorage.removeItem('sb_last_day');
-      sessionStorage.removeItem('sb_last_dataset_id');
+      removeViewState('sb_last_week_id');
+      removeViewState('sb_last_day');
+      removeViewState('sb_last_dataset_id');
       // Scan fix #25: the old dataset's scroll position must not be
       // restored onto the new one. Remove the saved keys AND cancel
       // the in-flight restore loop (it captured its targets when it
       // started, so the key removal alone would not stop it).
-      sessionStorage.removeItem('sb_scroll_top');
-      sessionStorage.removeItem('sb_scroll_left');
+      removeViewState('sb_scroll_top');
+      removeViewState('sb_scroll_left');
       restoreEpochRef.current++;
       isRestoringRef.current = false;
       if (!preserveSearch) scrollContainerRef.current?.scrollTo({ top: 0, left: 0 });
@@ -2774,10 +3037,10 @@ export default function WeeklyJournal() {
 
   // ── Events: freeform grids, separate from Index × Year datasets ──
   const [events, setEvents] = useState(() => getEvents());
-  const [activeEventId, setActiveEventId] = useState(() => sessionStorage.getItem('sb_active_event'));
+  const [activeEventId, setActiveEventId] = useState(() => readViewState('sb_active_event'));
   useEffect(() => {
-    if (activeEventId) sessionStorage.setItem('sb_active_event', activeEventId);
-    else sessionStorage.removeItem('sb_active_event');
+    if (activeEventId) writeViewState('sb_active_event', activeEventId);
+    else removeViewState('sb_active_event');
   }, [activeEventId]);
   const [showNewEvent, setShowNewEvent] = useState(false);
   const activeEvent = events.find((e) => e.id === activeEventId) ?? null;
@@ -2789,6 +3052,19 @@ export default function WeeklyJournal() {
     }
   }, [activeEventId, events]);
   const eventMode = activeEvent !== null;
+  // Package 2: idle-prefetch the event chunk after first paint
+  // when events exist (intent prefetch covers the no-events-yet
+  // create path). Restored event mode loads it immediately via
+  // lazy() behind the fallback — no journal flash.
+  useEffect(() => {
+    if (eventMode || events.length === 0) return undefined;
+    if (typeof window.requestIdleCallback === 'function') {
+      const id = window.requestIdleCallback(() => preloadEventGrid(), { timeout: 3000 });
+      return () => window.cancelIdleCallback?.(id);
+    }
+    const t = setTimeout(preloadEventGrid, 1500);
+    return () => clearTimeout(t);
+  }, [eventMode, events.length]);
   const eventGridRef = useRef(null);
   const refreshEvents = useCallback(() => setEvents(getEvents()), []);
   const openEvent = useCallback((ev) => {
@@ -2871,6 +3147,7 @@ export default function WeeklyJournal() {
     if (!window.confirm(`Delete the group "${g?.name ?? ''}"? The saved search will be removed; no charts are deleted.`)) return;
     try { await deleteGroup(id); } catch { alert('Could not delete the group. Please try again.'); return; }
     refreshGroups();
+    removeViewState(`sb_cross_scroll_group-view_${id}`); // B17: no orphan scroll keys in localStorage
     if (id === activeGroupId) { setActiveGroupId(null); setGroupMatches(null); }
   }, [activeGroupId, groups, refreshGroups]);
   const renameCancelledRef = useRef(false);
@@ -2890,8 +3167,8 @@ export default function WeeklyJournal() {
     const epoch = ++groupNavEpochRef.current;
     const container = document.querySelector('[data-testid="main-scroll-container"]');
     if (container) {
-      sessionStorage.setItem('sb_scroll_top', container.scrollTop.toString());
-      sessionStorage.setItem('sb_scroll_left', container.scrollLeft.toString());
+      writeViewState('sb_scroll_top', container.scrollTop.toString());
+      writeViewState('sb_scroll_left', container.scrollLeft.toString());
     }
     if (week.datasetId !== currentDataset.id) {
       await handleSwitchDataset(week.datasetId, { preserveSearch: true });
@@ -2905,9 +3182,9 @@ export default function WeeklyJournal() {
     // Round 19 (B-H2): no full-original await — navigate with the
     // cell's thumbnail as placeholder; medium upgrades inline, the
     // original loads only for fullscreen.
-    sessionStorage.setItem('sb_last_week_id', week.weekId);
-    sessionStorage.setItem('sb_last_day', dayEntry.day);
-    sessionStorage.setItem('sb_last_dataset_id', week.datasetId);
+    writeViewState('sb_last_week_id', week.weekId);
+    writeViewState('sb_last_day', dayEntry.day);
+    writeViewState('sb_last_dataset_id', week.datasetId);
     const [weekStart = '', weekEnd = ''] = (week.label || '').split(' – ');
     navigate(`/trade/${week.weekId}`, {
       state: {
@@ -2924,8 +3201,8 @@ export default function WeeklyJournal() {
   useEffect(() => {
     if (!scrollParent) return;
 
-    const savedLeft = sessionStorage.getItem('sb_scroll_left');
-    const savedTop = sessionStorage.getItem('sb_scroll_top');
+    const savedLeft = readViewState('sb_scroll_left');
+    const savedTop = readViewState('sb_scroll_top');
     const targetLeft = savedLeft ? parseFloat(savedLeft) : null;
     const targetTop = savedTop ? parseFloat(savedTop) : null;
 
@@ -3020,15 +3297,28 @@ export default function WeeklyJournal() {
         return;
       }
 
-      if (restored && !targetWeekId && attempts >= 3) {
-        finishRestore();
-        return;
-      }
       // View rendered and position applied, cell simply not in the
       // current filter — stop once loading placeholders are gone.
       // Round 19 (B-M2): probe the status node, not a textContent
-      // walk of the whole grid every frame.
+      // walk of the whole grid every frame. B17 restart: the
+      // no-target finish must also wait out loading — restoring
+      // into a still-loading All-years stack clamped scrollTop to
+      // ~0 and finished before the rows arrived, losing the place.
       const stillLoading = !!container.querySelector('[data-testid="group-view"] [role="status"], [data-testid="all-years-view"] [role="status"]');
+      // B17 restart: Virtuoso's total height grows as rows measure,
+      // so an early assignment can clamp far short of the target
+      // (measured: 66px of 1500px in All-years). Only finish once
+      // the target is actually reached, or after ~60 frames clamped
+      // against a genuinely shorter list.
+      const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+      const reachedTop = targetTop === null || isNaN(targetTop)
+        || container.scrollTop >= Math.min(targetTop, maxTop) - 2;
+      const clampedShort = targetTop !== null && !isNaN(targetTop) && targetTop > maxTop + 2;
+      if (restored && !targetWeekId && attempts >= 3 && !stillLoading
+        && reachedTop && (!clampedShort || attempts >= 60)) {
+        finishRestore();
+        return;
+      }
       if (restored && targetWeekId && !stillLoading && attempts >= 30) {
         finishRestore();
         return;
@@ -3084,21 +3374,21 @@ export default function WeeklyJournal() {
     return () => {
       const el = scrollContainerRef.current;
       if (el?.isConnected && !isRestoringRef.current) {
-        sessionStorage.setItem('sb_scroll_top', el.scrollTop.toString());
-        sessionStorage.setItem('sb_scroll_left', el.scrollLeft.toString());
+        writeViewState('sb_scroll_top', el.scrollTop.toString());
+        writeViewState('sb_scroll_left', el.scrollLeft.toString());
       }
     };
   }, []);
 
   useEffect(() => {
-    sessionStorage.setItem('sb_zoom', tableZoom.toString());
+    writeViewState('sb_zoom', tableZoom.toString());
   }, [tableZoom]);
 
   useEffect(() => {
     if (dateFilter) {
-      sessionStorage.setItem('sb_date_filter', JSON.stringify(dateFilter));
+      writeViewState('sb_date_filter', JSON.stringify(dateFilter));
     } else {
-      sessionStorage.removeItem('sb_date_filter');
+      removeViewState('sb_date_filter');
     }
   }, [dateFilter]);
 
@@ -3110,8 +3400,8 @@ export default function WeeklyJournal() {
     const pending = w.pending;
     w.pending = null;
     if (pending && pending.el.isConnected) {
-      sessionStorage.setItem('sb_scroll_top', pending.top.toString());
-      sessionStorage.setItem('sb_scroll_left', pending.left.toString());
+      writeViewState('sb_scroll_top', pending.top.toString());
+      writeViewState('sb_scroll_left', pending.left.toString());
       w.last = Date.now();
     }
   }, []);
@@ -3231,7 +3521,7 @@ export default function WeeklyJournal() {
     // Same again for the GoTo date filter: a new empty week has no
     // trade dates, so the filter hid it and + looked broken.
     setDateFilter(null);
-    sessionStorage.removeItem('sb_date_filter');
+    removeViewState('sb_date_filter');
 
     // Scroll the new row into view
     setTimeout(() => {
@@ -3264,7 +3554,7 @@ export default function WeeklyJournal() {
     clearSearch();
     clearGroup();
     setDateFilter(null);
-    sessionStorage.removeItem('sb_date_filter');
+    removeViewState('sb_date_filter');
 
     // The new row sits next to the clicked row, which is already
     // visible, so only scroll when it landed off-screen.
@@ -3632,10 +3922,25 @@ export default function WeeklyJournal() {
       .slice(Math.max(0, range.startIndex - 2), range.endIndex + 7)
       .map((t) => (allYearsRef.current ? t.weekId : t.id));
     if (ids.length) setThumbPriorityWeeks(ids);
+    if (allYearsRef.current) {
+      // Package 2: All-years pre-decode parity (see CrossYearView).
+      hintCrossYearPredecode(
+        list.slice(Math.max(0, range.startIndex - 2), range.endIndex + 7)
+          .flatMap((w) => WEEKDAYS.map((dayName) => ({ datasetId: w.datasetId, weekId: w.weekId, dayName }))),
+      );
+    }
     // P5: exact visible slice (no overscan) for fetchPriority.
     setVisibleThumbWeeks(list
       .slice(range.startIndex, range.endIndex + 1)
       .map((t) => (allYearsRef.current ? `${t.datasetId}|${t.weekId}` : t.id)));
+    if (!allYearsRef.current) {
+      // Package 2 P8: idle visible-row medium pass (bounded,
+      // scroll-yielding in storage) so a detail open after a
+      // fling/backfill is instant-medium, not an upgrade.
+      scheduleVisibleMediumPreload(
+        list.slice(range.startIndex, range.endIndex + 1).map((t) => t.id),
+      );
+    }
   }, []);
 
   return (
@@ -3651,7 +3956,7 @@ export default function WeeklyJournal() {
           event={activeEvent}
           onClose={() => setShowSettings(false)}
           onRenamed={() => refreshEvents()}
-          onDeleted={() => { refreshEvents(); closeEvent(); setShowSettings(false); }}
+          onDeleted={() => { if (activeEvent) removeViewState(`sb_event_detail_${activeEvent.id}`); refreshEvents(); closeEvent(); setShowSettings(false); }}
         />
       ) : (
         <SettingsModal onClose={() => setShowSettings(false)} />
@@ -3702,7 +4007,8 @@ export default function WeeklyJournal() {
               <span className="font-headline-lg text-headline-lg font-bold text-primary shrink-0 max-[1150px]:hidden">Snowball</span>
 
               {/* Inline search bar — matte black with bold white text, like the header buttons */}
-              <SearchBox ref={searchBoxRef} committed={search} onCommit={setSearch} disabled={!!activeGroup} draftRef={searchDraftRef} />
+              <SearchBox ref={searchBoxRef} committed={search} onCommit={setSearch} disabled={!!activeGroup} draftRef={searchDraftRef}
+                placeholder={eventMode ? 'Search event… tag=gapup + word' : undefined} />
               {search && parsedQuery && !eventMode && !activeGroup && (
                 <span aria-live="polite" data-testid="search-matched-count" className="text-[11px] font-label-sm text-on-surface-variant shrink-0 whitespace-nowrap">
                   {matchedDayCount} matched
@@ -3763,7 +4069,7 @@ export default function WeeklyJournal() {
                       // no effect in the All-years view). The menu
                       // entry point is gone, so the year pill does it.
                       setDateFilter(null);
-                      sessionStorage.removeItem('sb_date_filter');
+                      removeViewState('sb_date_filter');
                       setAllYears(true);
                       return;
                     }
@@ -3794,6 +4100,7 @@ export default function WeeklyJournal() {
                   aria-label="Chart groups"
                   aria-haspopup="dialog" aria-expanded={groupsOpen}
                   onClick={() => setGroupsOpen((o) => !o)}
+                  title={activeGroup ? activeGroup.name : undefined}
                   className="appearance-none bg-black border border-black rounded-full pl-3 pr-7 py-1.5 text-[13px] font-label-md font-bold text-white focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer max-w-[180px] truncate"
                 >
                   {activeGroup ? activeGroup.name : 'None'}
@@ -3839,7 +4146,7 @@ export default function WeeklyJournal() {
                               className={`flex-1 min-w-0 flex items-center gap-2 px-2 py-2 text-left text-[13px] font-bold ${g.id === activeGroupId ? 'text-white' : 'text-white/80'}`}
                             >
                               {g.id === activeGroupId && <span className="shrink-0">✓</span>}
-                              <span className="truncate">{g.name}</span>
+                              <span className="truncate" title={g.name}>{g.name}</span>
                               <span className="ml-auto shrink-0 text-[11px] font-bold text-white/50 tabular-nums">
                                 {groupCounts[g.id] ?? '…'}
                               </span>
@@ -4003,7 +4310,9 @@ export default function WeeklyJournal() {
                   the workspace height — MED28 double scroll) */}
               <div className="w-full h-full">
               {eventMode ? (
-                <EventGrid key={activeEvent.id} ref={eventGridRef} event={activeEvent} search={search} zoom={tableZoom} />
+                <Suspense fallback={<EventGridFallback />}>
+                  <EventGrid key={activeEvent.id} ref={eventGridRef} event={activeEvent} search={search} zoom={tableZoom} />
+                </Suspense>
               ) : activeGroup ? (
                 <CrossYearView
                   testid="group-view"

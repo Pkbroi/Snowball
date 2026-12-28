@@ -64,6 +64,13 @@ test.describe('Hover-intent preload (perf step 9)', () => {
     expect(await mediumOf(page, 'Tuesday')).toBeNull();
   });
 
+  test('Package 2: keyboard focus intent pre-generates the medium', async ({ page }) => {
+    const cell = page.locator('[data-testid="day-cell-week-hover-0-Tuesday"]');
+    await cell.focus();
+    await expect.poll(() => mediumOf(page, 'Tuesday'), { timeout: 10000 }).toBeTruthy();
+    expect(await mediumOf(page, 'Monday')).toBeNull();
+  });
+
   test('a quick pass over a cell does not preload its medium', async ({ page }) => {
     const cell = page.locator('[data-testid="day-cell-week-hover-0-Monday"]');
     const box = await cell.boundingBox();

@@ -27,7 +27,7 @@ async function seed(page, entries, activeGroup = null) {
   await page.evaluate(async ({ j, g }) => {
     const s = await import('/src/data/storage.js');
     await s.importDatabase(j);
-    if (g) sessionStorage.setItem('sb_active_group', g);
+    if (g) localStorage.setItem('sb_active_group', g);
   }, { j: JSON.stringify(entries), g: activeGroup });
   await page.reload();
 }
@@ -68,7 +68,7 @@ test('HIGH3: group scroll place survives zoom, rename and group switch (keyed by
   expect(before).toBeGreaterThan(2500);
   // Saved under the group id, never under its title.
   const savedKeys = await page.evaluate(() =>
-    Object.keys(sessionStorage).filter((k) => k.startsWith('sb_cross_scroll_')));
+    Object.keys(localStorage).filter((k) => k.startsWith('sb_cross_scroll_')));
   expect(savedKeys).toContain('sb_cross_scroll_group-view_grp-a');
   expect(savedKeys.some((k) => k.includes('Loss days'))).toBeFalsy();
 

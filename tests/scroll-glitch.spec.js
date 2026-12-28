@@ -88,7 +88,7 @@ test.describe('Scroll glitch rounds A–D', () => {
     await container.evaluate((el) => { el.scrollTop = 400; el.dispatchEvent(new Event('scroll')); });
     await expect(container).toHaveClass(/sb-scrolling/);
     await page.waitForTimeout(600);
-    const saved = await page.evaluate(() => sessionStorage.getItem('sb_scroll_top'));
+    const saved = await page.evaluate(() => localStorage.getItem('sb_scroll_top'));
     expect(Number(saved)).toBeGreaterThan(0);
   });
 });

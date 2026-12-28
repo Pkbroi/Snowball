@@ -3,8 +3,35 @@ import { useState, useEffect, useCallback, lazy, Suspense } from 'react';
 import { initStorage } from './data/storage.js';
 import ErrorBoundary from './components/ErrorBoundary.jsx';
 
-const WeeklyJournal = lazy(() => import('./pages/WeeklyJournal.jsx'));
-const TradeDetail   = lazy(() => import('./pages/TradeDetail.jsx'));
+/* Package 2 (startup): start the journal chunk download/parse in
+ * PARALLEL with initStorage instead of after it. Routes render only
+ * once metadata resolves, so the lazy import used to begin then —
+ * chunk fetch+parse serialised behind the IndexedDB phase on every
+ * cold launch. The preload below fires the same import alongside
+ * initStorage; lazy() consumes the identical promise, so error
+ * boundary / retry semantics are unchanged (a failed chunk still
+ * rejects into the boundary; the preload branch swallows its own
+ * copy so there is no unhandled rejection before Routes mount).
+ * TradeDetail stays lazy — preloaded only on a #/trade/ deep link,
+ * where it is the first screen. */
+let weeklyJournalPromise = null;
+const preloadWeeklyJournal = () => {
+  if (!weeklyJournalPromise) {
+    weeklyJournalPromise = import('./pages/WeeklyJournal.jsx');
+    weeklyJournalPromise.catch(() => {});
+  }
+  return weeklyJournalPromise;
+};
+let tradeDetailPromise = null;
+const preloadTradeDetail = () => {
+  if (!tradeDetailPromise) {
+    tradeDetailPromise = import('./pages/TradeDetail.jsx');
+    tradeDetailPromise.catch(() => {});
+  }
+  return tradeDetailPromise;
+};
+const WeeklyJournal = lazy(preloadWeeklyJournal);
+const TradeDetail   = lazy(preloadTradeDetail);
 
 export default function App() {
   const [loading, setLoading] = useState(true);
@@ -40,6 +67,9 @@ export default function App() {
     // afterwards in the background (perf step 6) — the journal paints
     // immediately and cells fill in as their thumbnails arrive, instead
     // of the old "Preparing images…" screen blocking on every thumb.
+    // Package 2: chunk preloads run beside the metadata phase.
+    preloadWeeklyJournal();
+    if (window.location.hash.startsWith('#/trade/')) preloadTradeDetail();
     settleLoad(initStorage());
   }, [settleLoad]);
 

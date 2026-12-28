@@ -47,8 +47,8 @@ test.describe('Trade reload / deep link (bug 5)', () => {
     await expect(page.getByTestId('original-badge')).toContainText('800 × 450', { timeout: 10000 });
     const tradeUrl = page.url();
 
-    // A new tab has a fresh sessionStorage — no last-visited day — so
-    // the rebuild must pick the first day with content (Monday).
+    // The last-visited day was Monday (the cell just opened), so the
+    // rebuild in a fresh tab picks Monday, the first day with content.
     const page2 = await context.newPage();
     await page2.goto(tradeUrl);
     await expect(page2.getByText('Trade not found')).toHaveCount(0);

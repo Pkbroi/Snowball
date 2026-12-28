@@ -1565,5 +1565,91 @@ export const parseBackup = async (
     }
   }
 
-  return { otherEntries, imageBlobs, importTargetId, wipeAll, wipePrefix, skippedEmptyImages, warnings: summariseWarnings(warnings), keptGlobals: [...keptGlobalKeys] };
+  return {
+    otherEntries, imageBlobs, importTargetId, wipeAll, wipePrefix,
+    skippedEmptyImages, warnings: summariseWarnings(warnings),
+    keptGlobals: [...keptGlobalKeys],
+    // Backup trust UX: what the preview/verify summary reports.
+    // manifestVersion null = no manifest (old file, warned above);
+    // checksumsVerified false only when a manifest exists but this
+    // browser could not run SHA-256 (also warned above). A checksum
+    // MISMATCH throws, so reaching here with a manifest means every
+    // listed entry verified.
+    manifestVersion: manifestEntry ? manifestEntry[1].v : null,
+    checksumsVerified: Boolean(manifestEntry) && !cryptoUnavailable,
+  };
 };
+
+/** Human summary of a parsed backup for the verify result and the
+ *  import preview (counts shown BEFORE anything is wiped). Pure:
+ *  reads only the parse result. For a whole-database backup the
+ *  counts are exactly the file's contents. For a single-dataset
+ *  backup, groups/events were merged with the current ones during
+ *  parsing (round 13 M3), so those two counts are the post-import
+ *  totals; the preview says so. Weeks = distinct weeks carrying
+ *  data in the file (week documents, extra-week rows, or charts) —
+ *  the static base weeks live in the app, not the backup. */
+export function summariseParsedBackup(parsed, { knownDatasets = [] } = {}) {
+  const other = parsed?.otherEntries ?? [];
+  const images = parsed?.imageBlobs instanceof Map
+    ? [...parsed.imageBlobs.keys()]
+    : Object.keys(parsed?.imageBlobs ?? {});
+  const entry = (key) => other.find(([k]) => k === key)?.[1];
+
+  const registry = entry('sb_datasets');
+  let datasets;
+  if (Array.isArray(registry) && registry.length) {
+    datasets = registry.map((d) => ({ id: d.id, label: `${d.index} · ${d.year}` }));
+  } else if (parsed?.importTargetId) {
+    const known = knownDatasets.find((d) => d.id === parsed.importTargetId);
+    datasets = [{
+      id: parsed.importTargetId,
+      label: known ? `${known.index} · ${known.year}` : parsed.importTargetId,
+    }];
+  } else {
+    datasets = [];
+  }
+
+  const weekKeys = new Set();
+  for (const [k, v] of other) {
+    const wk = /^sb_ds_(.+?)__wk_(.+)$/.exec(k);
+    if (wk) { weekKeys.add(`${wk[1]}|${wk[2]}`); continue; }
+    const extra = /^sb_ds_(.+?)__extra_weeks$/.exec(k);
+    if (extra && Array.isArray(v)) {
+      for (const w of v) if (w && typeof w.id === 'string') weekKeys.add(`${extra[1]}|${w.id}`);
+    }
+  }
+  let charts = 0;
+  let eventPictures = 0;
+  for (const k of images) {
+    if (k.startsWith('sb_ev_')) { eventPictures++; continue; }
+    charts++;
+    const img = /^sb_ds_(.+?)__img_(.+)_(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)$/.exec(k);
+    if (img) weekKeys.add(`${img[1]}|${img[2]}`);
+  }
+
+  const groupsEntry = entry('sb_groups');
+  const eventsEntry = entry('sb_events');
+  const eventGridIds = new Set(
+    other.filter(([k]) => k.startsWith('sb_ev_') && !isImageKey(k) && !isDerivedKey(k))
+      .map(([k]) => k.slice('sb_ev_'.length)),
+  );
+
+  return {
+    scope: parsed?.wipeAll ? 'whole' : 'single',
+    datasets,
+    datasetCount: datasets.length,
+    weeks: weekKeys.size,
+    charts,
+    eventPictures,
+    events: Array.isArray(eventsEntry) ? eventsEntry.length : eventGridIds.size,
+    groups: Array.isArray(groupsEntry) ? groupsEntry.length : 0,
+    warnings: parsed?.warnings ?? [],
+    skippedEmptyImages: parsed?.skippedEmptyImages ?? [],
+    manifestVersion: parsed?.manifestVersion ?? null,
+    checksumsVerified: Boolean(parsed?.checksumsVerified),
+    checksumStatus: parsed?.manifestVersion == null
+      ? 'none'
+      : (parsed.checksumsVerified ? 'verified' : 'unverified'),
+  };
+}

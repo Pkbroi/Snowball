@@ -24,7 +24,7 @@ test('200-week group virtualises, orders naturally, arrows cross unmounted rows'
   await page.evaluate(async (j) => {
     const s = await import('/src/data/storage.js');
     await s.importDatabase(j);
-    sessionStorage.setItem('sb_active_group', 'grp-big');
+    localStorage.setItem('sb_active_group', 'grp-big');
   }, JSON.stringify(entries));
   await page.reload();
   await expect(page.getByTestId('group-view')).toBeVisible({ timeout: 30000 });

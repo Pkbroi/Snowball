@@ -118,6 +118,65 @@ img { -webkit-user-drag: none; user-drag: none; }
   font-style: normal !important;
 }
 
+/* Remarks toolbar unhide: the global rule above hides every Quill
+   toolbar (the notes editor is toolbar-less by config, so nothing
+   shows there), but the remarks modal configures a full toolbar
+   that was being hidden with it. Scope the unhide to the remarks
+   editor only — its configured controls, in the existing dark
+   theme, no new controls. */
+.remarks-editor .ql-toolbar.ql-snow {
+  display: block !important;
+  padding: 4px 0 8px !important;
+}
+.remarks-editor .ql-snow .ql-picker-label { padding-left: 0 !important; }
+.remarks-editor .ql-snow .ql-picker-options {
+  background-color: #212121 !important;
+  border: 1px solid #262626 !important;
+  box-shadow: 0 8px 24px rgba(0,0,0,.6) !important;
+}
+.remarks-editor .ql-snow .ql-picker-item { color: #ececec !important; }
+.remarks-editor .ql-snow .ql-picker-item:hover,
+.remarks-editor .ql-snow .ql-picker-item.ql-selected { color: #ffffff !important; }
+.remarks-editor .ql-snow button:hover .ql-stroke,
+.remarks-editor .ql-snow button.ql-active .ql-stroke { stroke: #ffffff !important; }
+.remarks-editor .ql-snow button:hover .ql-fill,
+.remarks-editor .ql-snow button.ql-active .ql-fill { fill: #ffffff !important; }
+.remarks-editor .ql-snow .ql-tooltip {
+  background-color: #212121 !important;
+  border: 1px solid #262626 !important;
+  box-shadow: 0 8px 24px rgba(0,0,0,.6) !important;
+  color: #ececec !important;
+}
+.remarks-editor .ql-snow .ql-tooltip input[type="text"] {
+  background-color: #000000 !important;
+  border: 1px solid #262626 !important;
+  color: #ececec !important;
+}
+.remarks-editor .ql-snow .ql-tooltip a { color: #ffffff !important; }
+
+/* Invisible batch: sub-24px controls get a 24px hit area from a
+   centred pseudo-element — no layout move, no visual change.
+   Static controls need positioning for the pseudo; absolutely
+   positioned ones keep their Tailwind placement (this unlayered
+   rule would otherwise override the layered utility). */
+.sb-hit-24:not(.absolute) { position: relative; }
+.sb-hit-24::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 24px;
+  height: 24px;
+  transform: translate(-50%, -50%);
+}
+/* Hover-only controls also show where hover does not exist
+   (touch / coarse pointer); focus-within reveals are in the
+   components' class lists. */
+@media (hover: none), (pointer: coarse) {
+  .sb-hover-reveal { opacity: 1 !important; }
+  .sb-hover-reveal-60 { opacity: 0.6 !important; }
+}
+
 /* ─── Scroll performance: compositor hints ─── */
 [data-testid="main-scroll-container"] {
   /* Prevent Windows scroll-chain stutter when reaching list edges */

@@ -56,7 +56,8 @@ function ImageResizeHandler({ quillRef }) {
     // "clicked outside" and use to dismiss the overlay. Skip that once.
     let justDragged = false;
 
-    const HANDLE_SIZE = 10;
+    const HANDLE_SIZE = 10; // visual size; the hit box is 24px (invisible batch)
+    const HANDLE_HIT = 24;
 
     const removeOverlay = () => {
       if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay);
@@ -67,12 +68,23 @@ function ImageResizeHandler({ quillRef }) {
     const makeHandle = (cursor, key) => {
       const h = document.createElement('div');
       h.dataset.handle = key;
+      h.title = 'Drag to resize picture';
+      // 24px transparent hit box centred on the same point; the
+      // visible 10px handle rides centred inside it, unmoved.
       h.style.cssText = `
-        position:absolute; width:${HANDLE_SIZE}px; height:${HANDLE_SIZE}px;
-        background:#ececec; border:1.5px solid #fff; border-radius:2px;
-        cursor:${cursor}; box-shadow:0 1px 3px rgba(0,0,0,.5);
-        z-index:9999; transform:translate(-50%,-50%);
+        position:absolute; width:${HANDLE_HIT}px; height:${HANDLE_HIT}px;
+        cursor:${cursor}; z-index:9999; transform:translate(-50%,-50%);
       `;
+      const visual = document.createElement('div');
+      visual.setAttribute('aria-hidden', 'true');
+      visual.style.cssText = `
+        position:absolute; left:50%; top:50%;
+        width:${HANDLE_SIZE}px; height:${HANDLE_SIZE}px;
+        background:#ececec; border:1.5px solid #fff; border-radius:2px;
+        box-shadow:0 1px 3px rgba(0,0,0,.5);
+        transform:translate(-50%,-50%); pointer-events:none;
+      `;
+      h.appendChild(visual);
       return h;
     };
 
@@ -151,6 +163,7 @@ function ImageResizeHandler({ quillRef }) {
 
       // × button at the top-right corner — deletes the picture.
       const delBtn = document.createElement('button');
+      delBtn.className = 'sb-hit-24';
       delBtn.dataset.testid = 'notes-img-delete';
       delBtn.title = 'Delete this picture';
       delBtn.setAttribute('aria-label', 'Delete this picture');

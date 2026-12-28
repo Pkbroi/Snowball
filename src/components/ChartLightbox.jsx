@@ -32,6 +32,7 @@ const AnnMark = memo(function AnnMark({ a, selected, menuOpen, annTool, focus, h
     role: a.type === 'comment' ? 'group' : 'button',
     'aria-pressed': a.type === 'comment' ? undefined : selected,
     'aria-label': label,
+    title: 'Right-click for mark options',
     onFocus: (e) => { if (e.target === e.currentTarget) h.markFocus(a); },
     onKeyDown: (e) => h.markKeyDown(e, a),
   };
@@ -46,7 +47,7 @@ const AnnMark = memo(function AnnMark({ a, selected, menuOpen, annTool, focus, h
         title="Delete this mark"
         onPointerDown={(e) => e.stopPropagation()}
         onClick={(e) => { e.stopPropagation(); h.deleteAnn(a.id); }}
-        className={`absolute z-10 pointer-events-auto flex items-center justify-center rounded-full bg-black text-white ring-1 ring-white shadow-md ${positionClass}`}
+        className={`sb-hit-24 absolute z-10 pointer-events-auto flex items-center justify-center rounded-full bg-black text-white ring-1 ring-white shadow-md ${positionClass}`}
         style={{ width: 'calc(20px * var(--lb-inv, 1))', height: 'calc(20px * var(--lb-inv, 1))', ...positionStyle }}
       >
         <span aria-hidden="true" className="material-symbols-outlined leading-none" style={{ fontSize: 'calc(14px * var(--lb-inv, 1))' }}>close</span>
@@ -1617,7 +1618,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
           <img
             ref={lbImgRef}
             src={imgSrc}
-            alt="Chart fullscreen"
+            alt={`Chart fullscreen${annotations.length ? `, ${annotations.length} mark${annotations.length === 1 ? '' : 's'}` : ''}`}
             data-testid="chart-lightbox-image"
             decoding="async"
             fetchPriority="high"

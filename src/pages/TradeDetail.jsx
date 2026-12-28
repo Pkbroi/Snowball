@@ -10,6 +10,7 @@ import { validateDecodableImage, sanitizeAnnotations, drainTruncationWarnings } 
 import ChartLightbox from '../components/ChartLightbox.jsx';
 import ReadOnlyMarks from '../components/ReadOnlyMarks.jsx';
 import { sanitizeRichTextHtml, createBlobInlineQueue } from '../data/sanitizeHtml.js';
+import { readViewState, writeViewState } from '../data/viewState.js';
 
 // The Quill editor (~200KB) loads only when the notes section is needed
 // (perf step 8) — see the mount logic in TradeDetail below. TradeDetail
@@ -230,10 +231,14 @@ export default function TradeDetail() {
     if (state) return state;
     const t = getTradeById(id);
     if (!t) return null;
-    // Day pick: the last-visited day in this tab first (the user was
+    // Day pick: the last-visited day first (the user was
     // looking at it when they reloaded), then the first day with any
     // content, then Monday.
-    const lastDay = sessionStorage.getItem('sb_last_day');
+    // B17: last-visited day survives restart, but only for the week
+    // it was visited in — a deep link to another week must not
+    // inherit a stale day pick.
+    const lastWeek = readViewState('sb_last_week_id');
+    const lastDay = (!lastWeek || lastWeek === id) ? readViewState('sb_last_day') : null;
     const day = t.days.find((d) => d.day === lastDay)
       ?? t.days.find((d) => d.hasContent)
       ?? t.days[0];
@@ -241,9 +246,9 @@ export default function TradeDetail() {
   }, [state, id]);
 
   const handleBack = () => {
-    sessionStorage.setItem('sb_last_week_id', weekId);
-    sessionStorage.setItem('sb_last_day', dayName);
-    sessionStorage.setItem('sb_last_dataset_id', getCurrentDataset().id);
+    writeViewState('sb_last_week_id', weekId);
+    writeViewState('sb_last_day', dayName);
+    writeViewState('sb_last_dataset_id', getCurrentDataset().id);
     navigate(search ? `/?q=${encodeURIComponent(search)}` : '/', {
       state: {
         returnWeekId: weekId,
@@ -316,9 +321,9 @@ export default function TradeDetail() {
     if (!t) return;
     const day = t.days.find((d) => d.day === target.day);
     if (!day) return;
-    sessionStorage.setItem('sb_last_week_id', t.id);
-    sessionStorage.setItem('sb_last_day', target.day);
-    sessionStorage.setItem('sb_last_dataset_id', getCurrentDataset().id);
+    writeViewState('sb_last_week_id', t.id);
+    writeViewState('sb_last_day', target.day);
+    writeViewState('sb_last_dataset_id', getCurrentDataset().id);
     navigate(`/trade/${t.id}`, {
       state: { weekId: t.id, weekStart: t.weekStart, weekEnd: t.weekEnd, remarks: t.remarks, search, day },
     });
@@ -789,10 +794,11 @@ export default function TradeDetail() {
      and the parameter set that values the day. The Notes/Evaluation
      switch in the header flips between them. */
   // Round 25 B17: Notes/Evaluation flip persists like the journal
-  // toggle (session), instead of resetting on every cell visit.
+  // toggle, instead of resetting on every cell visit; B17 restart
+  // round: localStorage via view state, so it survives reopening.
   const [notesView, setNotesView] = useState(() =>
-    sessionStorage.getItem('sb_detail_notes_view') === 'evaluation' ? 'evaluation' : 'notes');
-  useEffect(() => { sessionStorage.setItem('sb_detail_notes_view', notesView); }, [notesView]);
+    readViewState('sb_detail_notes_view') === 'evaluation' ? 'evaluation' : 'notes');
+  useEffect(() => { writeViewState('sb_detail_notes_view', notesView); }, [notesView]);
   const [evalParams, setEvalParams] = useState(() => getParameters());
   const addParameter = useCallback(async (name, points) => {
     const trimmed = (name || '').trim();
@@ -1221,7 +1227,7 @@ export default function TradeDetail() {
               className="glass-cell w-full rounded-lg overflow-hidden border border-outline-variant aspect-[1916/1000] bg-surface-container-lowest relative cursor-crosshair group"
               data-testid="chart-image-container"
               tabIndex={0} role="button"
-              aria-label={`${day.day} chart. Press Enter for fullscreen`}
+              aria-label={`${day.day}${displayDate !== 'Select date' ? ` ${displayDate}` : ''} chart${tags.length ? `, tags ${tags.join(', ')}` : ''}${annotations.length ? `, ${annotations.length} mark${annotations.length === 1 ? '' : 's'}` : ''}. Press Enter for fullscreen`}
               onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); handleChartDoubleClick(); } }}
               onDoubleClick={handleChartDoubleClick}
               // Bug 3: this container used to have no drop/paste handlers,
@@ -1258,7 +1264,7 @@ export default function TradeDetail() {
                 // Medium, else thumb placeholder (full only if neither
                 // exists yet — never a full -> medium downgrade, B-H2).
                 src={mediumImg || chartImg || fullImg}
-                alt={`${day.day} chart`}
+                alt={`${day.day}${displayDate !== 'Select date' ? ` ${displayDate}` : ''} chart${tags.length ? `, tags ${tags.join(', ')}` : ''}${annotations.length ? `, ${annotations.length} mark${annotations.length === 1 ? '' : 's'}` : ''}`}
                 decoding="async"
                 fetchPriority="high"
                 draggable={false}
@@ -1289,7 +1295,7 @@ export default function TradeDetail() {
                 onDoubleClick={(e) => e.stopPropagation()}
                 onClick={(e) => { e.stopPropagation(); deleteChart(); }}
                 aria-label="Remove chart picture"
-                className="absolute top-2 right-2 flex items-center justify-center w-8 h-8 rounded-full bg-black/60 border border-white/20 text-white opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-red-900/80 transition-all z-10"
+                className="sb-hover-reveal absolute top-2 right-2 flex items-center justify-center w-8 h-8 rounded-full bg-black/60 border border-white/20 text-white opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 hover:bg-red-900/80 transition-all z-10"
                 title="Remove image"
               >
                 <span aria-hidden="true" className="material-symbols-outlined text-[18px]">delete</span>
@@ -1346,9 +1352,9 @@ export default function TradeDetail() {
               <TagEditInput tag={tag} onCommit={commitEditTag} onCancel={cancelEditTag} />
             </span>
           ) : (
-            <span key={tag} data-testid="tag-chip" tabIndex={0} role="button" aria-label={`Tag ${tag}. Shift+F10 to edit`} onContextMenu={(e) => openTagMenu(e, tag)} onKeyDown={(e) => { if (!openMenuFromKeyboard(e, (ev) => openTagMenu(ev, tag)) && e.key === 'Enter') { e.preventDefault(); startEditTag(tag); } }} className="glass-capsule flex items-center gap-1 text-white font-bold px-2.5 py-0.5 text-[12px]">
+            <span key={tag} data-testid="tag-chip" tabIndex={0} role="button" title="Right-click to edit tag" aria-label={`Tag ${tag}. Shift+F10 to edit`} onContextMenu={(e) => openTagMenu(e, tag)} onKeyDown={(e) => { if (!openMenuFromKeyboard(e, (ev) => openTagMenu(ev, tag)) && e.key === 'Enter') { e.preventDefault(); startEditTag(tag); } }} className="glass-capsule flex items-center gap-1 text-white font-bold px-2.5 py-0.5 text-[12px]">
               {tag}
-              <button onClick={() => removeTag(tag)} aria-label={`Remove tag ${tag}`} className="text-white/60 hover:text-white mt-0.5">
+              <button onClick={() => removeTag(tag)} aria-label={`Remove tag ${tag}`} title={`Remove tag ${tag}`} className="sb-hit-24 text-white/60 hover:text-white mt-0.5">
                 <span aria-hidden="true" className="material-symbols-outlined text-[12px]">close</span>
               </button>
             </span>
@@ -1461,7 +1467,7 @@ export default function TradeDetail() {
                       return <ParamEditForm key={param.id} param={param} onSave={saveEditParameter} onCancel={cancelEditParameter} />;
                     }
                     return (
-                      <div key={param.id} data-testid={`param-row-${param.id}`} tabIndex={0} aria-label={`${param.label}. Shift+F10 for edit or delete`} onContextMenu={(e) => openParamMenu(e, param.id)} onKeyDown={(e) => openMenuFromKeyboard(e, (ev) => openParamMenu(ev, param.id))} className="flex items-center justify-between gap-3">
+                      <div key={param.id} data-testid={`param-row-${param.id}`} tabIndex={0} title="Right-click or Shift+F10 to edit or delete parameter" aria-label={`${param.label}. Shift+F10 for edit or delete`} onContextMenu={(e) => openParamMenu(e, param.id)} onKeyDown={(e) => openMenuFromKeyboard(e, (ev) => openParamMenu(ev, param.id))} className="flex items-center justify-between gap-3">
                         <span className="font-bold text-white text-[13px]">{param.label}</span>
                         <span className="flex items-center gap-1 shrink-0" data-testid={`param-${param.id}`}>
                           <span className="flex items-center gap-1 mr-1">

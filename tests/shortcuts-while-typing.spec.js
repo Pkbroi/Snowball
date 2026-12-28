@@ -26,7 +26,7 @@ test.describe('Shortcuts while typing (bug 12)', () => {
     await expect(page.getByText('100%', { exact: true })).toBeVisible();
     // The zoom is persisted as "1" (100%) on mount; it must not have
     // moved to "1.1".
-    const storedZoom = await page.evaluate(() => sessionStorage.getItem('sb_zoom'));
+    const storedZoom = await page.evaluate(() => localStorage.getItem('sb_zoom'));
     expect(storedZoom).toBe('1');
   });
 

@@ -4,7 +4,7 @@ import { test, expect } from '@playwright/test';
 // trip, and coming back lands on the cell that was entered — in both
 // return paths (the in-app BACK button and the browser back button).
 // The mode used to reset to Charts on every remount (plain useState
-// default); it is now persisted in sessionStorage (sb_view_mode), the
+// default); it is now persisted in view state (sb_view_mode), the
 // same pattern as sb_zoom. The scroll/cell restore already existed
 // (sb_scroll_top/left + returnWeekId/returnDay) and is pinned here.
 

@@ -37,7 +37,7 @@ test.describe('Back from detail page', () => {
 
   test('returns to the same scroll position and the same cell', async ({ page }) => {
     const { beforeTop, midRow } = await openMiddleCell(page);
-    expect(await page.evaluate(() => sessionStorage.getItem('sb_scroll_top'))).toBe(String(beforeTop));
+    expect(await page.evaluate(() => localStorage.getItem('sb_scroll_top'))).toBe(String(beforeTop));
 
     await page.getByLabel('Back to Journal').click();
     await page.waitForTimeout(1000);

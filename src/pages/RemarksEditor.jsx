@@ -34,7 +34,7 @@ export default function RemarksEditor({ value, onChange }) {
       defaultValue={value}
       onChange={onChange}
       placeholder="Start writing… (formatting toolbar available)"
-      className="h-full min-h-[350px] text-on-surface"
+      className="remarks-editor h-full min-h-[350px] text-on-surface"
       modules={REMARKS_MODULES}
     />
   );

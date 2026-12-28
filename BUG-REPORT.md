@@ -3305,3 +3305,72 @@ and still open as ledgered there; not re-counted here.
 | C-L16 | L | Bundle first-load chunks | Deferred | EventGrid/lightbox lazy split risks event-mode flash for ~52KB local parse; Quill already lazy |
 | C-L17 | L | Test config workers/reporters/waits | Partial | R25 workers cap + list/junit; waitForTimeout surface + screenshot assertions remain |
 | C-L18 | L | Download naming/export approx | Partial | R25 name hygiene; export radius/font approx + Inter-load fallback remain |
+
+## Improvement packages 1 + 2 — 2026-12-28 (user pick "Build 1 then 2")
+
+Report: `~/workspace/your_files/snowball-improvement-report-2026-12-28.md`.
+Step log (IST): 13:28 P1 event search/remarks/invisible → 13:40 P1 backup
+trust + view-state → 14:08 P2 startup/smoothness → 14:18 wrap-up →
+14:20 screenshots + final verification. Not pushed, no exe (parent ships).
+
+### Package 1 — Finish & trust
+- Event search finished (`src/data/eventSearch.js`): journal language over
+  text cells, headings (separate whole-query match, counts once), detail
+  notes (HTML stripped) and detail tags (`tag=` exact, AND/OR); `rem=` =
+  substring over the same fields. Blue ring incl. glass-cell shadow fix,
+  count pill + prev/next jump (virtualised matches scroll+focus, cycles),
+  event-mode placeholder. Autocomplete still suggests journal tags (ledger).
+- Backup trust: single-parse split — `prepareBackupImport`/`verifyBackup`
+  (read-only, operation-lock queued) + `importPreparedBackup` (refuses if
+  registries changed since preview; old write phase unchanged). Settings:
+  Verify a backup, import preview (datasets/weeks/charts/events/groups,
+  checksum status, warnings, Cancel focused) before any wipe, last-export
+  time/size in localStorage (never in backup; shell cancel reverts).
+- View state survives restart (B17 closed): search/All/group/event/
+  Evaluation/zoom/date/scroll/return-target/detail flip in localStorage
+  with legacy session migration + validation; `sb_kb_focus` stays session.
+  Two scroll-restore races found by restart spec and fixed.
+- Remarks toolbar unhidden (scoped `.remarks-editor` only; detail stays
+  toolbar-less). Invisible batch: 24px hit areas, focus-within/coarse
+  hover reveal, titles/right-click hints, Evaluation score in aria-labels,
+  richer chart alt text. Zero visual change intended.
+
+### Package 2 — Startup & smoothness
+- Inter unicode-range restored (latin-ext ~179KB not downloaded cold;
+  verified zero latin-ext requests on English page, fetched on demand).
+- Journal chunk preloads parallel with initStorage; TradeDetail lazy
+  (deep-link preload only).
+- Metadata: registries + week docs via getMany batches, scoped IDB key
+  scan with fallback; harness initStorage median 57.8ms → ~20-24ms
+  (fake-indexeddb, 10k keys — harness only, not laptop).
+- EventGrid lazy + intent/idle prefetch (~100KB off first paint;
+  WeeklyJournal chunk 226KB → 176KB), fallback = event loading look.
+- P8 medium-sooner (bounded intent queue, hover+focus, yields scrolling),
+  All/Groups pre-decode parity (shared 120/48MB caps, invalidation),
+  EventGrid picture-arrival coalescing per frame (edits/saves/removals
+  never coalesced), adaptive memory ceiling (unknown/8GB = current caps,
+  smaller devices scale down, never up).
+- Fling probe prepared: `tests/fling-probe.spec.js`
+  (`SNOWBALL_FLING_PROBE=1`), smoke-run in VM; laptop attribution open.
+
+### Verification
+- Vitest 422/422 (39 files; was 386). Build + verify-dist OK (25 assets).
+  Lint 0 errors / 23 warnings = baseline cap.
+- Playwright targeted batches green across event search/replica, backup
+  manifest/roundtrip/preserve/displayable/verify-preview, view-state
+  restart, evaluation, groups/All, scroll, fonts, hover-preload,
+  header-menus, dist-smoke; parallel-load flakes passed serial reruns.
+- Full Playwright suite not run. Pre-existing failures untouched:
+  medium-eviction test 2 (800px seed reuses original as medium),
+  stability-fixes M3/L7 (stale since events replica: 2 rows/180px).
+- Screenshots: package1-event-search-impl.png,
+  package1-backup-preview-impl.png, package1-settings-impl.png,
+  package1-remarks-toolbar-impl.png (your_files).
+
+### Ledger / deferred
+- Laptop fling attribution (probe run on his hardware) — open.
+- Event search autocomplete suggests journal tags, not event detail tags.
+- Memory caps never scale up on large hardware (deliberate).
+- Cross-year cells: no medium intent preload (medium is current-dataset).
+- Earlier deferred/partial ledgers unchanged except B17 (closed) and
+  C-L16 bundle split (closed by lazy EventGrid).

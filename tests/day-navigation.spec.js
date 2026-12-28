@@ -9,7 +9,7 @@ import { ensureNotesEditor } from './helpers/notes-editor.js';
 // empty days included. Monday's prev is Friday of the week above,
 // Friday's next is Monday of the week below; the ends are disabled.
 // The route stays /trade/<weekId> — the day travels in router state and
-// in sessionStorage (sb_last_day), so a reload lands on the new day.
+// in view state (sb_last_day), so a reload lands on the new day.
 
 async function seedTwoWeeks(page) {
   await page.goto('/');

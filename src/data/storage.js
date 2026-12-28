@@ -1,6 +1,6 @@
-import { get, getMany, set, del, keys } from 'idb-keyval';
+import { get, getMany, set, setMany, del, delMany, keys } from 'idb-keyval';
 import {
-  parseBackup, isDerivedKey, isImageKey,
+  parseBackup, summariseParsedBackup, isDerivedKey, isImageKey,
   validateImageBlobDetailed, summariseWarnings,
   sha256HexOf, canonicaliseStoredImage,
   canonicaliseStoredImageBytes, bytesToBase64,
@@ -13,6 +13,7 @@ import { validateDecodableImage } from './exportChart.js';
 import { stripBlobImageEmbeds } from './sanitizeHtml.js';
 import { DEFAULT_PARAMS } from './rules.js';
 import { dayMatchesQuery, dayOutlineMatchesQuery, parseSearchQuery } from './searchQuery.js';
+import { currentMemoryBudget } from './memoryBudget.js';
 
 /**
  * Snowball persistence helpers using idb-keyval (IndexedDB)
@@ -36,6 +37,13 @@ import { dayMatchesQuery, dayOutlineMatchesQuery, parseSearchQuery } from './sea
 
 const memCache = new Map();
 
+/* Package 2 (adaptive memory ceiling): every cache cap below is
+ * read from the machine's memory budget — exactly the shipped
+ * caps on a typical/unknown laptop, reduced only on a genuinely
+ * small machine (see memoryBudget.js). Read once at load. */
+const MEM = currentMemoryBudget();
+export const getMemoryBudget = () => MEM;
+
 /* ─── Lazy thumbnail object URLs (perf step 7) ───
  * memCache holds thumbnail BLOBS; object URLs are created lazily by
  * getStoredThumb (one per visible row) and kept in thumbUrlCache.
@@ -53,7 +61,7 @@ const thumbUrlCache = new Map();
  * bounded how many URLs accumulated between 30s evictions. Cells
  * retain on mount / release on unmount; eviction past the cap
  * revokes only unretained URLs (a mounted cell never blanks). */
-const THUMB_URL_CACHE_MAX = 300;
+const THUMB_URL_CACHE_MAX = MEM.thumbUrlMax;
 const thumbUrlRetains = new Map(); // thumbKey -> mounted count
 export const retainThumbUrl = (weekId, dayName) => {
   const k = thumbKey(weekId, dayName);
@@ -122,13 +130,14 @@ export const releaseGroupThumb = (datasetId, weekId, dayName) => {
   if (n <= 0) groupThumbRetains.delete(tKey); else groupThumbRetains.set(tKey, n);
   evictGroupThumbs();
 };
-const GROUP_THUMB_CACHE_MAX = 200;
+const GROUP_THUMB_CACHE_MAX = MEM.groupThumbUrlMax;
 const evictGroupThumbs = () => {
   while (groupThumbUrlCache.size > GROUP_THUMB_CACHE_MAX) {
     let evicted = false;
     for (const [oldKey, oldUrl] of groupThumbUrlCache) {
       if ((groupThumbRetains.get(oldKey) ?? 0) > 0) continue; // mounted
       groupThumbUrlCache.delete(oldKey);
+      dropPredecodeThumb(oldKey); // Package 2: decoded entry pins this URL
       revokeBlobUrl(oldUrl);
       evicted = true;
       break;
@@ -144,6 +153,7 @@ const revokeGroupThumbFor = (weekId, dayName, datasetId = currentDatasetId) => {
   groupThumbEpochs.set(epochKey, (groupThumbEpochs.get(epochKey) ?? 0) + 1);
   groupThumbNegative.delete(epochKey); // chart may exist now
   groupThumbInflight.delete(epochKey);
+  dropPredecodeThumb(epochKey); // Package 2: replace/delete invalidates decode
   const tKey = epochKey;
   const url = groupThumbUrlCache.get(tKey);
   if (url) {
@@ -154,6 +164,7 @@ const revokeGroupThumbFor = (weekId, dayName, datasetId = currentDatasetId) => {
 let groupThumbGeneration = 0; // round 13 HIGH5: in-flight group-thumb loads must not cache/persist after a clear/wipe
 const clearGroupThumbCache = () => {
   groupThumbGeneration++;
+  clearPredecodeThumbs('cross'); // Package 2: switch/init drops cross-year decodes
   for (const url of groupThumbUrlCache.values()) revokeBlobUrl(url);
   groupThumbUrlCache.clear();
   groupThumbNegative.clear();
@@ -192,7 +203,7 @@ export const hasStoredChart = (weekId, dayName) => chartKnown.has(imgKey(weekId,
 /* Scroll round C: 400 -> 800. 800 x ~25KB thumbs ~= 20MB resident,
  * still modest, and with visible-first priority loading the extra
  * headroom removes the periodic cold zones rapid traversal hit. */
-const THUMB_BLOB_CACHE_MAX = 800;
+const THUMB_BLOB_CACHE_MAX = MEM.thumbBlobMax;
 const thumbBlobLru = new Map(); // thumbKey -> true, oldest first
 const cacheThumbBlob = (key, blob) => {
   // P1: a replaced thumb invalidates its pre-decoded entry.
@@ -1401,7 +1412,7 @@ const setupEventSaveFlush = () => {
   });
 };
 const eventImgUrlCache = new Map(); // `${eventId}|${rowId}|${colId}` -> blob: URL (null = known missing, round 15)
-const EVENT_IMG_URL_CACHE_MAX = 300; // round 15: window is ~144 cells; oldest are off-screen
+const EVENT_IMG_URL_CACHE_MAX = MEM.eventImgUrlMax; // round 15: window is ~144 cells; oldest are off-screen
 const cacheEventImgUrl = (cacheKey, url) => {
   eventImgUrlCache.delete(cacheKey);
   eventImgUrlCache.set(cacheKey, url);
@@ -1414,7 +1425,7 @@ const cacheEventImgUrl = (cacheKey, url) => {
 // Round 23: medium URLs are bigger; keep only a detail page's worth
 // (current + neighbours stepped through), LRU like journal mediums.
 const eventMedUrlCache = new Map();
-const EVENT_MED_URL_CACHE_MAX = 10;
+const EVENT_MED_URL_CACHE_MAX = MEM.eventMedUrlMax;
 const cacheEventMedUrl = (cacheKey, url) => {
   eventMedUrlCache.delete(cacheKey);
   eventMedUrlCache.set(cacheKey, url);
@@ -2131,12 +2142,15 @@ const migrateWeekDocs = async (allKeys) => {
   }
   for (const [weekId, fields] of byWeek) {
     try {
-      const existing = await get(wkKey(weekId));
+      // Package 2: existing doc + all field values in one
+      // batched read; merge order below is unchanged.
+      const [existing, ...fieldVals] = await batchedGetValues(
+        [wkKey(weekId), ...fields.map(([k]) => k)]);
       const hadDoc = !!(existing && typeof existing === 'object');
       const doc = hadDoc ? { ...existing } : { v: 1 };
       if (doc.days == null) doc.days = {};
-      for (const [k, parsed] of fields) {
-        const val = await get(k);
+      for (const [fi, [, parsed]] of fields.entries()) {
+        const val = fieldVals[fi];
         if (val == null) continue;
         if (parsed.field === 'rem') { if (doc.remarks == null) doc.remarks = val; }
         else if (parsed.field === 'wlbl') { if (doc.label == null) doc.label = val; }
@@ -2629,6 +2643,81 @@ const initStorageQueued = (onProgress) => {
   initChain = run.catch(() => {});
   return run.finally(() => { storageLoadDepth--; });
 };
+/* Package 2 (metadata critical path): batched value reads.
+ * getMany in batches of 32 (one transaction per batch, was one
+ * per key), values returned in key order so callers apply them
+ * with exactly the old ordering semantics. A failed batch falls
+ * back to per-key reads (which throw as the old code did). */
+const batchedGetValues = async (keyList, batchSize = 32) => {
+  const out = new Array(keyList.length);
+  for (let i = 0; i < keyList.length; i += batchSize) {
+    const batch = keyList.slice(i, i + batchSize);
+    let vals;
+    try {
+      vals = await getMany(batch);
+    } catch {
+      vals = await Promise.all(batch.map((k) => get(k)));
+    }
+    for (let j = 0; j < batch.length; j++) out[i + j] = vals[j];
+  }
+  return out;
+};
+/* Package 2: scoped key scan. Startup used to getAllKeys() the
+ * WHOLE store (every dataset/year/event, img+thumb+med per
+ * chart — grows with total history) although init only reads
+ * the current dataset's prefix plus sb_ev_* for the orphan
+ * sweep. idb-keyval's keys() has no range form, so this reads
+ * each prefix with an IDBKeyRange bound in one readonly
+ * transaction on the same store idb-keyval uses
+ * ('keyval-store'/'keyval' — its documented defaults; the
+ * registry reads above have already created it). Any failure
+ * falls back to the old full scan + filter, so behaviour is
+ * identical, just slower. The legacy flat-key migration (no
+ * registry) still full-scans: it genuinely needs every key. */
+export const scanKeysWithPrefixes = async (prefixes) => {
+  try {
+    if (typeof indexedDB === 'undefined' || typeof IDBKeyRange === 'undefined') {
+      throw new Error('no IDBKeyRange');
+    }
+    const db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open('keyval-store');
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains('keyval')) {
+          req.result.createObjectStore('keyval');
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    try {
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction('keyval', 'readonly');
+        const store = tx.objectStore('keyval');
+        const out = [];
+        let pending = prefixes.length;
+        if (!pending) { resolve(out); return; }
+        for (const prefix of prefixes) {
+          // Exact prefix range: [prefix, prefix-with-last-char+1)
+          const upper = prefix.slice(0, -1)
+            + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+          const req = store.getAllKeys(IDBKeyRange.bound(prefix, upper, false, true));
+          req.onsuccess = () => {
+            out.push(...req.result);
+            if (--pending === 0) resolve(out);
+          };
+          req.onerror = () => reject(req.error);
+        }
+        tx.onerror = () => reject(tx.error);
+      });
+    } finally {
+      db.close();
+    }
+  } catch {
+    const all = await keys();
+    return all.filter((k) => typeof k === 'string'
+      && prefixes.some((prefix) => k.startsWith(prefix)));
+  }
+};
 const initStorageInner = async (onProgress, gen) => {
   thumbGeneration++; // previous dataset's backfill must not write into this cache
   // Event image URLs are object URLs for Blobs read earlier. A fresh
@@ -2649,8 +2738,17 @@ const initStorageInner = async (onProgress, gen) => {
   //    datasets: index the existing database to Nifty 50 / 2026 by moving
   //    every legacy flat key (sb_img_*, sb_extra_weeks, …) under that
   //    dataset's prefix. A fresh install just creates the default dataset.
-  let savedDatasets = await get('sb_datasets');
-  const savedCurrent = await get('sb_current_dataset');
+  // Package 2: all four global registries in ONE batched read
+  // (was four serial transactions spread across init). Reading
+  // groups/events here instead of after the stash replays is
+  // equivalent: replays write week docs / annotations / event
+  // grids, never these registries, and the legacy migration
+  // below excludes them. Creation of missing registries and
+  // every guard below keep their old order and conditions.
+  let [savedDatasets, savedCurrent, storedGroups, storedEvents] =
+    await batchedGetValues(['sb_datasets', 'sb_current_dataset', 'sb_groups', 'sb_events']);
+  let currentWritten = false;
+  let knownAllKeys = null; // legacy path: adjusted full scan, reused below
   if (!savedDatasets) {
     const preKeys = await keys();
     // Global keys are never namespaced under a dataset: the groups and
@@ -2666,14 +2764,28 @@ const initStorageInner = async (onProgress, gen) => {
     const datasets = [DEFAULT_DATASET];
     if (legacyKeys.length > 0) {
       const target = dsPrefix(DEFAULT_DATASET.id);
-      for (const k of legacyKeys) {
-        const v = await get(k);
-        await set(`${target}${k.slice(3)}`, v);
-        await del(k);
+      // Package 2: batched move — read all, write all new keys,
+      // then delete the flat ones (a crash between write and
+      // delete re-runs the migration over the same values; the
+      // registry is still absent, so nothing is half-registered).
+      const values = await batchedGetValues(legacyKeys);
+      const entries = legacyKeys.map((k, i) => [`${target}${k.slice(3)}`, values[i]]);
+      for (let i = 0; i < entries.length; i += 500) {
+        await setMany(entries.slice(i, i + 500));
       }
+      for (let i = 0; i < legacyKeys.length; i += 500) {
+        await delMany(legacyKeys.slice(i, i + 500));
+      }
+      knownAllKeys = [
+        ...preKeys.filter((k) => !legacyKeys.includes(k)),
+        ...entries.map(([k]) => k),
+      ];
+    } else {
+      knownAllKeys = preKeys;
     }
     await set('sb_datasets', datasets);
     await set('sb_current_dataset', DEFAULT_DATASET.id);
+    currentWritten = true;
     savedDatasets = datasets; // round 15 M8: no second registry read
   }
   // Scan fix #2 (belt and braces for the parseBackup validation above):
@@ -2695,11 +2807,16 @@ const initStorageInner = async (onProgress, gen) => {
     rawRegistries.sb_datasets = [DEFAULT_DATASET, ...preserved];
     await set('sb_datasets', rawRegistries.sb_datasets);
     await set('sb_current_dataset', DEFAULT_DATASET.id);
+    currentWritten = true;
   }
   currentDatasetId = savedCurrent && datasets.some(d => d.id === savedCurrent)
     ? savedCurrent
     : datasets[0].id;
-  await set('sb_current_dataset', currentDatasetId);
+  // Package 2: no write transaction on every launch when the
+  // stored selection already names the resolved dataset.
+  if (!currentWritten && savedCurrent !== currentDatasetId) {
+    await set('sb_current_dataset', currentDatasetId);
+  }
   await replayPendingWeekSaves(new Set(datasets.map((d) => d.id)));
   await replayPendingAnnSaves(new Set(datasets.map((d) => d.id)));
 
@@ -2709,7 +2826,13 @@ const initStorageInner = async (onProgress, gen) => {
   //     migration, so the metadata phase reads the post-migration state
   //     without a second full key scan (round-2 improvement 3).
   //     Other datasets migrate lazily when they are opened.
-  let allKeys = await keys();
+  // Package 2: scoped scan — current dataset + event keys only
+  // (the legacy path reuses its adjusted full scan, filtered).
+  const scanPrefixes = [dsPrefix(), 'sb_ev_'];
+  let allKeys = knownAllKeys
+    ? knownAllKeys.filter((k) => typeof k === 'string'
+      && scanPrefixes.some((prefix) => k.startsWith(prefix)))
+    : await scanKeysWithPrefixes(scanPrefixes);
   allKeys = await migrateWeekDocs(allKeys);
   if (gen !== initGeneration) return; // superseded while loading
 
@@ -2740,7 +2863,7 @@ const initStorageInner = async (onProgress, gen) => {
 
   // Groups registry (global key): a damaged value falls back to an
   // empty list, same guard as the dataset registry above.
-  let storedGroups = await get('sb_groups');
+  // (storedGroups read with the other registries above.)
   // Round 18 A-M19: a fresh database never had these keys, so its
   // whole-database backup omitted the globals entirely (and a
   // restore then materialised them, breaking round-trip identity).
@@ -2752,7 +2875,6 @@ const initStorageInner = async (onProgress, gen) => {
   }
   rawRegistries.sb_groups = Array.isArray(storedGroups) ? storedGroups : null;
   memCache.set('sb_groups', Array.isArray(storedGroups) ? storedGroups.filter(isGroupEntry) : []);
-  let storedEvents = await get('sb_events');
   const storedEventsWasMissing = storedEvents === undefined;
   if (storedEventsWasMissing) {
     storedEvents = [];
@@ -2815,15 +2937,13 @@ const initStorageInner = async (onProgress, gen) => {
   const metaKeys = allKeys.filter(k => typeof k === 'string' && k.startsWith(p) && !k.startsWith(`${p}img_`) && !k.startsWith(`${p}thumb_`) && !k.startsWith(`${p}med_`));
   const docKeys = metaKeys.filter((k) => k.startsWith(`${p}wk_`));
   const plainKeys = metaKeys.filter((k) => !k.startsWith(`${p}wk_`));
-  // Batched reads: prevent IDB queue saturation with unlimited Promise.all
-  await runBatched(plainKeys, async (key) => {
-    const val = await get(key);
-    memCache.set(key, val);
-  });
-  await runBatched(docKeys, async (key) => {
-    const doc = await get(key);
-    fanOutWeekDoc(key.slice(`${p}wk_`.length), doc);
-  });
+  // Package 2: getMany batches (one transaction per 32 keys,
+  // was one per key), applied in key order — plain pass fully
+  // before documents, exactly as before.
+  const plainVals = await batchedGetValues(plainKeys);
+  plainKeys.forEach((key, i) => memCache.set(key, plainVals[i]));
+  const docVals = await batchedGetValues(docKeys);
+  docKeys.forEach((key, i) => fanOutWeekDoc(key.slice(`${p}wk_`.length), docVals[i]));
 
   // 2. Thumbnails stream in AFTER first paint (perf step 6): this
   //    function resolves now, with the metadata in place, and the
@@ -2853,7 +2973,7 @@ const initStorageInner = async (onProgress, gen) => {
  */
 export const loadThumbnails = async (onProgress, generation = thumbGeneration, knownKeys = null, { deferPreload = false } = {}) => {
   const p = dsPrefix();
-  const allKeys = knownKeys ?? await keys(); // M8: init passes its one scan
+  const allKeys = knownKeys ?? await scanKeysWithPrefixes([p]); // M8: init passes its scan; direct calls scan scoped (Package 2)
   const thumbKeys = allKeys.filter(k => typeof k === 'string' && k.startsWith(`${p}thumb_`));
   // Round 15: every stored thumb is KNOWN, but only a bounded
   // preload stays resident (see THUMB_BLOB_CACHE_MAX). The rest
@@ -3149,42 +3269,81 @@ export const getStoredThumb = (weekId, dayName) => {
  * (visible + overscan) are scheduled — phase-2 preload of 800
  * must not queue 800 decodes. Originals untouched; 480px tier
  * unchanged. */
-const PREDECODE_MAX_COUNT = 120;
-const PREDECODE_MAX_BYTES = 48 * 1024 * 1024;
+const PREDECODE_MAX_COUNT = MEM.predecodeMaxCount;
+const PREDECODE_MAX_BYTES = MEM.predecodeMaxBytes;
 const PREDECODE_CONCURRENCY = 4;
-const predecodeCache = new Map(); // thumbKey -> {img,url,bytes,weekId,dayName}
+const PREDECODE_QUEUE_MAX = 300; // Package 2: queue bound (decode-on-mount past it)
+/* Package 2 (All/Groups parity): one pre-decode cache for journal
+ * AND cross-year thumbs, sharing the same entry/byte caps.
+ * Journal entries key by thumbKey (blob resident in memCache, URL
+ * pinned via retainThumbUrl); cross-year entries key by the full
+ * group thumb key (URL resident in groupThumbUrlCache, pinned via
+ * retainGroupThumb). visibleId is the id the UI publishes in the
+ * visible set: weekId for the journal, `${datasetId}|${weekId}`
+ * cross-year. Invalidation mirrors each cache: replace/delete/
+ * week-delete revoke the group thumb (dropping its pre-decode),
+ * a switch/init clears cross entries with the group cache, and
+ * URL eviction can never revoke a pinned (retained) URL. */
+const predecodeCache = new Map(); // key -> {img,url,bytes,weekId,dayName,datasetId,visibleId}
 const predecodeQueue = [];
 const predecodeInflight = new Set();
 let predecodeActive = 0;
+const predecodeActiveJobs = new Set(); // jobs currently decoding (abandonable on clear)
 let predecodeBytes = 0;
 export const thumbPredecodeStats = () => ({
   count: predecodeCache.size, bytes: predecodeBytes, queued: predecodeQueue.length,
+  crossYear: [...predecodeCache.values()].filter((h) => h.datasetId).length,
 });
+const releasePredecodePin = (hit) => {
+  if (hit.datasetId) releaseGroupThumb(hit.datasetId, hit.weekId, hit.dayName);
+  else releaseThumbUrl(hit.weekId, hit.dayName);
+};
 const dropPredecodeThumb = (key) => {
   const hit = predecodeCache.get(key);
   if (!hit) return;
   predecodeCache.delete(key);
   predecodeBytes -= hit.bytes;
-  releaseThumbUrl(hit.weekId, hit.dayName);
+  releasePredecodePin(hit);
   hit.img.src = '';
 };
-const clearPredecodeThumbs = () => {
-  for (const hit of predecodeCache.values()) hit.img.src = '';
-  predecodeCache.clear();
-  predecodeBytes = 0;
-  // Round 24 A-M6: queued jobs dropped here must release their
-  // inflight keys, or those thumbs never pre-decode again after
-  // a switch away and back. Active decodes keep theirs — their
-  // completion handler deletes the key (and discards the stale
-  // decode by blob/URL identity).
-  for (const job of predecodeQueue) predecodeInflight.delete(job.key);
-  predecodeQueue.length = 0;
+/* kind: 'journal' | 'cross' | null (all). Queued jobs of the
+ * cleared kind release their inflight keys (round 24 A-M6) so
+ * those thumbs can pre-decode again after a switch back; active
+ * decodes keep theirs and discard by identity on completion. */
+const clearPredecodeThumbs = (kind = null) => {
+  const match = (datasetId) => kind === null || (kind === 'cross') === !!datasetId;
+  for (const [key, hit] of [...predecodeCache]) {
+    if (!match(hit.datasetId)) continue;
+    // Releasing a pin can evict (and drop) later entries nestedly.
+    if (!predecodeCache.delete(key)) continue;
+    predecodeBytes -= hit.bytes;
+    releasePredecodePin(hit);
+    hit.img.src = '';
+  }
+  for (let i = predecodeQueue.length - 1; i >= 0; i--) {
+    if (match(predecodeQueue[i].datasetId)) {
+      predecodeInflight.delete(predecodeQueue[i].key);
+      predecodeQueue.splice(i, 1);
+    }
+  }
+  /* Package 2: abandon matching ACTIVE decodes too — a switch
+   * used to leave their concurrency slots occupied until the
+   * decode settled (forever, if it never did), starving the new
+   * dataset's pre-decode. Their completion becomes a no-op. */
+  for (const job of [...predecodeActiveJobs]) {
+    if (!match(job.datasetId)) continue;
+    job.abandoned = true;
+    predecodeActiveJobs.delete(job);
+    predecodeActive--;
+    predecodeInflight.delete(job.key);
+    releasePredecodePin(job);
+  }
 };
 const evictPredecode = () => {
   while (predecodeCache.size > PREDECODE_MAX_COUNT || predecodeBytes > PREDECODE_MAX_BYTES) {
     let evicted = false;
     for (const [oldKey, hit] of predecodeCache) {
-      if (isVisibleThumbWeek(hit.weekId) && predecodeCache.size > 1) continue;
+      if (isVisibleThumbWeek(hit.visibleId) && predecodeCache.size > 1) continue;
       dropPredecodeThumb(oldKey);
       evicted = true;
       break;
@@ -3197,32 +3356,63 @@ const pumpPredecode = () => {
   while (predecodeActive < PREDECODE_CONCURRENCY && predecodeQueue.length) {
     const job = predecodeQueue.shift();
     if (predecodeCache.has(job.key)) { predecodeInflight.delete(job.key); continue; }
-    const blob = memCache.get(job.key);
-    if (!(blob instanceof Blob)) { predecodeInflight.delete(job.key); continue; }
-    const url = getStoredThumb(job.weekId, job.dayName);
-    if (!url || !url.startsWith('blob:')) { predecodeInflight.delete(job.key); continue; }
+    // Resolve + pin the exact URL the cell will mount with, and
+    // capture the identity a replace/delete/switch would break.
+    let url = null;
+    let stillCurrent = null;
+    if (job.datasetId) {
+      url = groupThumbUrlCache.get(job.key) ?? null;
+      const epoch = groupThumbEpochs.get(job.key) ?? 0;
+      const generation = groupThumbGeneration;
+      if (!url || !url.startsWith('blob:')
+        || epoch !== job.epoch || generation !== job.generation) {
+        predecodeInflight.delete(job.key); continue;
+      }
+      retainGroupThumb(job.datasetId, job.weekId, job.dayName);
+      stillCurrent = () => groupThumbUrlCache.get(job.key) === url
+        && (groupThumbEpochs.get(job.key) ?? 0) === epoch
+        && groupThumbGeneration === generation;
+    } else {
+      const blob = memCache.get(job.key);
+      if (!(blob instanceof Blob)) { predecodeInflight.delete(job.key); continue; }
+      url = getStoredThumb(job.weekId, job.dayName);
+      if (!url || !url.startsWith('blob:')) { predecodeInflight.delete(job.key); continue; }
+      retainThumbUrl(job.weekId, job.dayName); // pin URL in decode cache
+      stillCurrent = () => memCache.get(job.key) === blob
+        && thumbUrlCache.get(job.key) === url;
+    }
     predecodeActive++;
-    retainThumbUrl(job.weekId, job.dayName); // pin URL in decode cache
+    predecodeActiveJobs.add(job);
     const img = new Image();
     img.decoding = 'async';
-    try { img.fetchPriority = isVisibleThumbWeek(job.weekId) ? 'high' : 'low'; } catch { /* older engines */ }
+    try { img.fetchPriority = isVisibleThumbWeek(job.visibleId) ? 'high' : 'low'; } catch { /* older engines */ }
     img.src = url;
+    let settled = false;
     const done = (ok) => {
+      if (settled || job.abandoned) return; // clear() already accounted it
+      settled = true;
+      clearTimeout(decodeTimer);
       predecodeActive--;
+      predecodeActiveJobs.delete(job);
       predecodeInflight.delete(job.key);
       // Replaced/deleted/switched while decoding: never cache a
       // stale decode under the key.
-      if (!ok || memCache.get(job.key) !== blob || thumbUrlCache.get(job.key) !== url) {
-        releaseThumbUrl(job.weekId, job.dayName);
+      if (!ok || !stillCurrent()) {
+        releasePredecodePin(job);
         img.src = '';
       } else {
         const bytes = Math.max(1, (img.naturalWidth || 480) * (img.naturalHeight || 270) * 4);
-        predecodeCache.set(job.key, { img, url, bytes, weekId: job.weekId, dayName: job.dayName });
+        predecodeCache.set(job.key, {
+          img, url, bytes, weekId: job.weekId, dayName: job.dayName,
+          datasetId: job.datasetId ?? null, visibleId: job.visibleId,
+        });
         predecodeBytes += bytes;
         evictPredecode();
       }
       pumpPredecode();
     };
+    // Bounded: a decode that never settles must not hold a slot.
+    const decodeTimer = setTimeout(() => done(false), 5000);
     if (typeof img.decode === 'function') {
       img.decode().then(() => done(true), () => done(false));
     } else {
@@ -3231,19 +3421,52 @@ const pumpPredecode = () => {
     }
   }
 };
+const enqueuePredecode = (job) => {
+  if (predecodeCache.has(job.key) || predecodeInflight.has(job.key)) return;
+  if (predecodeQueue.length >= PREDECODE_QUEUE_MAX) return; // bounded; mount decodes
+  predecodeInflight.add(job.key);
+  predecodeQueue.push(job);
+  pumpPredecode();
+};
 const schedulePredecodeThumb = (key, weekId, dayName) => {
   if (typeof Image === 'undefined') return;
-  if (predecodeCache.has(key) || predecodeInflight.has(key)) return;
   // Hint weeks only (visible + overscan). A mounted cell outside
   // the hint decodes via its own <img> as before.
   if (!isVisibleThumbWeek(weekId) && thumbPriorityOf(weekId) >= 10000) return;
   if (!(memCache.get(key) instanceof Blob)) return;
-  predecodeInflight.add(key);
-  predecodeQueue.push({
-    key, weekId, dayName,
+  enqueuePredecode({
+    key, weekId, dayName, datasetId: null, visibleId: weekId,
     priority: isVisibleThumbWeek(weekId) ? 0 : 1 + thumbPriorityOf(weekId),
   });
-  pumpPredecode();
+};
+/* Package 2: cross-year arrival / hint. The URL must already be
+ * resident (getStoredThumbFor cached it); scheduling never reads
+ * IndexedDB itself — the bounded thumb queue owns fetching, this
+ * only warms decode of what arrived, exactly like the journal. */
+const schedulePredecodeGroupThumb = (datasetId, weekId, dayName, priorityHint = null) => {
+  if (typeof Image === 'undefined') return;
+  const key = `sb_ds_${datasetId}__thumb_${weekId}_${dayName}`;
+  const url = groupThumbUrlCache.get(key);
+  if (!url || !url.startsWith('blob:')) return;
+  const visibleId = `${datasetId}|${weekId}`;
+  enqueuePredecode({
+    key, weekId, dayName, datasetId, visibleId,
+    epoch: groupThumbEpochs.get(key) ?? 0,
+    generation: groupThumbGeneration,
+    priority: isVisibleThumbWeek(visibleId) ? 0 : (priorityHint ?? 50),
+  });
+};
+/** UI hint (All-years / Groups rangeChanged): warm decode for the
+ *  visible + overscan cross-year cells whose thumbs are already
+ *  URL-resident. Bounded by the caller's slice; cells not yet
+ *  fetched schedule themselves on arrival in getStoredThumbFor. */
+export const hintCrossYearPredecode = (cells) => {
+  if (!Array.isArray(cells)) return;
+  cells.slice(0, 180).forEach((c, i) => {
+    if (c?.datasetId && c?.weekId && c?.dayName) {
+      schedulePredecodeGroupThumb(c.datasetId, c.weekId, c.dayName, 1 + Math.floor(i / 5));
+    }
+  });
 };
 /* Hint moved (mount / rangeChanged): warm decode for resident
  * thumbs of hint weeks that have not mounted yet — jump scroll
@@ -3352,6 +3575,7 @@ const getStoredThumbForInner = async (datasetId, weekId, dayName, prefetchedThum
   if (url) {
     groupThumbUrlCache.set(tKey, url);
     evictGroupThumbs();
+    schedulePredecodeGroupThumb(datasetId, weekId, dayName); // Package 2 parity
   } else if (!hadOriginal) {
     // Negative cache (round 15): no thumb and no original — repeat
     // group renders must not re-read IndexedDB for this cell.
@@ -3484,12 +3708,12 @@ export const reloadStoredImg = async (weekId, dayName) => {
  *    was evicted. The cap is deliberately far above the live set (the
  *    current day + 2 preloaded neighbours), so it cannot evict the
  *    medium the user is looking at. */
-const MEDIUM_URL_CACHE_MAX = 10; // round 15: detail + 2 neighbours + preload headroom
+const MEDIUM_URL_CACHE_MAX = MEM.mediumUrlMax; // round 15: detail + 2 neighbours + preload headroom
 /* Round 15 full-image URL bound: detail unmount evicts its day, but
  * lightbox-from-grid and missed cleanups accumulated full-res object
  * URLs (each pins the original Blob) for the session. Cap 6, LRU;
  * never evict a URL the thumb entry still shares (upload placeholder). */
-const FULL_IMG_URL_CACHE_MAX = 6;
+const FULL_IMG_URL_CACHE_MAX = MEM.fullImgUrlMax;
 const fullImgLru = new Map(); // imgKey -> true
 const cacheFullImgUrl = (key, url) => {
   memCache.set(key, url);
@@ -3700,6 +3924,94 @@ export const preloadNeighbourImages = (weekId, dayName) => {
     window.requestIdleCallback(run, { timeout: 3000 });
   } else {
     setTimeout(run, 500);
+  }
+};
+
+/* Package 2 (P8 medium-sooner): bounded intent preload queue.
+ * Hover/focus intent and the idle visible-row pass used to call
+ * resolveMediumAsync directly — unbounded, and competing with
+ * scroll. Now every speculative medium goes through one queue:
+ * concurrency 2 (the image worker's own bound, shared with thumb
+ * derivation), at most 8 queued (newest intent wins the slots;
+ * excess drops — the detail open still resolves on demand),
+ * deduped per cell, dropped on dataset switch, and YIELDING
+ * while the grid scrolls (re-checked every 200 ms, dropped
+ * after 3 s so a stale hover never fires late). The detail
+ * page's own resolveMediumAsync is NOT queued — opening a trade
+ * always jumps the line. */
+const MEDIUM_INTENT_CONCURRENCY = 2;
+const MEDIUM_INTENT_QUEUE_MAX = 8;
+const mediumIntentQueue = [];
+const mediumIntentKeys = new Set();
+let mediumIntentActive = 0;
+let mediumIntentTimer = null;
+export const mediumIntentStats = () => ({
+  queued: mediumIntentQueue.length, active: mediumIntentActive,
+});
+const pumpMediumIntent = () => {
+  if (mediumIntentTimer) { clearTimeout(mediumIntentTimer); mediumIntentTimer = null; }
+  while (mediumIntentActive < MEDIUM_INTENT_CONCURRENCY && mediumIntentQueue.length) {
+    const job = mediumIntentQueue[0];
+    if (job.datasetId !== currentDatasetId || Date.now() - job.at > 3000) {
+      mediumIntentQueue.shift();
+      mediumIntentKeys.delete(job.key);
+      continue;
+    }
+    if (isGridScrolling()) {
+      // Yield to the scroll; retry shortly (bounded by the 3 s
+      // staleness drop above).
+      mediumIntentTimer = setTimeout(pumpMediumIntent, 200);
+      return;
+    }
+    mediumIntentQueue.shift();
+    mediumIntentActive++;
+    resolveMediumAsync(job.weekId, job.dayName)
+      .catch(() => {})
+      .finally(() => {
+        mediumIntentActive--;
+        mediumIntentKeys.delete(job.key);
+        pumpMediumIntent();
+      });
+  }
+};
+export const preloadMediumIntent = (weekId, dayName) => {
+  if (!weekId || !dayName) return;
+  if (getStoredMedium(weekId, dayName)) return; // already resident
+  if (!chartKnown.has(imgKey(weekId, dayName))) return; // no chart, no medium
+  const key = medKey(weekId, dayName);
+  if (mediumIntentKeys.has(key) || mediumLoadInflight.has(key)) return;
+  if (mediumIntentQueue.length >= MEDIUM_INTENT_QUEUE_MAX) return;
+  mediumIntentKeys.add(key);
+  mediumIntentQueue.push({ key, weekId, dayName, datasetId: currentDatasetId, at: Date.now() });
+  pumpMediumIntent();
+};
+/* Idle visible-row pass (P8): after a fling/backfill a visible
+ * chart's medium may still be deferred, so opening it upgrades
+ * thumb -> medium. On idle, queue intent preloads for the exact
+ * visible weeks' chart cells (bounded by the queue cap, yielding
+ * to scroll). Deduped by week-set signature + 2 s cooldown so
+ * rangeChanged churn cannot re-queue the same screen. */
+let visibleMediumSig = '';
+let visibleMediumAt = 0;
+export const scheduleVisibleMediumPreload = (weekIds) => {
+  if (!Array.isArray(weekIds) || !weekIds.length) return;
+  const sig = `${currentDatasetId}|${weekIds.join(',')}`;
+  const now = Date.now();
+  if (sig === visibleMediumSig && now - visibleMediumAt < 2000) return;
+  visibleMediumSig = sig;
+  visibleMediumAt = now;
+  const run = () => {
+    if (sig !== visibleMediumSig) return; // screen moved on
+    for (const weekId of weekIds.slice(0, 8)) {
+      for (const dayName of ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday']) {
+        preloadMediumIntent(weekId, dayName);
+      }
+    }
+  };
+  if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+    window.requestIdleCallback(run, { timeout: 2000 });
+  } else {
+    setTimeout(run, 300);
   }
 };
 
@@ -5819,15 +6131,75 @@ const approxValueBytes = (v, depth = 0) => {
 export const estimateImportNeed = ({ imageBytes = 0, otherBytes = 0, imageCount = 0 } = {}) =>
   Math.ceil((imageBytes + otherBytes + Math.max(imageBytes * 0.35, imageCount * 32768)) * 1.1);
 
-export const importDatabase = (input, onProgress) =>
-  withOperationLock('import backup', () => importDatabaseInner(input, onProgress));
-const importDatabaseInner = async (input, onProgress) => {
-  // A-H4: edits typed during import belong to the dataset on screen.
-  loadEditDatasetId = currentDatasetId;
-  try { return await importDatabaseInnerBody(input, onProgress); }
-  finally { loadEditDatasetId = null; }
+/* Backup trust UX (verify + import preview): parsing is split from
+ * writing so a backup can be checked and summarised BEFORE anything
+ * is wiped, and the confirmed import reuses that single parse (no
+ * second read/decode of a possibly 100MB+ file).
+ *   prepareBackupImport(input)  — parse+validate under the operation
+ *     lock (so it cannot race an export/import/switch), return the
+ *     prepared import + summary. Read-only: no DB writes.
+ *   verifyBackup(input)         — prepare, return only the summary;
+ *     the parsed data is discarded. Nothing is imported.
+ *   importPreparedBackup(prep)  — the confirmed import: re-acquires
+ *     the lock, refuses if the registries changed since the preview
+ *     (the parse merged/kept current groups/events/datasets, so a
+ *     changed registry would make the preview a lie), then runs the
+ *     exact write phase importDatabase always ran (quota preflight,
+ *     wipe, write, re-init).
+ *   importDatabase(input)       — unchanged one-shot path (tests and
+ *     any direct caller): parse + write under one lock hold. */
+const registryFingerprint = () => {
+  try {
+    return JSON.stringify({
+      current: currentDatasetId,
+      datasets: getDatasets(),
+      groups: rawRegistry('sb_groups', getGroups()),
+      events: rawRegistry('sb_events', getEvents()),
+    });
+  } catch {
+    return null;
+  }
 };
-const importDatabaseInnerBody = async (input, onProgress) => {
+
+export const prepareBackupImport = (input, { purpose = 'import' } = {}) =>
+  withOperationLock(purpose === 'verify' ? 'verify backup' : 'check backup before import', async () => {
+    const parsed = await parseBackupInput(input, purpose === 'verify' ? 'Verifying' : 'Importing');
+    return {
+      parsed,
+      summary: summariseParsedBackup(parsed, { knownDatasets: getDatasets() }),
+      fingerprint: registryFingerprint(),
+    };
+  });
+
+export const verifyBackup = async (input) => {
+  const { summary } = await prepareBackupImport(input, { purpose: 'verify' });
+  return summary;
+};
+
+export const importPreparedBackup = (prepared, onProgress) =>
+  withOperationLock('import backup', async () => {
+    if (!prepared?.parsed) {
+      throw new Error('That backup preview is no longer available. Choose the backup file again — nothing was changed.');
+    }
+    if (prepared.fingerprint !== registryFingerprint()) {
+      throw new Error('The journal changed while the backup preview was open, so the preview may no longer match. Choose the backup file again to re-check it — nothing was changed.');
+    }
+    // A-H4: edits typed during import belong to the dataset on screen.
+    loadEditDatasetId = currentDatasetId;
+    try { return await writeParsedBackup(prepared.parsed, onProgress); }
+    finally { loadEditDatasetId = null; }
+  });
+
+export const importDatabase = (input, onProgress) =>
+  withOperationLock('import backup', async () => {
+    loadEditDatasetId = currentDatasetId;
+    try {
+      const parsed = await parseBackupInput(input);
+      return await writeParsedBackup(parsed, onProgress);
+    } finally { loadEditDatasetId = null; }
+  });
+
+const parseBackupInput = async (input, verb = 'Importing') => {
   // Parse + validate + normalise + decode off the main thread when a
   // worker is available, so importing a large backup doesn't freeze the
   // UI on JSON.parse or on the base64 decode. The worker and the
@@ -5898,11 +6270,19 @@ const importDatabaseInnerBody = async (input, onProgress) => {
       // the worker's attempt. Nothing was wiped; retrying is safe
       // (the heartbeat deadline means this only fires when the
       // worker genuinely stopped beating).
-      throw new Error('Importing this backup timed out while reading it, so nothing was changed. Close other heavy tabs/apps and try importing again.');
+      throw new Error(`${verb} this backup timed out while reading it, so nothing was changed. Close other heavy tabs/apps and try again.`);
     }
   } else {
     throw new Error('Invalid backup input: expected a backup file or JSON text');
   }
+  return parsed;
+};
+
+/* The write phase: quota preflight, then wipe + write + re-init.
+ * Runs under the operation lock (held by the caller) with the
+ * A-H4 load-edit guard set. Everything after the wipe marks
+ * err.wiped so the UI reloads instead of showing stale data. */
+const writeParsedBackup = async (parsed, onProgress) => {
   const { otherEntries, imageBlobs, importTargetId, wipeAll, wipePrefix, skippedEmptyImages = [], warnings = [], keptGlobals = [] } = parsed;
   // Quota preflight, BEFORE anything is wiped (round 9): the write
   // phase is not atomic, so a backup that cannot fit must refuse up
