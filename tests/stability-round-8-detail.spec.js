@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { collectAppDialogs } from './helpers/app-dialog.js';
 import fs from 'node:fs';
 import { makeChartPng } from './helpers/chart-png.js';
 
@@ -12,14 +13,7 @@ const firstCell = '[data-testid^="day-cell-"]';
 const TIFF_BYTES = [0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00];
 const CORRUPT_PNG = [...Buffer.from('this is not a png at all, just text bytes')];
 
-function collectDialogs(page) {
-  const messages = [];
-  page.on('dialog', async (d) => {
-    messages.push(d.message());
-    await d.accept();
-  });
-  return messages;
-}
+function collectDialogs(page) { return collectAppDialogs(page); }
 
 async function dispatchDrop(page, selector, bytes, name, type) {
   await page.evaluate(({ selector, bytes, name, type }) => {

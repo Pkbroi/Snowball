@@ -1,4 +1,5 @@
 import { memo, useRef, useState, useCallback, useEffect, useMemo } from 'react';
+import { showAlert } from './appDialogQueue.js';
 import { AnnArrow, AnnPencil, AnnTrendline, PencilStroke, pencilPointsString } from './annIcons.jsx';
 import { pencilTopPoint, RESIZE_DIRS, RESIZE_HANDLE_POS, ANN_ARROW_STYLE, moveMark, markLabel } from './annMarks.js';
 import { sanitizeAnnotations, MAX_COMMENT_TEXT, MAX_PENCIL_POINTS, drainTruncationWarnings } from '../data/exportChart.js';
@@ -247,7 +248,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
   // opens, in context — not on some later detail-page load.
   useEffect(() => {
     const warnings = drainTruncationWarnings();
-    if (warnings.length) alert(warnings.join('\n'));
+    if (warnings.length) void showAlert(warnings.join('\n'));
   }, []);
   // Round 20 (C-M4): comment typing is a LOCAL draft. Each keystroke
   // used to persist through the parent, re-rendering the whole detail
@@ -798,7 +799,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
       // swallowed behind one generic message.
       if (e?.name === 'AbortError') return;
       console.warn('Chart download failed:', e);
-      alert(downloadErrorMessage(e));
+      void showAlert(downloadErrorMessage(e));
     } finally {
       downloadingRef.current = false;
       setDownloading(false);

@@ -153,8 +153,8 @@ test('parameters are global, default to N/A, and can be edited and deleted', asy
   await page.mouse.click(box2.x + box2.width - 120, box2.y + box2.height / 2, { button: 'right' });
   await expect(page.getByTestId('param-ctx-menu')).toBeVisible({ timeout: 5000 });
   // Round 25 B20: parameter delete confirms first.
-  page.once('dialog', (d) => d.accept());
   await page.getByTestId('param-ctx-delete').click();
+  await page.getByTestId('app-dialog-confirm').click();
   await expect(page.getByText('No FOMO')).toHaveCount(0);
   await page.getByRole('button', { name: 'BACK' }).click();
   await expect(page.locator('[data-testid^="week-row-"]').first()).toBeVisible({ timeout: 30000 });

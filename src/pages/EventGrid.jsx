@@ -1,4 +1,5 @@
 import { forwardRef, lazy, memo, Suspense, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { showAlert, showConfirm } from '../components/appDialogQueue.js';
 import { getEventCellImage, getEventCellMediumImage, healEventMediumTier, getEventCellOriginalUrl, getEventGrid, saveEventGrid, scheduleEventGridSave, revokeEventCellImages, releaseEventCellImage, setEventCellImage, deleteEventCellImage, deleteEventColumn, deleteEventRow, onEventSaveStatus, getFailedEventSaves, healEventThumbTier, normalizeRichTextHtml, fileToDataUrl } from '../data/storage.js';
 import { sanitizeAnnotations, validateDecodableImage, drainTruncationWarnings } from '../data/exportChart.js';
 import { sanitizeRichTextHtml, createBlobInlineQueue } from '../data/sanitizeHtml.js';
@@ -650,7 +651,7 @@ function EventDetail({ cellKey, cell, url, thumbUrl, zoom, heading = '', onStep,
           const stillThisCell = () => mountedRef.current && dropCellKey === cellKey
             && (quillRef.current?.getEditor?.() ?? null) === dropEditor;
           if (!(await validateDecodableImage(file).catch(() => false))) {
-            if (stillThisCell()) alert('That file is not a valid image. Please choose another file.');
+            if (stillThisCell()) void showAlert('That file is not a valid image. Please choose another file.');
             return;
           }
           if (!stillThisCell()) return;
@@ -880,7 +881,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       const g = gridRef.current;
       if (!g) return;
       if (g.rows.length >= MAX_ROWS) { // round 23 B10: cap feedback, not silent
-        alert(`This event already has the maximum ${MAX_ROWS} rows.`);
+        void showAlert(`This event already has the maximum ${MAX_ROWS} rows.`);
         return;
       }
       // Locked: the new row copies the last row's height, so the
@@ -942,7 +943,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         }
       }
       applyGrid(clean);
-      if (warnings.length) alert(warnings.join('\n\n'));
+      if (warnings.length) void showAlert(warnings.join('\n\n'));
       // Round 23 B7: reload while detail was open returns to that
       // detail (view state, validated against the loaded grid —
       // a deleted row/column or a notes cell without detail falls
@@ -1335,11 +1336,11 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   const persistCellAnnotations = useCallback(async (rowId, colId, ann) => {
     const g = gridRef.current;
     if (!g) return;
-    const clean = sanitizeAnnotations(ann, (m) => alert(m));
+    const clean = sanitizeAnnotations(ann, (m) => void showAlert(m));
     // Round 24 C-M6: warnings queued by a preview sanitize surface
     // here, in context, instead of on a later detail-page load.
     const queued = drainTruncationWarnings();
-    if (queued.length) alert(queued.join('\n'));
+    if (queued.length) void showAlert(queued.join('\n'));
     const cur = g.rows.find((r) => r.id === rowId)?.cells[colId];
     // A-M4: spread the current cell — unknown/future fields and
     // detail survive an annotation save; only ann changes.
@@ -1356,7 +1357,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     if (!g || g.locked) return; // round 26 A5: lock guard in the callback, not only the menu button
     if (g.cols.length >= MAX_COLS) { // round 23 B10: cap feedback
       setMenu(null);
-      alert(`This event already has the maximum ${MAX_COLS} columns.`);
+      void showAlert(`This event already has the maximum ${MAX_COLS} columns.`);
       return;
     }
     const idx = g.cols.findIndex((c) => c.id === m.colId);
@@ -1489,7 +1490,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     // Only the last remaining column is protected; roles are
     // stamped by the delete, so detail is never stranded.
     if (columnDeleteBlock(g.cols, g.rows, m.colId)) return;
-    if (!window.confirm('Delete this column? All cells in the column, including pictures, will be permanently deleted.')) return;
+    if (!await showConfirm('Delete this column? All cells in the column, including pictures, will be permanently deleted.')) return;
     const { colId, rowId } = m;
     // Neighbour that survives: next column, else previous; same
     // row when the menu came from a cell, else the first row.
@@ -1508,7 +1509,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     if (!m || structuralBusyRef.current) return;
     const g = gridRef.current;
     if (!g || g.locked || g.rows.length <= 1) return; // A5
-    if (!window.confirm('Delete this row? All cells in the row, including pictures, will be permanently deleted.')) return;
+    if (!await showConfirm('Delete this row? All cells in the row, including pictures, will be permanently deleted.')) return;
     const { rowId, colId } = m;
     const rowIdx = g.rows.findIndex((r) => r.id === rowId);
     const neighbourRow = g.rows[rowIdx + 1] ?? g.rows[rowIdx - 1];
@@ -1524,7 +1525,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   const deletePicture = useCallback(async (rowId, colId) => {
     const key = `${rowId}|${colId}`;
     if (deletingPictureRef.current.has(key)) return;
-    if (!window.confirm('Delete this picture?')) return;
+    if (!await showConfirm('Delete this picture?')) return;
     deletingPictureRef.current.add(key);
     pictureSeqRef.current.set(key, (pictureSeqRef.current.get(key) ?? 0) + 1);
     try {
@@ -1569,7 +1570,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
           applyGrid(restored);
           scheduleEventGridSave(event.id, restored);
         }
-        alert('Could not delete the picture. It has been kept — please try again.');
+        void showAlert('Could not delete the picture. It has been kept — please try again.');
         return;
       }
       setSelected(null);
@@ -1617,7 +1618,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       url = await setEventCellImage(event.id, rowId, colId, file);
     } catch (err) {
       console.warn('Event picture save failed:', err);
-      alert(/not a readable image|Empty image/.test(err?.message ?? '')
+      void showAlert(/not a readable image|Empty image/.test(err?.message ?? '')
         ? 'That file is not a valid image. Please choose another file.'
         : 'Could not save the picture. Please try again.');
       return;

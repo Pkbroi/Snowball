@@ -69,8 +69,8 @@ test('kb Delete removes a focused (not mouse-selected) picture; text Escape canc
   // (the delete × must not be showing).
   await pic.focus();
   await expect(page.getByTestId('event-cell-del-img-r1-c2')).toHaveCount(0);
-  page.once('dialog', (d) => d.accept());
   await page.keyboard.press('Delete');
+  await page.getByTestId('app-dialog-confirm').click();
   await expect(pic).not.toHaveAttribute('data-cell-image', '1');
 
   // Text edit: type over, Escape restores the starting value.
@@ -96,14 +96,14 @@ test('context-menu delete: cancel keeps menu, confirm lands focus on neighbour; 
   const cell = page.getByTestId('event-cell-r2-c3');
   await cell.click({ button: 'right' });
   await expect(page.getByTestId('ev-ctx-menu')).toBeVisible();
-  page.once('dialog', (d) => d.dismiss());
   await page.getByTestId('ev-ctx-del-row').click();
+  await page.getByTestId('app-dialog-cancel').click();
   // Cancelling the confirm keeps the menu open.
   await expect(page.getByTestId('ev-ctx-menu')).toBeVisible();
   await expect(page.getByTestId('event-row-r2')).toBeVisible();
 
-  page.once('dialog', (d) => d.accept());
   await page.getByTestId('ev-ctx-del-row').click();
+  await page.getByTestId('app-dialog-confirm').click();
   await expect(page.getByTestId('event-row-r2')).toHaveCount(0);
   // Focus lands on the surviving neighbour row's same column.
   await expect(page.getByTestId('event-cell-r3-c3')).toBeFocused();

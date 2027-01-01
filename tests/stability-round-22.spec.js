@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { collectAppDialogs } from './helpers/app-dialog.js';
 import { makeChartPng } from './helpers/chart-png.js';
 
 // Round 22 data safety (scan 2026-12-27): A-M1/B5 delete-picture
@@ -138,8 +139,7 @@ test('delete-picture failure with detail rolls back: picture kept in UI and stor
   await expect(page.getByTestId('event-cell-del-img-r1-c2')).toBeVisible();
 
   await page.evaluate(() => { window.__failEventSaves = true; });
-  const dialogs = [];
-  page.on('dialog', async (d) => { dialogs.push(d.message()); await d.accept(); });
+  const dialogs = collectAppDialogs(page);
   await page.getByTestId('event-cell-del-img-r1-c2').click();
   await expect.poll(() => dialogs.join(' '), { timeout: 15000 }).toMatch(/It has been kept/);
   // Picture restored in the UI despite the detail placeholder (A-M1).
@@ -235,8 +235,7 @@ test('unknown cell fields survive replace / annotation / text-clear; damaged det
   expect(grid.rows[0].cells.c3.ann?.length).toBeGreaterThan(0);
 
   // Damaged detail/empty warns on load instead of vanishing silently (A-L2).
-  const dialogs = [];
-  page.on('dialog', async (d) => { dialogs.push(d.message()); await d.accept(); });
+  const dialogs = collectAppDialogs(page);
   await openEvent(page, damagedId);
   await expect.poll(() => dialogs.join(' '), { timeout: 15000 }).toMatch(/damaged detail|empty flag/);
   await expect(page.getByTestId('event-grid')).toBeVisible();

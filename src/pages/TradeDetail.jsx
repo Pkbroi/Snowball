@@ -1,4 +1,5 @@
 import { useRef, useState, useCallback, useEffect, useMemo, useImperativeHandle, forwardRef, lazy, Suspense } from 'react';
+import { showAlert, showConfirm } from '../components/appDialogQueue.js';
 import { useLenis } from '../hooks/useLenis.js';
 import { useNavigate, useParams, useLocation } from 'react-router-dom';
 import { getTradeById, DAYS } from '../data/trades.js';
@@ -424,12 +425,12 @@ export default function TradeDetail() {
   // load (the sanitize that detected the cut ran during render).
   useEffect(() => {
     const warnings = drainTruncationWarnings();
-    if (warnings.length) alert(warnings.join('\n\n'));
+    if (warnings.length) void showAlert(warnings.join('\n\n'));
   }, [weekId, dayName]);
   const persistAnnotations = useCallback(async (next) => {
-    const clean = sanitizeAnnotations(next, (m) => alert(m));
+    const clean = sanitizeAnnotations(next, (m) => void showAlert(m));
     const queued = drainTruncationWarnings();
-    if (queued.length) alert(queued.join('\n'));
+    if (queued.length) void showAlert(queued.join('\n'));
     setAnnotationsState(clean);
     // Awaited: a mark placed then a reload in the same instant used to
     // lose the mark. This fires once per gesture (place / drag end /
@@ -638,7 +639,7 @@ export default function TradeDetail() {
       url = await setStoredImg(weekId, dayName, fileOrDataUrl);
     } catch (e) {
       console.warn('Chart upload failed:', e);
-      alert(/not a readable image|Empty image/.test(e?.message ?? '')
+      void showAlert(/not a readable image|Empty image/.test(e?.message ?? '')
         ? 'That file is not a valid image. Please choose another file.'
         : 'Could not save the chart. Please try again.');
       return;
@@ -651,7 +652,7 @@ export default function TradeDetail() {
       return;
     }
     if (!url) {
-      alert('That file is not a valid image. Please choose another file.');
+      void showAlert('That file is not a valid image. Please choose another file.');
       return;
     }
     applyUpload(url);
@@ -695,7 +696,7 @@ export default function TradeDetail() {
       await flushAllWeekDocs();
     } catch (e) {
       console.warn('Chart delete failed:', e);
-      alert('Could not delete the chart. It may reappear when you reload the page.');
+      void showAlert('Could not delete the chart. It may reappear when you reload the page.');
       const url = await reloadStoredImg(weekId, dayName).catch(() => null);
       // MED 21: restore the marks to THIS day's storage unconditionally.
       // The old code returned early when the generation had moved on
@@ -809,7 +810,7 @@ export default function TradeDetail() {
     if (!trimmed) return;
     // Round 25 B20: duplicate parameter names are refused.
     if (evalParams.some((p) => p.label.toLowerCase() === trimmed.toLowerCase())) {
-      alert(`A parameter named "${trimmed}" already exists.`);
+      void showAlert(`A parameter named "${trimmed}" already exists.`);
       return;
     }
     const param = {
@@ -885,7 +886,7 @@ export default function TradeDetail() {
     const trimmed = (name || '').trim();
     if (!trimmed || !editingParamId) return;
     if (evalParams.some((p) => p.id !== editingParamId && p.label.toLowerCase() === trimmed.toLowerCase())) {
-      alert(`A parameter named "${trimmed}" already exists.`);
+      void showAlert(`A parameter named "${trimmed}" already exists.`);
       return;
     }
     const pts = Math.max(1, Math.min(99, Number(points) || 1));
@@ -1386,7 +1387,7 @@ export default function TradeDetail() {
               // HIGH 1 (notes): a corrupt/unsupported image must not be
               // embedded as a broken picture in the notes.
               if (!(await validateDecodableImage(file).catch(() => false))) {
-                alert('That file is not a valid image. Please choose another file.');
+                void showAlert('That file is not a valid image. Please choose another file.');
                 return;
               }
               const dataUrl = await fileToDataUrl(file).catch(() => null);
@@ -1505,9 +1506,9 @@ export default function TradeDetail() {
                   </button>
                   <button
                     role="menuitem"
-                    onClick={() => {
+                    onClick={async () => {
                       const param = evalParams.find((p) => p.id === ctxMenu.paramId);
-                      if (!window.confirm(`Delete parameter "${param?.label ?? ''}"? Its scores on every day will no longer count.`)) return;
+                      if (!await showConfirm(`Delete parameter "${param?.label ?? ''}"? Its scores on every day will no longer count.`)) return;
                       deleteParameter(ctxMenu.paramId); closeParamMenuAndReturn();
                     }}
                     data-testid="param-ctx-delete"

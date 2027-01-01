@@ -102,13 +102,13 @@ test.describe('Event grid editing', () => {
     // Dismissing the confirmation keeps the picture. The dialog is
     // armed before the click: Playwright's click() blocks on an open
     // native dialog, so the handler must already be listening.
-    page.once('dialog', (d) => void d.dismiss());
     await page.getByTestId('event-cell-del-img-r1-c3').click();
+    await page.getByTestId('app-dialog-cancel').click();
     await expect(cell.locator('img')).toBeVisible();
     // Accepting deletes it: the cell is empty and the Blob is gone.
     // (The accept already happened in the armed handler above.)
-    page.once('dialog', (d) => void d.accept());
     await page.getByTestId('event-cell-del-img-r1-c3').click();
+    await page.getByTestId('app-dialog-confirm').click();
     await expect(cell.locator('img')).toHaveCount(0);
     await page.waitForTimeout(800);
     const blob = await page.evaluate(async ({ evId }) => {
@@ -134,8 +134,8 @@ test.describe('Event grid editing', () => {
     // Dismissing the confirmation keeps the column. The dialog is
     // armed before the click: Playwright's click() blocks on an open
     // native dialog, so the handler must already be listening.
-    page.once('dialog', (d) => void d.dismiss());
     await page.getByTestId('ev-ctx-del-col').click();
+    await page.getByTestId('app-dialog-cancel').click();
     await expect(grid).toContainText('4 rows · 7 columns');
     // Dismissing leaves the menu open, and the open menu covers the
     // cell — Escape closes it before right-clicking again.
@@ -145,8 +145,8 @@ test.describe('Event grid editing', () => {
     // (The accept already happened in the armed handler above.)
     await page.getByTestId('event-cell-r1-c2').click({ button: 'right' });
     await expect(page.getByTestId('ev-ctx-menu')).toBeVisible();
-    page.once('dialog', (d) => void d.accept());
     await page.getByTestId('ev-ctx-del-col').click();
+    await page.getByTestId('app-dialog-confirm').click();
     await expect(grid).toContainText('4 rows · 6 columns');
     await expect(grid).not.toContainText('42');
     await expect(grid).toContainText('GDP 7.2%');
@@ -169,8 +169,8 @@ test.describe('Event grid editing', () => {
     // Dismissing the confirmation keeps the row. The dialog is armed
     // before the click: Playwright's click() blocks on an open native
     // dialog, so the handler must already be listening.
-    page.once('dialog', (d) => void d.dismiss());
     await page.getByTestId('ev-ctx-del-row').click();
+    await page.getByTestId('app-dialog-cancel').click();
     await expect(grid).toContainText('4 rows · 7 columns');
     // Dismissing leaves the menu open, and the open menu covers the
     // cell — Escape closes it before right-clicking again.
@@ -179,8 +179,8 @@ test.describe('Event grid editing', () => {
     // (The accept already happened in the armed handler above.)
     await page.getByTestId('event-cell-r2-c1').click({ button: 'right' });
     await expect(page.getByTestId('ev-ctx-menu')).toBeVisible();
-    page.once('dialog', (d) => void d.accept());
     await page.getByTestId('ev-ctx-del-row').click();
+    await page.getByTestId('app-dialog-confirm').click();
     await expect(grid).toContainText('3 rows · 7 columns');
     await expect(grid).not.toContainText('Fiscal deficit 4.4%');
     await expect(grid).toContainText('GDP 7.2%');

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { collectAppDialogs } from './helpers/app-dialog.js';
 import { makeChartPng } from './helpers/chart-png.js';
 
 // Round 9 (backup integrity): grid drop of a corrupt image must not
@@ -6,8 +7,7 @@ import { makeChartPng } from './helpers/chart-png.js';
 // and a manifest-less backup imports with a warning.
 test('corrupt grid drop keeps chart and marks; manifest-less import warns', async ({ page }) => {
   test.setTimeout(180000);
-  const dialogs = [];
-  page.on('dialog', async (d) => { dialogs.push(d.message()); await d.accept(); });
+  const dialogs = collectAppDialogs(page);
   await page.goto('/');
   await page.getByTestId('add-week-btn').click();
   const cell = page.locator('[data-testid^="day-cell-"]').first();

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { collectAppDialogs } from './helpers/app-dialog.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeChartPng } from './helpers/chart-png.js';
@@ -225,11 +226,7 @@ test.describe('Stability fixes (2026-12-10)', () => {
     fs.writeFileSync(backupPath, JSON.stringify(backup));
     await page.goto('/');
     await page.getByTestId('settings-btn').click();
-    const dialogPromise = new Promise((resolve) => page.once('dialog', async (d) => {
-      const m = d.message();
-      await d.accept();
-      resolve(m);
-    }));
+    const dialogs = collectAppDialogs(page);
     await page.getByTestId('backup-import-input').setInputFiles(backupPath);
     await expect(page.getByTestId('backup-preview')).toBeVisible({ timeout: 15000 });
     await Promise.all([
@@ -240,7 +237,8 @@ test.describe('Stability fixes (2026-12-10)', () => {
     // Negative control: without the skip, the import throws "is empty"
     // and no warning dialog appears (the failure alert says "Import
     // failed" instead).
-    const message = await dialogPromise;
+    await expect.poll(() => dialogs.join(' '), { timeout: 15000 }).toMatch(/empty image/i);
+    const message = dialogs.join(' ');
     expect(message).toMatch(/empty image/i);
     await expect(page.getByTestId('search-input')).toBeVisible({ timeout: 15000 });
     await expect(page.locator('[data-testid="week-row-week-x"]')).toHaveCount(1);

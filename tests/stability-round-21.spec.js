@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { collectAppDialogs } from './helpers/app-dialog.js';
 import { makeChartPng } from './helpers/chart-png.js';
 import { ensureNotesEditor } from './helpers/notes-editor.js';
 
@@ -123,8 +124,7 @@ test('pencil over the 20k cap warns on load instead of silently cutting (C-M8)',
   entries.push([`${P}ann_week-p-0_Monday`, [
     { id: 'big-pencil', type: 'pencil', points: Array.from({ length: 20500 }, (_, i) => [i % 100, 50]) },
   ]]);
-  const dialogs = [];
-  page.on('dialog', async (d) => { dialogs.push(d.message()); await d.accept(); });
+  const dialogs = collectAppDialogs(page);
   await importEntries(page, entries);
   await page.getByTestId('day-cell-week-p-0-Monday').dblclick();
   await expect(page.getByTestId('chart-image-container')).toBeVisible({ timeout: 30000 });

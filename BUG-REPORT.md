@@ -3935,3 +3935,16 @@ any path. Cancel stays silent. Tests: unit +1 (27 in
 chartDownload.test.js; createWritable-refusal now asserts no
 anchor), Playwright Electron-bridge spec counts picker calls 0
 and downloads exactly 1.
+
+## Themed dialogs (2027-01-01, head ab17c00b)
+All native alert/confirm sites (42; no prompt sites exist) replaced
+with one queued themed dialog (appDialogQueue.js + AppDialogHost in
+App.jsx): existing black/#262626/#dc2626 pattern, one at a time,
+callers await where they blocked (import-finished/failed awaited
+before reload), destructive confirms focus Cancel, Escape/backdrop
+= Cancel/false, alert OK focused. Specs updated from native-dialog
+handlers to themed clicks / collectAppDialogs helper. Vitest
+497/497, lint 0/23 baseline, build+verify-dist OK; Playwright
+themed-dialogs + event-grid-edit 5/5, delete-edge/evaluation/
+weekly-journal batch 14 passed + 1 flake passed isolated.
+Screenshots themed-dialog-{confirm,alert}.png.

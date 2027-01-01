@@ -112,13 +112,13 @@ test.describe('Weekly Journal', () => {
     await expect(rowLocator).toBeVisible();
 
     // Setup dialog handler to automatically accept the confirmation
-    page.on('dialog', dialog => dialog.accept());
     
     const deleteBtn = page.locator('button[data-testid^="delete-week-week-custom-"]').first();
     
     // Since the button is visible on hover (opacity-0 group-hover:opacity-100),
     // we use force: true to click it directly.
     await deleteBtn.click({ force: true });
+    await page.getByTestId('app-dialog-confirm').click();
     
     // Row should be gone
     await expect(rowLocator).not.toBeVisible();

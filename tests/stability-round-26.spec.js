@@ -191,8 +191,8 @@ test('B-M5 pending heading commit does not resurrect a deleted column', async ({
   await page.getByTestId('event-heading-input-c2').fill('PendingHeading');
   await page.getByTestId('event-cell-r1-c2').click({ button: 'right' });
   await expect(page.getByTestId('ev-ctx-del-col')).toBeEnabled();
-  page.once('dialog', (d) => d.accept());
   await page.getByTestId('ev-ctx-del-col').click();
+  await page.getByTestId('app-dialog-confirm').click();
   await expect(page.getByTestId('event-grid')).toContainText('6 columns');
   await page.waitForTimeout(1500); // debounce + unmount commit window
 

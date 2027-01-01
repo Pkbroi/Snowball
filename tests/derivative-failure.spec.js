@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { collectAppDialogs } from './helpers/app-dialog.js';
 
 // Bug 6: createDerivative used to return the source unchanged on
 // failure, and the thumb callers only checked `instanceof Blob` — so
@@ -36,7 +37,7 @@ test.describe('Derivative failure (bug 6)', () => {
     await page.getByTestId('add-week-btn').click();
     const testid = await page.locator(firstCell).first().getAttribute('data-testid');
     const weekId = testid.replace('day-cell-', '').replace('-Monday', '');
-    page.on('dialog', (d) => d.accept());
+    collectAppDialogs(page);
     await dispatchDrop(page, firstCell, { name: 'chart.png', type: 'image/png', b64: garbageB64 });
     await page.waitForTimeout(1500); // decode-validation rejects before storing
     await expect(page.locator(firstCell).first().locator('img')).toHaveCount(0);

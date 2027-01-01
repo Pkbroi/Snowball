@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { collectAppDialogs } from './helpers/app-dialog.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeChartPng } from './helpers/chart-png.js';
@@ -126,11 +127,7 @@ async function refusePicker(page, { sync = false, name = 'SecurityError' } = {})
   }, { sync, name });
 }
 
-function collectDialogs(page) {
-  const dialogs = [];
-  page.on('dialog', async (d) => { dialogs.push(d.message()); await d.accept(); });
-  return dialogs;
-}
+function collectDialogs(page) { return collectAppDialogs(page); }
 
 async function downloadViaAnchor(page, testInfo, filename) {
   const downloadPromise = page.waitForEvent('download', { timeout: 20000 });

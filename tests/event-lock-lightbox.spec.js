@@ -147,8 +147,8 @@ test('single-click selects a picture; × sits at the picture corner and deletes'
   await page.waitForTimeout(400);
   await page.screenshot({ path: `${OUT}/event-picture-delete-btn.png` });
 
-  page.once('dialog', (d) => d.accept());
   await del.click();
+  await page.getByTestId('app-dialog-confirm').click();
   await expect(del).toBeHidden();
   await expect(cell.locator('img')).toHaveCount(0);
 });

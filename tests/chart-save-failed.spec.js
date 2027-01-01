@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { collectAppDialogs } from './helpers/app-dialog.js';
 
 // Scan fix #5 (MEDIUM): a failed chart upload or delete used to fail
 // silently on the detail page — an upload throw became an unhandled
@@ -88,15 +89,12 @@ test.describe('Chart upload / delete failures are surfaced (scan fix #5)', () =>
     // The alert fires asynchronously after the click (deleteChart awaits
     // the storage delete), and Playwright's click waits for an open
     // dialog to be handled — so accept it in a listener up front.
-    let dialogMessage = null;
-    page.on('dialog', async (dialog) => {
-      dialogMessage = dialog.message();
-      await dialog.accept();
-    });
+    const dialogs = collectAppDialogs(page);
+    const dialogMessage = () => dialogs.join(' ');
     // The Remove button only appears on hover over the chart.
     await page.getByTestId('chart-image-container').hover();
     await page.locator('button[title="Remove image"]').click({ force: true });
-    await expect.poll(() => dialogMessage, { timeout: 10000 }).toMatch(/Could not delete the chart/);
+    await expect.poll(dialogMessage, { timeout: 10000 }).toMatch(/Could not delete the chart/);
 
     // The chart is shown again — it was never actually deleted.
     await expect(page.getByTestId('chart-image-container')).toBeVisible({ timeout: 10000 });

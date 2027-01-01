@@ -2,6 +2,7 @@ import { Routes, Route, Navigate } from 'react-router-dom';
 import { useState, useEffect, useCallback, lazy, Suspense } from 'react';
 import { initStorage } from './data/storage.js';
 import ErrorBoundary from './components/ErrorBoundary.jsx';
+import { AppDialogHost } from './components/appDialog.jsx';
 
 /* Package 2 (startup): start the journal chunk download/parse in
  * PARALLEL with initStorage instead of after it. Routes render only
@@ -149,6 +150,7 @@ export default function App() {
           <Route path="*"           element={<Navigate to="/" replace />} />
         </Routes>
       </ErrorBoundary>
+      <AppDialogHost />
     </Suspense>
   );
 }

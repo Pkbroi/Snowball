@@ -1,4 +1,5 @@
 import { useState, useCallback, useRef, useEffect, useLayoutEffect, useImperativeHandle, forwardRef, memo, useMemo, lazy, Suspense } from 'react';
+import { showAlert, showConfirm } from '../components/appDialogQueue.js';
 import { useNavigate, useSearchParams, useLocation } from 'react-router-dom';
 import { createPortal } from 'react-dom';
 import { Virtuoso } from 'react-virtuoso';
@@ -857,7 +858,7 @@ const DayCell = memo(function DayCell({ day, weekId, weekStart, weekEnd, remarks
       url = await setStoredImg(weekId, day.day, file);
     } catch (e) {
       console.warn('Chart drop/paste failed:', e);
-      alert('Could not save the chart. Please try again.');
+      void showAlert('Could not save the chart. Please try again.');
       return;
     }
     if (!url) return;
@@ -1416,12 +1417,12 @@ function SettingsModal({ onClose }) {
       if (exportWarnings.length > 0) {
         // Summarised upstream (count + short list per kind);
         // one line each here, never a wall of paragraphs.
-        alert(`Backup downloaded.\n\n${exportWarnings.join('\n')}`);
+        void showAlert(`Backup downloaded.\n\n${exportWarnings.join('\n')}`);
       }
     } catch (err) {
       console.error('Export failed:', err);
       setOp({ status: 'idle', step: '', done: 0, total: 0 });
-      alert(`Export failed: ${err.message}`);
+      void showAlert(`Export failed: ${err.message}`);
     }
   };
 
@@ -1499,13 +1500,13 @@ function SettingsModal({ onClose }) {
         const shown = skipped.slice(0, 3).join('\n');
         notes.push(`${skipped.length} empty image${skipped.length === 1 ? ' was' : 's were'} skipped (0-byte files are not valid pictures):\n${shown}${skipped.length > 3 ? `\n…and ${skipped.length - 3} more` : ''}`);
       }
-      if (notes.length > 0) alert(`Import finished.\n\n${notes.join('\n')}`);
+      if (notes.length > 0) await showAlert(`Import finished.\n\n${notes.join('\n')}`);
       setOp(s => ({ ...s, step: 'Finishing up…' }));
       window.location.reload();
     } catch (err) {
       console.error('Import failed:', err);
       setOp({ status: 'idle', step: '', done: 0, total: 0 });
-      alert(`Import failed: ${err.message}`);
+      await showAlert(`Import failed: ${err.message}`);
       // If the old database was already wiped, the screen still shows its
       // data from memory — reload so the UI matches what's actually stored.
       if (err.wiped) window.location.reload();
@@ -1522,7 +1523,7 @@ function SettingsModal({ onClose }) {
     } catch (err) {
       console.error(err);
       setOp({ status: 'idle', step: '', done: 0, total: 0 });
-      alert('Failed to wipe data.');
+      void showAlert('Failed to wipe data.');
     }
   };
 
@@ -1536,7 +1537,7 @@ function SettingsModal({ onClose }) {
     } catch (err) {
       console.error(err);
       setOp({ status: 'idle', step: '', done: 0, total: 0 });
-      alert('Failed to delete index.');
+      void showAlert('Failed to delete index.');
     }
   };
 
@@ -1550,7 +1551,7 @@ function SettingsModal({ onClose }) {
     } catch (err) {
       console.error(err);
       setOp({ status: 'idle', step: '', done: 0, total: 0 });
-      alert('Failed to delete dataset.');
+      void showAlert('Failed to delete dataset.');
     }
   };
 
@@ -2958,7 +2959,7 @@ function EventSettingsPanel({ event, onClose, onRenamed, onDeleted }) {
           try {
             const ev = await renameEvent(event.id, name);
             if (ev) onRenamed(ev);
-          } catch (err) { alert(err?.message ?? 'Could not rename the event. Please try again.'); }
+          } catch (err) { void showAlert(err?.message ?? 'Could not rename the event. Please try again.'); }
           finally { setSaving(false); }
         }}
         className="w-full bg-black border border-black text-white font-bold rounded-full py-2 hover:bg-[#1a1a1a] transition-colors disabled:opacity-30"
@@ -2979,7 +2980,7 @@ function EventSettingsPanel({ event, onClose, onRenamed, onDeleted }) {
           <div className="flex gap-2">
             <button
               data-testid="event-delete-confirm-btn"
-              onClick={async () => { try { await deleteEvent(event.id); onDeleted(); } catch { alert('Could not delete the event. Please try again.'); } }}
+              onClick={async () => { try { await deleteEvent(event.id); onDeleted(); } catch { void showAlert('Could not delete the event. Please try again.'); } }}
               className="flex-1 bg-[#dc2626] text-white font-bold rounded-full py-2 hover:opacity-90 transition-colors"
             >
               Delete
@@ -3312,7 +3313,7 @@ export default function WeeklyJournal() {
       // A failed switch used to be a silent unhandled rejection: the
       // UI kept showing the old dataset while storage may have moved.
       console.warn('Dataset switch failed:', err);
-      alert(err?.message ?? 'Could not switch dataset. Please try again.');
+      void showAlert(err?.message ?? 'Could not switch dataset. Please try again.');
       setDatasets(getDatasets());
       setCurrentDataset(getCurrentDataset());
       setAllTrades([...trades, ...getExtraWeeks()]);
@@ -3441,7 +3442,7 @@ export default function WeeklyJournal() {
   const saveNewGroup = useCallback(async () => {
     let g;
     try { g = await createGroup(newGroupName, newGroupQuery); }
-    catch { alert('Could not save the group. Please try again.'); return; }
+    catch { void showAlert('Could not save the group. Please try again.'); return; }
     refreshGroups();
     setShowNewGroup(false);
     setNewGroupName('');
@@ -3453,8 +3454,8 @@ export default function WeeklyJournal() {
   }, [newGroupName, newGroupQuery, refreshGroups]);
   const removeGroup = useCallback(async (id) => {
     const g = groups.find((x) => x.id === id);
-    if (!window.confirm(`Delete the group "${g?.name ?? ''}"? The saved search will be removed; no charts are deleted.`)) return;
-    try { await deleteGroup(id); } catch { alert('Could not delete the group. Please try again.'); return; }
+    if (!await showConfirm(`Delete the group "${g?.name ?? ''}"? The saved search will be removed; no charts are deleted.`)) return;
+    try { await deleteGroup(id); } catch { void showAlert('Could not delete the group. Please try again.'); return; }
     refreshGroups();
     removeViewState(`sb_cross_scroll_group-view_${id}`); // B17: no orphan scroll keys in localStorage
     if (id === activeGroupId) { setActiveGroupId(null); setGroupMatches(null); }
@@ -3464,7 +3465,7 @@ export default function WeeklyJournal() {
     if (renameCancelledRef.current) { renameCancelledRef.current = false; setRenamingGroupId(null); return; }
     if (renamingGroupId && renameDraft.trim()) {
       try { await renameGroup(renamingGroupId, renameDraft.trim()); refreshGroups(); }
-      catch { alert('Could not rename the group. Please try again.'); }
+      catch { void showAlert('Could not rename the group. Please try again.'); }
     }
     setRenamingGroupId(null);
   }, [renamingGroupId, renameDraft, refreshGroups]);
@@ -3812,7 +3813,7 @@ export default function WeeklyJournal() {
       // to stay, inviting a duplicate on "try again".
       console.warn('Add week failed:', e);
       if (getCurrentDataset().id === currentDataset.id) setAllTrades([...trades, ...getExtraWeeks()]);
-      alert('Could not save the new week, so it was not added. Please try again.');
+      void showAlert('Could not save the new week, so it was not added. Please try again.');
       return;
     }
 
@@ -3858,7 +3859,7 @@ export default function WeeklyJournal() {
     try { await saved; } catch (e) {
       console.warn('Insert week failed:', e);
       if (getCurrentDataset().id === currentDataset.id) setAllTrades([...trades, ...getExtraWeeks()]);
-      alert('Could not save the new week, so it was not added. Please try again.');
+      void showAlert('Could not save the new week, so it was not added. Please try again.');
       return;
     }
 
@@ -3879,7 +3880,7 @@ export default function WeeklyJournal() {
 
   /* ── Delete row ── */
   const deleteRow = useCallback(async (weekId) => {
-    if (window.confirm('Are you sure you want to delete this custom week? All associated notes and remarks will be permanently deleted.')) {
+    if (await showConfirm('Are you sure you want to delete this custom week? All associated notes and remarks will be permanently deleted.')) {
       const extras = getExtraWeeks().filter(w => w.id !== weekId);
       // Start both IndexedDB writes, update the UI instantly, then await
       // them — deleting a week then reloading in the same instant used to
@@ -3892,7 +3893,7 @@ export default function WeeklyJournal() {
         // a failed delete used to hide the row until reload.
         console.warn('Delete week failed:', e);
         if (getCurrentDataset().id === currentDataset.id) setAllTrades([...trades, ...getExtraWeeks()]);
-        alert('Could not delete the week. Please check it and try again.');
+        void showAlert('Could not delete the week. Please check it and try again.');
       }
     }
   }, [currentDataset.id]);

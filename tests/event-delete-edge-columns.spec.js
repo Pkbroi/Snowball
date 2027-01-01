@@ -50,8 +50,8 @@ async function openEvent(page, evId) {
 async function deleteColumn(page, cellTestId) {
   await page.getByTestId(cellTestId).click({ button: 'right' });
   await expect(page.getByTestId('ev-ctx-del-col')).toBeEnabled();
-  page.once('dialog', (d) => d.accept());
   await page.getByTestId('ev-ctx-del-col').click();
+  await page.getByTestId('app-dialog-confirm').click();
 }
 
 const rowRoles = (page, row) => page.evaluate((r) => [...document.querySelectorAll(`[data-testid^="event-cell-${r}-"]`)]
