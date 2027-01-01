@@ -375,7 +375,8 @@ test.describe('Round 8 detail/event', () => {
 
     await page.evaluate(() => window.__releasePicker());
     await expect.poll(() => dialogs.length, { timeout: 10000 }).toBe(1);
-    expect(dialogs[0]).toMatch(/Could not download the chart/);
+    // Staged message: the PNG was created, the write failed.
+    expect(dialogs[0]).toMatch(/Could not download the chart: the PNG was created but could not be written to the file you picked/);
     expect(await page.evaluate(() => window.__abortCalls)).toBe(1);
     await expect(page.getByTestId('chart-lightbox')).toBeVisible();
     await expect.poll(() => page.getByTestId('chart-download-btn').isDisabled()).toBe(false);

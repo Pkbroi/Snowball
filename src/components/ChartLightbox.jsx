@@ -1,7 +1,8 @@
 import { memo, useRef, useState, useCallback, useEffect, useMemo } from 'react';
 import { AnnArrow, AnnPencil, AnnTrendline, PencilStroke, pencilPointsString } from './annIcons.jsx';
 import { pencilTopPoint, RESIZE_DIRS, RESIZE_HANDLE_POS, ANN_ARROW_STYLE, moveMark, markLabel } from './annMarks.js';
-import { exportChartPng, sanitizeAnnotations, MAX_COMMENT_TEXT, MAX_PENCIL_POINTS, drainTruncationWarnings } from '../data/exportChart.js';
+import { sanitizeAnnotations, MAX_COMMENT_TEXT, MAX_PENCIL_POINTS, drainTruncationWarnings } from '../data/exportChart.js';
+import { runChartDownload, createChartPngBlob, downloadErrorMessage } from '../data/chartDownload.js';
 import { useDialogTrap } from './useDialogTrap.js';
 import { trackDownload, sanitizeDownloadName } from '../data/downloadFeedback.js';
 import { anchoredPan, oneToOneZoom } from './lightboxZoom.js';
@@ -738,9 +739,16 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
   // The save location is asked EVERY time: the native Save As dialog
   // (showSaveFilePicker) opens with the PNG name already filled in, so
   // the user picks the folder and filename. If the dialog API is not
-  // available, it falls back to a plain download into the Downloads
-  // folder, the way the backup export already does. Cancelling the
-  // dialog (AbortError) just leaves the lightbox as it was.
+  // available — or it REFUSES with a non-AbortError, as it can in the
+  // packaged Electron app (file://, deny-all permission handlers) —
+  // the download falls back to a plain anchor download, which in
+  // Electron reaches main's will-download handler and still asks
+  // Save As, the way the backup export already does. (The old code
+  // threw a picker refusal into one generic alert with no fallback:
+  // the reported "Could not download the chart" on a chart that
+  // displayed fine.) Cancelling the dialog (AbortError) just leaves
+  // the lightbox as it was. Orchestration + staged error messages
+  // live in src/data/chartDownload.js.
   // MED 23: one download at a time. A double-click used to run two
   // exports and open two Save As dialogs racing for the same file.
   const downloadingRef = useRef(false);
@@ -750,78 +758,48 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
     downloadingRef.current = true;
     setDownloading(true);
     const suggestedName = sanitizeDownloadName(downloadSuggestedName);
-    // MED 23: open the Save As picker FIRST, synchronously inside the
-    // click gesture. The old order exported first (decode + native-size
-    // PNG encode can take seconds), by which time the user-activation
-    // window had expired and the picker could be refused. The export
-    // runs while the dialog is open; cancelling discards it. No
-    // writable is created until the blob exists, so a failed export
-    // never truncates the file the user picked.
-    let pickerPromise = null;
-    if (window.showSaveFilePicker) {
-      try {
-        pickerPromise = window.showSaveFilePicker({
-          suggestedName,
-          types: [{ description: 'PNG image', accept: { 'image/png': ['.png'] } }],
-        });
-      } catch (e) {
-        pickerPromise = Promise.reject(e);
-      }
-      // Handled below via allSettled; this only silences the
-      // unhandled-rejection warning if the export throws first.
-      pickerPromise.catch(() => {});
-    }
-    const exportPromise = (async () => {
-      const url = await getOriginalUrl();
-      if (!url) throw new Error('Original chart unavailable');
-      const img = new Image();
-      img.src = url;
-      await img.decode();
-      // Fit width, not the zoomed width: mark sizes in the export must
-      // not depend on the zoom level at download time.
-      return exportChartPng(img, annotations, picRectRef.current.width / lbZoomRef.current);
-    })();
-    exportPromise.catch(() => {});
+    // Fit width, not the zoomed width: mark sizes in the export must
+    // not depend on the zoom level at download time. Captured now,
+    // while the lightbox is certainly open.
+    const displayedWidth = picRectRef.current.width / lbZoomRef.current;
     try {
-      const [pickerResult, exportResult] = await Promise.allSettled([
-        pickerPromise ?? Promise.resolve(null),
-        exportPromise,
-      ]);
-      // Cancelling the Save As dialog (AbortError) just leaves the
-      // lightbox as it was — even if the export also failed.
-      if (pickerResult.status === 'rejected' && pickerResult.reason?.name === 'AbortError') return;
-      if (pickerResult.status === 'rejected') throw pickerResult.reason;
-      if (exportResult.status === 'rejected') throw exportResult.reason;
-      const blob = exportResult.value;
-      const handle = pickerResult.value;
-      if (handle) {
-        const writable = await handle.createWritable();
-        try {
-          await writable.write(blob);
-          await writable.close();
-        } catch (e) {
-          // MED 23: abort the writable on any write/close failure so
-          // the existing file is left untouched instead of truncated
-          // to the partial write.
-          try { await writable.abort(); } catch { /* already closed/aborted */ }
-          throw e;
-        }
-      } else {
-        const blobUrl = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = blobUrl;
-        a.download = suggestedName;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        trackDownload(blobUrl, suggestedName); // round 16: revoke on download-done (60s fallback)
-      }
+      // runChartDownload opens the picker synchronously (this call
+      // is evaluated before the await suspends, inside the click
+      // gesture) and exports while the dialog is open.
+      await runChartDownload({
+        suggestedName,
+        // The platform method needs its window receiver.
+        showSaveFilePicker: window.showSaveFilePicker
+          ? window.showSaveFilePicker.bind(window)
+          : undefined,
+        onPickerRefused: (e) => console.warn(
+          'Save As picker refused; falling back to a plain download:', e),
+        exportBlob: () => createChartPngBlob({
+          getOriginalUrl, annotations, displayedWidth,
+        }),
+        anchorDownload: (blob, name) => {
+          const blobUrl = URL.createObjectURL(blob);
+          try {
+            const a = document.createElement('a');
+            a.href = blobUrl;
+            a.download = name;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+          } catch (e) {
+            URL.revokeObjectURL(blobUrl);
+            throw e;
+          }
+          trackDownload(blobUrl, name); // round 16: revoke on download-done (60s fallback)
+        },
+      });
     } catch (e) {
-      // Any failure (picker refused, original could not be decoded,
-      // export failed, write failed) is said out loud, not swallowed.
+      // Any failure is said out loud with its stage (original
+      // unavailable / decode / too large / encode / write), not
+      // swallowed behind one generic message.
       if (e?.name === 'AbortError') return;
       console.warn('Chart download failed:', e);
-      alert('Could not download the chart. Please try again.');
+      alert(downloadErrorMessage(e));
     } finally {
       downloadingRef.current = false;
       setDownloading(false);

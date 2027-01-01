@@ -251,6 +251,115 @@ export async function validateDecodableImage(input) {
   }
 }
 
+/* ── Staged download errors ────────────────────────────────────
+   A failed chart download used to surface one generic alert
+   ("Could not download the chart. Please try again.") whatever
+   broke — picker refusal, missing original, decode, oversize,
+   write — so neither the user nor a bug report could name the
+   step. Failures now carry `stage` + `userMessage`; the
+   lightbox alerts the message (see chartDownload.js). */
+export function chartDownloadError(stage, userMessage, cause) {
+  const err = new Error(userMessage);
+  err.stage = stage;
+  err.userMessage = userMessage;
+  if (cause !== undefined) err.cause = cause;
+  return err;
+}
+
+const decodeError = (cause) => chartDownloadError(
+  'decode',
+  'Could not download the chart: the stored original could not be decoded, so no PNG was created. The chart in your journal is unchanged.',
+  cause,
+);
+
+const tooLargeError = (width, height) => chartDownloadError(
+  'too-large',
+  `Could not download the chart: this chart is ${width}x${height}, over the ${MAX_IMAGE_DIMENSION}px / ${MAX_IMAGE_PIXELS / 1_000_000}MP limit, so it cannot be rendered to a PNG here. The stored original is unchanged.`,
+);
+
+/** Load the stored original for PNG export, display-proven.
+ *
+ *  The old path was `img.src = url; await img.decode()` and any
+ *  decode() rejection failed the download — stricter than the
+ *  display itself. A legacy chart with a damaged tail / bad CRC
+ *  / missing IEND-EOI can paint fine in the lightbox (the <img>
+ *  decoder tolerates it, the same tolerance backup export
+ *  records as manifest.displayable) yet fail a strict decode.
+ *  Here onload with a natural size is proof the chart displays;
+ *  decode() is still awaited when it succeeds (pixels ready for
+ *  the canvas), but its rejection no longer overrides that
+ *  proof. Only a load error, a zero natural size, or a timeout
+ *  with nothing loaded is a decode failure.
+ *
+ *  The dimension cap is checked at onload, BEFORE decode()
+ *  expands an oversize chart's pixels (exportChartPng re-checks
+ *  before allocating the canvas). */
+export function loadChartImage(url, { createImage, timeoutMs = 60000 } = {}) {
+  if (!url) {
+    return Promise.reject(chartDownloadError(
+      'original',
+      'Could not download the chart: the original chart could not be found in storage, so no PNG was created. The chart in your journal is unchanged.',
+    ));
+  }
+  return new Promise((resolve, reject) => {
+    const img = createImage ? createImage() : new Image();
+    let settled = false;
+    const done = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
+    const loadedSize = () => img.naturalWidth > 0 && img.naturalHeight > 0;
+    // True when the size may proceed; rejects too-large otherwise.
+    const sizeAllowed = () => {
+      if (isImageSizeAllowed(img.naturalWidth, img.naturalHeight)) return true;
+      done(reject, tooLargeError(img.naturalWidth, img.naturalHeight));
+      return false;
+    };
+    const timer = setTimeout(() => {
+      // A slow strict decode of a chart that already loaded (a
+      // large chart) is display-proven; only nothing-loaded is
+      // a failure.
+      if (img.complete && loadedSize()) {
+        if (sizeAllowed()) done(resolve, img);
+      } else {
+        done(reject, decodeError(new Error('timed out loading the original chart')));
+      }
+    }, timeoutMs);
+    img.onload = () => {
+      if (!loadedSize()) { done(reject, decodeError()); return; }
+      if (!sizeAllowed()) return;
+      if (typeof img.decode !== 'function') { done(resolve, img); return; }
+      let decoding;
+      try {
+        decoding = img.decode();
+      } catch {
+        done(resolve, img); // display-proven; strict decode refused
+        return;
+      }
+      Promise.resolve(decoding).then(
+        () => { if (sizeAllowed()) done(resolve, img); },
+        (e) => {
+          // Display-proven fallback: the chart loaded with a
+          // natural size, so it paints — export what displays.
+          if (loadedSize()) {
+            if (sizeAllowed()) done(resolve, img);
+          } else {
+            done(reject, decodeError(e));
+          }
+        },
+      );
+    };
+    img.onerror = (e) => done(reject, decodeError(e instanceof Error ? e : undefined));
+    try {
+      img.src = url;
+    } catch (e) {
+      done(reject, decodeError(e));
+    }
+  });
+}
+
 function drawLine(ctx, ann, W, H, scale) {
   const y = (ann.y / 100) * H;
   const thickness = 2 * scale;
@@ -454,28 +563,48 @@ export function drawAnnotation(ctx, rawAnn, W, H, scale) {
 // the scale that maps overlay px to native px.
 export function exportChartPng(img, annotations, displayedWidth) {
   if (!img?.naturalWidth || !img?.naturalHeight) {
-    return Promise.reject(new Error('PNG export failed: image not decoded'));
+    return Promise.reject(decodeError(new Error('PNG export failed: image not decoded')));
   }
   // Round 18 A-H1: same cap as upload/import — a stored oversize
   // chart (preserved in backups, never rejected there) must not
   // allocate a native-size canvas that OOMs the renderer. The
   // original bytes stay untouched in storage/backup.
   if (!isImageSizeAllowed(img.naturalWidth, img.naturalHeight)) {
-    return Promise.reject(new Error(`PNG export failed: this chart is ${img.naturalWidth}x${img.naturalHeight}, over the ${MAX_IMAGE_DIMENSION}px / ${MAX_IMAGE_PIXELS / 1_000_000}MP limit, so it cannot be rendered to a PNG here. The stored original is unchanged.`));
+    return Promise.reject(tooLargeError(img.naturalWidth, img.naturalHeight));
   }
+  const encodeError = (cause) => chartDownloadError(
+    'encode',
+    'Could not download the chart: the PNG could not be created from the chart (it may be too large for the available memory). The stored original is unchanged — please try again.',
+    cause,
+  );
   const canvas = document.createElement('canvas');
   canvas.width = img.naturalWidth;
   canvas.height = img.naturalHeight;
   const ctx = canvas.getContext('2d');
-  ctx.drawImage(img, 0, 0);
+  if (!ctx) return Promise.reject(encodeError(new Error('no 2d canvas context')));
+  try {
+    ctx.drawImage(img, 0, 0);
+  } catch (e) {
+    // The image loaded but its pixels cannot be drawn: that is
+    // the decode stage failing, not the PNG encode.
+    return Promise.reject(decodeError(e));
+  }
   const scale = Number.isFinite(displayedWidth) && displayedWidth > 0
     ? img.naturalWidth / displayedWidth
     : 1;
-  for (const ann of sanitizeAnnotations(annotations)) drawAnnotation(ctx, ann, canvas.width, canvas.height, scale);
+  try {
+    for (const ann of sanitizeAnnotations(annotations)) drawAnnotation(ctx, ann, canvas.width, canvas.height, scale);
+  } catch (e) {
+    return Promise.reject(encodeError(e));
+  }
   return new Promise((resolve, reject) => {
-    canvas.toBlob(
-      (blob) => (blob ? resolve(blob) : reject(new Error('PNG export failed'))),
-      'image/png',
-    );
+    try {
+      canvas.toBlob(
+        (blob) => (blob ? resolve(blob) : reject(encodeError(new Error('canvas.toBlob returned null')))),
+        'image/png',
+      );
+    } catch (e) {
+      reject(encodeError(e));
+    }
   });
 }

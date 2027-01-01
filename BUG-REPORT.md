@@ -3826,3 +3826,92 @@ electron-packaging batch 13/13; dist-smoke 1/1; round-16 spec
 verify-dist OK (25 assets, WeeklyJournal modulepreload in
 dist/index.html), lint 0 errors / 23 warnings = baseline.
 Not pushed, no exe (parent ships).
+
+## Fullscreen chart download failure (2027-01-01, head aab6debe)
+
+User report (screenshot): Electron fullscreen, chart displays
+fine, no marks, wide chart — download alerts "Could not
+download the chart. Please try again."
+
+Root cause (code + reproduction):
+- `ChartLightbox.downloadChart` opened `window.showSaveFilePicker`
+  first and THREW any non-AbortError rejection into the generic
+  alert — no fallback. In the packaged app (file:// origin,
+  deny-all permission handlers in main.cjs) the File System
+  Access picker can exist yet refuse (SecurityError /
+  NotAllowedError), while an anchor blob download works: main's
+  will-download handler shows Save As for it (downloadDecision
+  allows blob: .png), the path the backup export already uses.
+  Reproduced pre-fix in Playwright on BOTH fullscreen paths
+  (journal detail and event detail): picker stubbed to refuse
+  with SecurityError → generic alert, no download event.
+- Second strictness gap on the same path: the export loaded the
+  original with `img.src = url; await img.decode()`, so a
+  displayable legacy chart (damaged tail / bad CRC / missing
+  IEND-EOI — the shapes backup export records as
+  manifest.displayable) could fail download while painting
+  fine. (Probe in this Chromium: <img> decode() tolerated the
+  no-IEND / bad-CRC / no-EOI variants; the fallback is still
+  the correct display-proven rule and is unit-pinned with a
+  rejecting decode().)
+- Every failure (picker, original, decode, oversize, encode,
+  write) collapsed into the one generic alert, hiding the stage.
+
+Fix:
+- New `src/data/chartDownload.js`: `runChartDownload` opens the
+  picker synchronously in the click gesture (MED 23 order kept),
+  exports while the dialog is open, and on a non-Abort picker
+  refusal (async or synchronous throw) — or a createWritable
+  permission refusal before anything was written — falls back
+  to the anchor download, so Electron still asks Save As every
+  time with the suggested name. AbortError (user cancel) stays
+  silent, even if the export also failed. Write/close failure
+  aborts the writable (picked file untouched) and does NOT
+  fall back. One-at-a-time guard unchanged in the lightbox.
+- `loadChartImage` (exportChart.js): onload with a natural size
+  is display proof; decode() is awaited when it succeeds but
+  its rejection/throw no longer overrides that proof. Load
+  error / zero size / nothing-loaded timeout = decode stage.
+  The dimension cap is checked at onload, before decode()
+  expands an oversize chart; exportChartPng re-checks before
+  allocating the native canvas.
+- Staged error messages naming the step: original unavailable
+  (read failure vs not found), decode, too large (with WxH and
+  the limit), PNG encode (toBlob null / no context / mark
+  draw), write (picked file vs save could not start). Native-
+  resolution lossless PNG with marks baked in unchanged.
+- ChartLightbox now only wires the picker (bound to window),
+  the anchor download (trackDownload revoke-on-done kept,
+  revoke on click failure), and the staged alert.
+
+Tests:
+- `src/data/chartDownload.test.js` (+26): display-proven decode
+  (reject/throw/hang-after-load resolve; load error, zero size,
+  oversize-before-decode, timeout-nothing-loaded reject with
+  stages), exportChartPng staged errors + native canvas dims +
+  line-mark draw calls + PNG bytes, createChartPngBlob original
+  stages + legacy-with-marks PNG, runChartDownload picker-first
+  order/opts, picker write bytes, SecurityError + synchronous
+  NotAllowedError fallback to anchor with exact blob/name, no-
+  API anchor, cancel silent (incl. export also failed), export
+  stage preserved over picker refusal, write failure aborts
+  writable + write stage, createWritable refusal fallback,
+  anchor failure write stage.
+- `tests/chart-download.spec.js` (+8, 11 total): journal picker
+  refused with every mark (anchor bytes, 2560x1440, pixel
+  checks, no dialog), synchronous picker throw no marks,
+  legacy PNG missing IEND then bad IDAT CRC with line mark
+  (stored bytes swapped in IndexedDB, reload, reopen), JPEG
+  then legacy JPEG missing EOI with mark (1920x1080), WebP no
+  marks (1600x900), large wide 6000x2000 no marks, event detail
+  fullscreen picker refused with line mark (suggested name
+  "Snowball Budget Day.png"), event legacy PNG missing IEND no
+  marks. Existing picker-success / cancel / no-API tests kept.
+- `tests/stability-round-8-detail.spec.js` MED23 now expects
+  the staged write message (abort + double-run assertions kept).
+
+Verification: vitest 494/494 (45 files; 468 baseline + 26 new).
+Playwright chart-download 11/11.
+Targeted MED23 1/1, export-displayable 1/1. Build +
+verify-dist OK (25 assets), lint 0 errors / 23 warnings =
+baseline. Not pushed, no exe (parent ships).

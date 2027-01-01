@@ -12,10 +12,10 @@ import { makeChartPng } from './helpers/chart-png.js';
 // a black line, a green arrow, white comment text and a pencil stroke
 // are all distinguishable from the background by pixel colour.
 
-async function openLightboxWithChart(page, testInfo) {
-  const fixture = path.join(testInfo.outputDir, 'chart-2560x1440.png');
+async function openLightboxWithChart(page, testInfo, { width = 2560, height = 1440 } = {}) {
+  const fixture = path.join(testInfo.outputDir, `chart-${width}x${height}.png`);
   fs.mkdirSync(testInfo.outputDir, { recursive: true });
-  fs.writeFileSync(fixture, makeChartPng(2560, 1440));
+  fs.writeFileSync(fixture, makeChartPng(width, height));
   await page.goto('/');
   await page.getByTestId('add-week-btn').click();
   const firstDayCell = page.locator('[data-testid^="day-cell-"]').first();
@@ -111,6 +111,190 @@ async function samplePng(page, filePath) {
   }, b64);
 }
 
+// ── Picker-refused / legacy / event helpers ──────────────────────
+// In the packaged Electron app (file://, deny-all permission
+// handlers) showSaveFilePicker can exist yet refuse with a
+// non-AbortError (SecurityError / NotAllowedError). The anchor
+// download is then the path that reaches Electron's will-download
+// Save As dialog — the same path the backup export uses.
+async function refusePicker(page, { sync = false, name = 'SecurityError' } = {}) {
+  await page.addInitScript(({ sync: s, name: n }) => {
+    window.__pickerCalls = 0;
+    window.showSaveFilePicker = s
+      ? () => { window.__pickerCalls++; throw new DOMException('Refused.', n); }
+      : async () => { window.__pickerCalls++; throw new DOMException('Refused.', n); };
+  }, { sync, name });
+}
+
+function collectDialogs(page) {
+  const dialogs = [];
+  page.on('dialog', async (d) => { dialogs.push(d.message()); await d.accept(); });
+  return dialogs;
+}
+
+async function downloadViaAnchor(page, testInfo, filename) {
+  const downloadPromise = page.waitForEvent('download', { timeout: 20000 });
+  await page.getByTestId('chart-download-btn').click();
+  const download = await downloadPromise;
+  const outPath = path.join(testInfo.outputDir, filename);
+  await download.saveAs(outPath);
+  return { download, outPath, buf: fs.readFileSync(outPath) };
+}
+
+async function placeLineMark(page) {
+  const overlay = page.getByTestId('ann-overlay');
+  const box = await overlay.boundingBox();
+  await page.getByTestId('ann-tool-line').click();
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height * 0.7);
+  await expect(page.locator('[data-testid="ann-mark"][data-ann-type="line"]')).toHaveCount(1);
+}
+
+// Generic pixel probe for non-2560 fixtures: native dims, the
+// darkest pixel in the centre column around the 70% line mark,
+// and a centre pixel (dark background or blue grid, never white).
+async function sampleGeneric(page, filePath) {
+  const b64 = fs.readFileSync(filePath).toString('base64');
+  return await page.evaluate(async (b64) => {
+    const img = new Image();
+    img.src = `data:image/png;base64,${b64}`;
+    await img.decode();
+    const canvas = document.createElement('canvas');
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, 0, 0);
+    const cx = Math.floor(img.naturalWidth / 2);
+    const y0 = Math.floor(img.naturalHeight * 0.68);
+    const col = ctx.getImageData(cx, y0, 1, Math.floor(img.naturalHeight * 0.04)).data;
+    let darkest = 255 * 3;
+    for (let i = 0; i < col.length; i += 4) darkest = Math.min(darkest, col[i] + col[i + 1] + col[i + 2]);
+    const centre = ctx.getImageData(cx, Math.floor(img.naturalHeight / 2), 1, 1).data;
+    return {
+      width: img.naturalWidth, height: img.naturalHeight, lineDarkest: darkest,
+      centre: [centre[0], centre[1], centre[2]],
+    };
+  }, b64);
+}
+
+// Replace the stored original's bytes in IndexedDB with a
+// displayable-but-damaged legacy variant (the upload path's strict
+// validation would refuse these, so they can only arrive via old
+// storage / backup restore — exactly the user's legacy charts).
+// scope: 'journal' (sb_ds_…__img_…) or 'event' (sb_ev_…__img_…).
+async function damageStoredOriginal(page, scope, kind) {
+  return await page.evaluate(async ({ scope, kind }) => {
+    const db = await new Promise((res, rej) => {
+      const r = indexedDB.open('keyval-store');
+      r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+    });
+    const tx = (mode) => db.transaction('keyval', mode).objectStore('keyval');
+    const keys = await new Promise((res, rej) => {
+      const r = tx('readonly').getAllKeys();
+      r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+    });
+    const key = keys.find((k) => typeof k === 'string' && k.includes('__img_')
+      && (scope === 'event' ? k.startsWith('sb_ev_') : k.startsWith('sb_ds_')));
+    if (!key) throw new Error(`no stored original for ${scope}: ${keys.join(',')}`);
+    const value = await new Promise((res, rej) => {
+      const r = tx('readonly').get(key);
+      r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+    });
+    let bytes; let type;
+    if (value instanceof Blob) { bytes = new Uint8Array(await value.arrayBuffer()); type = value.type; }
+    else if (typeof value === 'string' && value.startsWith('data:')) {
+      type = value.slice(5, value.indexOf(';'));
+      bytes = Uint8Array.from(atob(value.split(',')[1]), (c) => c.charCodeAt(0));
+    } else throw new Error(`unexpected stored shape ${typeof value}`);
+    const before = bytes.length;
+    if (kind === 'png-no-iend') bytes = bytes.slice(0, bytes.length - 12);
+    else if (kind === 'png-bad-crc') {
+      bytes = bytes.slice();
+      const at = bytes.findIndex((b, i) => b === 0x49 && bytes[i + 1] === 0x44 && bytes[i + 2] === 0x41 && bytes[i + 3] === 0x54);
+      const len = (bytes[at - 4] << 24) | (bytes[at - 3] << 16) | (bytes[at - 2] << 8) | bytes[at - 1];
+      bytes[at + 4 + len] ^= 0xff;
+    } else if (kind === 'jpg-no-eoi') bytes = bytes.slice(0, bytes.length - 2);
+    else throw new Error(`unknown damage ${kind}`);
+    await new Promise((res, rej) => {
+      const r = tx('readwrite').put(new Blob([bytes], { type }), key);
+      r.onsuccess = () => res(); r.onerror = () => rej(r.error);
+    });
+    return { key, before, after: bytes.length, type };
+  }, { scope, kind });
+}
+
+async function reopenJournalLightbox(page) {
+  await page.reload();
+  await expect(page.getByTestId('chart-image-container')).toBeVisible({ timeout: 30000 });
+  await page.getByTestId('chart-image-container').dblclick();
+  await expect(page.getByTestId('chart-lightbox')).toBeVisible();
+  await expect(page.getByTestId('ann-overlay')).toBeVisible({ timeout: 15000 });
+}
+
+// Upload a canvas-made JPEG/WebP chart (dark bg + blue grid, like
+// the PNG fixture) and open it fullscreen.
+async function openLightboxWithCanvasImage(page, type, width, height) {
+  await page.goto('/');
+  const b64 = await page.evaluate(({ type, width, height }) => {
+    const c = document.createElement('canvas');
+    c.width = width; c.height = height;
+    const x = c.getContext('2d');
+    x.fillStyle = 'rgb(10,10,10)'; x.fillRect(0, 0, width, height);
+    x.fillStyle = 'rgb(74,143,255)';
+    for (let i = 0; i < width; i += 40) x.fillRect(i, 0, 1, height);
+    for (let i = 0; i < height; i += 40) x.fillRect(0, i, width, 1);
+    return c.toDataURL(type, 0.92).split(',')[1];
+  }, { type, width, height });
+  const ext = type === 'image/jpeg' ? 'jpg' : 'webp';
+  await page.getByTestId('add-week-btn').click();
+  const firstDayCell = page.locator('[data-testid^="day-cell-"]').first();
+  await expect(firstDayCell).toBeVisible();
+  await firstDayCell.dblclick();
+  await expect(page).toHaveURL(/\/trade\/.*/);
+  await page.locator('input[type="file"]').first().setInputFiles({
+    name: `chart.${ext}`, mimeType: type, buffer: Buffer.from(b64, 'base64'),
+  });
+  await expect(page.getByTestId('chart-image-container')).toBeVisible({ timeout: 15000 });
+  await page.getByTestId('chart-image-container').dblclick();
+  await expect(page.getByTestId('chart-lightbox')).toBeVisible();
+  await expect(page.getByTestId('ann-overlay')).toBeVisible({ timeout: 15000 });
+}
+
+// Seed an event with one chart cell, open its detail page, then
+// the fullscreen lightbox inside it (the event download path).
+async function openEventLightbox(page, pngBuffer, { damage = null } = {}) {
+  await page.goto('/');
+  await page.getByTestId('add-week-btn').click();
+  await expect(page.locator('[data-testid^="week-row-"]').first()).toBeVisible({ timeout: 30000 });
+  await page.waitForTimeout(500);
+  const evId = await page.evaluate(async (pngB64) => {
+    const s = await import('/src/data/storage.js');
+    const ev = await s.createEvent('Budget Day', 'Nifty 50');
+    const bytes = Uint8Array.from(atob(pngB64), (c) => c.charCodeAt(0));
+    await s.setEventCellImage(ev.id, 'r1', 'c2', new File([bytes], 'chart.png', { type: 'image/png' }));
+    const g = await s.getEventGrid(ev.id);
+    g.rows[0].cells.c2 = { t: 'image' };
+    await s.saveEventGrid(ev.id, g);
+    // The added week's doc save is debounced; flush it so the
+    // reload below cannot land on an empty journal under load.
+    await s.flushAllWeekDocs();
+    return ev.id;
+  }, pngBuffer.toString('base64'));
+  if (damage) await damageStoredOriginal(page, 'event', damage);
+  await page.reload();
+  // The seeded event is what matters here, not the week row
+  // (its save can still be in flight under load).
+  await expect(page.getByTestId('dataset-menu-btn')).toBeVisible({ timeout: 30000 });
+  await page.getByTestId('dataset-menu-btn').click();
+  await page.getByTestId(`menu-event-${evId}`).click();
+  await expect(page.getByTestId('event-grid')).toBeVisible();
+  await page.getByTestId('event-cell-r1-c2').dblclick();
+  await expect(page.getByTestId('event-detail')).toBeVisible();
+  await page.getByTestId('event-detail-chart').dblclick();
+  await expect(page.getByTestId('chart-lightbox')).toBeVisible({ timeout: 15000 });
+  await expect(page.getByTestId('ann-overlay')).toBeVisible({ timeout: 15000 });
+  return evId;
+}
+
 test.describe('Chart download (full-quality PNG with markers)', () => {
   // NOTE on the Save As dialog: in a real browser and in the Electron
   // app the native dialog appears. Headless Chromium cannot show it —
@@ -196,6 +380,148 @@ test.describe('Chart download (full-quality PNG with markers)', () => {
     const s = await samplePng(page, outPath);
     expect(s.lineDarkest).toBeLessThanOrEqual(6);
     expect(s.arrowGreen).toBeGreaterThan(50);
+  });
+
+  // The reported bug: Electron fullscreen, chart displays fine, no
+  // marks, download alerts "Could not download the chart". The
+  // picker exists but refuses (non-AbortError) and there was NO
+  // fallback. It must fall back to the anchor download, which in
+  // Electron reaches will-download and still asks Save As.
+  test('picker refused (SecurityError) falls back to anchor download with every mark', async ({ page }, testInfo) => {
+    test.setTimeout(180000);
+    await refusePicker(page);
+    const dialogs = collectDialogs(page);
+    await openLightboxWithChart(page, testInfo);
+    await placeAllMarks(page);
+    const { download, outPath, buf } = await downloadViaAnchor(page, testInfo, 'picker-refused.png');
+    expect(download.suggestedFilename()).toMatch(/^Snowball .*\.png$/);
+    expect(buf.length).toBeGreaterThan(10000);
+    expect(pngDimensions(buf)).toEqual({ width: 2560, height: 1440 });
+    const s = await samplePng(page, outPath);
+    expect(s.lineDarkest).toBeLessThanOrEqual(6);
+    expect(s.trendlineBlue).toBeGreaterThan(50);
+    expect(s.arrowGreen).toBeGreaterThan(50);
+    expect(s.commentWhite).toBeGreaterThan(20);
+    expect(s.pencilWhite).toBeGreaterThan(100);
+    expect(dialogs).toEqual([]);
+    expect(await page.evaluate(() => window.__pickerCalls)).toBe(1);
+  });
+
+  test('picker throwing synchronously (NotAllowedError), no marks, still downloads', async ({ page }, testInfo) => {
+    test.setTimeout(180000);
+    await refusePicker(page, { sync: true, name: 'NotAllowedError' });
+    const dialogs = collectDialogs(page);
+    await openLightboxWithChart(page, testInfo);
+    const { download, outPath, buf } = await downloadViaAnchor(page, testInfo, 'picker-sync-refused.png');
+    expect(download.suggestedFilename()).toMatch(/^Snowball .*\.png$/);
+    expect(pngDimensions(buf)).toEqual({ width: 2560, height: 1440 });
+    const s = await sampleGeneric(page, outPath);
+    expect(s.width).toBe(2560);
+    expect(s.height).toBe(1440);
+    // No marks: nothing black-with-white-edge at the 70% line spot.
+    expect(s.lineDarkest).toBeGreaterThan(20);
+    expect(dialogs).toEqual([]);
+  });
+
+  test('legacy displayable PNG (missing IEND, then bad IDAT CRC) downloads with its line mark', async ({ page }, testInfo) => {
+    test.setTimeout(180000);
+    await refusePicker(page);
+    const dialogs = collectDialogs(page);
+    await openLightboxWithChart(page, testInfo);
+    await placeLineMark(page);
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('chart-lightbox')).toBeHidden();
+
+    for (const kind of ['png-no-iend', 'png-bad-crc']) {
+      const swapped = await damageStoredOriginal(page, 'journal', kind);
+      expect(swapped.type).toBe('image/png');
+      await reopenJournalLightbox(page);
+      await expect(page.locator('[data-testid="ann-mark"][data-ann-type="line"]')).toHaveCount(1);
+      const { outPath, buf } = await downloadViaAnchor(page, testInfo, `legacy-${kind}.png`);
+      expect(pngDimensions(buf)).toEqual({ width: 2560, height: 1440 });
+      const s = await sampleGeneric(page, outPath);
+      expect(s.lineDarkest).toBeLessThanOrEqual(6); // line baked in
+      await page.keyboard.press('Escape');
+      await expect(page.getByTestId('chart-lightbox')).toBeHidden();
+    }
+    expect(dialogs).toEqual([]);
+  });
+
+  test('JPEG chart, then legacy JPEG missing EOI, downloads at native size with mark', async ({ page }, testInfo) => {
+    test.setTimeout(180000);
+    await refusePicker(page);
+    const dialogs = collectDialogs(page);
+    await openLightboxWithCanvasImage(page, 'image/jpeg', 1920, 1080);
+    await placeLineMark(page);
+    const first = await downloadViaAnchor(page, testInfo, 'jpeg-chart.png');
+    expect(pngDimensions(first.buf)).toEqual({ width: 1920, height: 1080 });
+    expect((await sampleGeneric(page, first.outPath)).lineDarkest).toBeLessThanOrEqual(30);
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('chart-lightbox')).toBeHidden();
+
+    const swapped = await damageStoredOriginal(page, 'journal', 'jpg-no-eoi');
+    expect(swapped.type).toBe('image/jpeg');
+    expect(swapped.after).toBe(swapped.before - 2);
+    await reopenJournalLightbox(page);
+    const second = await downloadViaAnchor(page, testInfo, 'legacy-jpeg-chart.png');
+    expect(pngDimensions(second.buf)).toEqual({ width: 1920, height: 1080 });
+    expect((await sampleGeneric(page, second.outPath)).lineDarkest).toBeLessThanOrEqual(30);
+    expect(dialogs).toEqual([]);
+  });
+
+  test('WebP chart with no marks downloads as native-size PNG when picker refused', async ({ page }, testInfo) => {
+    test.setTimeout(180000);
+    await refusePicker(page);
+    const dialogs = collectDialogs(page);
+    await openLightboxWithCanvasImage(page, 'image/webp', 1600, 900);
+    const { outPath, buf } = await downloadViaAnchor(page, testInfo, 'webp-chart.png');
+    expect(pngDimensions(buf)).toEqual({ width: 1600, height: 900 });
+    const s = await sampleGeneric(page, outPath);
+    expect(s.width).toBe(1600);
+    expect(s.height).toBe(900);
+    expect(dialogs).toEqual([]);
+  });
+
+  test('large wide chart (6000x2000), no marks, picker refused: native-size PNG', async ({ page }, testInfo) => {
+    test.setTimeout(180000);
+    await refusePicker(page);
+    const dialogs = collectDialogs(page);
+    await openLightboxWithChart(page, testInfo, { width: 6000, height: 2000 });
+    const { download, outPath, buf } = await downloadViaAnchor(page, testInfo, 'large-wide.png');
+    expect(download.suggestedFilename()).toMatch(/^Snowball .*\.png$/);
+    expect(buf.length).toBeGreaterThan(10000);
+    expect(pngDimensions(buf)).toEqual({ width: 6000, height: 2000 });
+    const s = await sampleGeneric(page, outPath);
+    expect(s.width).toBe(6000);
+    expect(s.height).toBe(2000);
+    expect(dialogs).toEqual([]);
+  });
+
+  test('event detail fullscreen: picker refused falls back, line mark baked in', async ({ page }, testInfo) => {
+    test.setTimeout(180000);
+    await refusePicker(page);
+    const dialogs = collectDialogs(page);
+    await openEventLightbox(page, makeChartPng(1920, 1080));
+    await placeLineMark(page);
+    const { download, outPath, buf } = await downloadViaAnchor(page, testInfo, 'event-picker-refused.png');
+    expect(download.suggestedFilename()).toBe('Snowball Budget Day.png');
+    expect(pngDimensions(buf)).toEqual({ width: 1920, height: 1080 });
+    expect((await sampleGeneric(page, outPath)).lineDarkest).toBeLessThanOrEqual(6);
+    expect(dialogs).toEqual([]);
+  });
+
+  test('event detail fullscreen: legacy PNG missing IEND, no marks, picker refused', async ({ page }, testInfo) => {
+    test.setTimeout(180000);
+    await refusePicker(page);
+    const dialogs = collectDialogs(page);
+    await openEventLightbox(page, makeChartPng(1920, 1080), { damage: 'png-no-iend' });
+    const { download, outPath, buf } = await downloadViaAnchor(page, testInfo, 'event-legacy.png');
+    expect(download.suggestedFilename()).toBe('Snowball Budget Day.png');
+    expect(pngDimensions(buf)).toEqual({ width: 1920, height: 1080 });
+    const s = await sampleGeneric(page, outPath);
+    expect(s.width).toBe(1920);
+    expect(s.lineDarkest).toBeGreaterThan(20); // no marks
+    expect(dialogs).toEqual([]);
   });
 
 });
