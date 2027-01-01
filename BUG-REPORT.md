@@ -3459,3 +3459,49 @@ title reason), reload. Existing event-replica, stability-round-23
 wait for a week row in the 2026 dataset (year rollover).
 Screenshot: event-delete-edge-columns.png (your_files).
 Not pushed, no exe (parent ships).
+
+## Right-click Edit: rename index / event in the dropdown (2027-01-01)
+
+User: "when I right click on a index or a event in the top down
+list, i should get a edit button which allows me to edit the name
+of the index or the event. add that feature"
+
+- Right-clicking (or Shift+F10 / ContextMenu key on) an index or
+  event row in the top dropdown opens a small Edit menu at the
+  cursor; Edit swaps the row for an inline rename field (name
+  pre-selected, Save/Cancel, Enter saves, Escape cancels back to
+  the row, Tab cycles inside the form). Escape on the Edit menu
+  closes only it; an outside press dismisses it, and the dropdown
+  keeps its outside-press close. Left-click selection is unchanged.
+- Storage `renameIndex(old, new)`: every dataset of the index gets
+  the new label and events filed under it follow, but dataset ids
+  are preserved — journal data, current-dataset pointer, groups,
+  search and view state (all id-keyed) and backups are untouched;
+  the events-registry write rolls the datasets write back on
+  failure. Menu/year switching now look datasets up by index+year
+  instead of deriving the id from the name (a renamed index keeps
+  pre-rename ids), and re-adding a renamed index+year returns the
+  existing journal instead of duplicating it.
+- Validation before any write: empty names refused; renaming onto
+  another index (case-insensitive or same storage slug) or another
+  event name (case-insensitive) refused with the reason shown in
+  the editor, which stays open; same name is a no-op. Event
+  settings rename surfaces the same duplicate reason. Existing
+  event delete flow untouched.
+- One fix found by the new spec: disabling the focused Save button
+  while saving dropped focus to <body>, so Escape after a duplicate
+  error closed the whole dropdown; editor controls now stay
+  focusable (handlers guard while saving) and focus returns to the
+  input on error. `useMenuPattern` honours `data-tab-self` forms.
+Verification: vitest 432/432 (41 files; +4 rename index/event),
+build + verify-dist OK (25 assets), lint 0 errors / 23 warnings =
+baseline. New `tests/dropdown-rename-index-event.spec.js` 1/1:
+right-click Edit on index + event, duplicate/empty refused in
+place, Escape closes Edit menu / cancels editor only, Shift+F10,
+rename persistence across reload with week data intact, selection
+both ways after rename, outside-press close, renamed event opens
+and its delete confirmation still works. Existing datasets (5),
+dropdown-outside-close (6), header-menus-visible (1) green.
+Screenshots: dropdown-rename-context-menu.png,
+dropdown-rename-index-editor.png (your_files).
+Not pushed, no exe (parent ships).

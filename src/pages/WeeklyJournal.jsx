@@ -15,7 +15,7 @@ import {
   getWeekLabel, setWeekLabel,
   getExtraWeeks, setExtraWeeks, deleteWeekData,
   exportDatabaseBlob, prepareBackupImport, verifyBackup, importPreparedBackup, formatDatabase, deleteDataset, deleteIndex, getTradeDate,
-  getDatasets, getCurrentDataset, createDataset, switchDataset, datasetIdFor, datasetLabel,
+  getDatasets, getCurrentDataset, createDataset, switchDataset, renameIndex, datasetLabel,
   getGroups, createGroup, deleteGroup, renameGroup, scanGroupMatches, scanGroupCounts, scanIndexStack, flushAllWeekDocs, getStoredThumbFor, retainGroupThumb, releaseGroupThumb,
   getEvents, createEvent, deleteEvent, renameEvent,
   subscribeThumbsForWeek, setThumbPriorityWeeks, cancelThumbLoad, setVisibleThumbWeeks, isVisibleThumbWeek,
@@ -2471,22 +2471,146 @@ const AllYearRow = memo(function AllYearRow({ week, gridCols, matchedDays = null
    picks the mode. EVENTS lists the event grids. Each section ends
    with its own New option, inside the same dropdown — there is no
    sidebar taking margin space. */
-function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDataset, onOpenEvent, onNewIndex, onNewEvent }) {
+function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDataset, onOpenEvent, onNewIndex, onNewEvent, onRenameIndex, onRenameEvent }) {
   const [open, setOpen] = useState(false);
+  // Right-click Edit (2027-01-01): context = { kind:'index'|'event',
+  // key (index name | event id), name, x, y } | null; editing is the
+  // same target while its inline rename field is showing. The context
+  // menu and editor render INSIDE the dropdown portal, so the menu
+  // pattern's outside-press close never fires on their own presses.
+  const [context, setContext] = useState(null);
+  const [editing, setEditing] = useState(null);
+  const [draft, setDraft] = useState('');
+  const [editError, setEditError] = useState('');
+  const [saving, setSaving] = useState(false);
   const anchorRef = useRef(null);
   const btnRef = useRef(null);
   const menuRef = useRef(null);
+  const contextRef = useRef(null);
+  const editInputRef = useRef(null);
   const menuRect = useAnchorRect(open, anchorRef);
+  const closeAll = useCallback(() => {
+    setOpen(false); setContext(null); setEditing(null); setEditError('');
+  }, []);
   // Round 17 portal-menu pattern: Escape/focus-return/arrows/aria
   // (Tab used to escape into the page behind the portal).
   const { closeAndReturn } = useMenuPattern({
-    open, onClose: () => setOpen(false), anchorRef: btnRef, menuRef, initial: 'current',
+    open, onClose: closeAll, anchorRef: btnRef, menuRef, initial: 'current',
   });
   const indices = [...new Set(datasets.map((d) => d.index))];
   const rowCls = (active) => `flex w-full items-center gap-2 px-2 py-1.5 rounded-lg text-[13px] font-bold text-left transition-colors ${active ? 'bg-white/10 text-white' : 'text-white/70 hover:bg-white/5 hover:text-white'}`;
   const activeEvent = events.find((e) => e.id === activeEventId);
   const label = activeEvent ? activeEvent.name : currentDataset.index;
   const pick = (fn) => () => { fn(); closeAndReturn(); };
+  const rowTestId = (kind, key) => (kind === 'index' ? `menu-index-${idxSlug(key)}` : `menu-event-${key}`);
+  const focusRow = (kind, key) => {
+    requestAnimationFrame(() => {
+      menuRef.current?.querySelector(`[data-testid="${rowTestId(kind, key)}"]`)?.focus();
+    });
+  };
+  const openContext = (e, kind, key, name) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setEditing(null); setEditError('');
+    setContext({ kind, key, name, x: e.clientX, y: e.clientY });
+  };
+  // A press anywhere outside the little Edit menu dismisses it (the
+  // dropdown itself follows its own outside-press rule; a press on
+  // another row then still selects that row, a right-press opens
+  // that row's Edit menu instead).
+  useEffect(() => {
+    if (!context) return undefined;
+    const onPointerDown = (e) => {
+      if (!contextRef.current?.contains(e.target)) setContext(null);
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => document.removeEventListener('pointerdown', onPointerDown, true);
+  }, [context]);
+  const startEdit = () => {
+    if (!context) return;
+    setDraft(context.name); setEditError('');
+    setEditing(context); setContext(null);
+  };
+  const cancelEdit = () => {
+    if (!editing || saving) return;
+    const { kind, key } = editing;
+    setEditing(null); setEditError('');
+    focusRow(kind, key);
+  };
+  const saveEdit = async () => {
+    if (!editing || saving) return;
+    const clean = draft.trim();
+    if (!clean) { setEditError(editing.kind === 'index' ? 'Index name is required.' : 'Event name is required.'); return; }
+    if (clean === editing.name) { cancelEdit(); return; }
+    setSaving(true); setEditError('');
+    try {
+      if (editing.kind === 'index') await onRenameIndex(editing.key, clean);
+      else await onRenameEvent(editing.key, clean);
+      const { kind } = editing;
+      setEditing(null);
+      focusRow(kind, kind === 'index' ? clean : editing.key);
+    } catch (err) {
+      setEditError(err?.message ?? 'Could not rename. Please try again.');
+      // Keep focus in the editor so Escape cancels the rename
+      // instead of closing the whole dropdown.
+      requestAnimationFrame(() => { editInputRef.current?.focus(); editInputRef.current?.select(); });
+    } finally {
+      setSaving(false);
+    }
+  };
+  const renderEditor = (kind, sublabel) => (
+    <div
+      data-testid={`menu-rename-${kind}`}
+      data-escape-self data-tab-self
+      className="px-2 py-1.5 rounded-lg bg-white/5"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cancelEdit(); }
+        if (e.key === 'Tab') {
+          // Keep Tab inside the little rename form (input/Save/Cancel).
+          const items = [...e.currentTarget.querySelectorAll('input:not([disabled]), button:not([disabled])')];
+          if (!items.length) return;
+          e.preventDefault(); e.stopPropagation();
+          const i = items.indexOf(document.activeElement);
+          items[(i + (e.shiftKey ? -1 : 1) + items.length) % items.length]?.focus();
+        }
+      }}
+    >
+      <span className="text-[11px] font-bold tracking-wider text-white/50">
+        {kind === 'index' ? 'EDIT INDEX NAME' : 'EDIT EVENT NAME'}
+      </span>
+      <div className="flex items-center gap-1.5 mt-1">
+        <input
+          autoFocus ref={editInputRef}
+          data-testid={`menu-rename-${kind}-input`}
+          aria-label={kind === 'index' ? 'Index name' : 'Event name'}
+          value={draft}
+          aria-disabled={saving}
+          onChange={(e) => { if (!saving) { setDraft(e.target.value); setEditError(''); } }}
+          onFocus={(e) => e.target.select()}
+          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); saveEdit(); } }}
+          className="flex-1 min-w-0 bg-[#2f2f2f] border border-[#262626] rounded px-2 py-1 text-[13px] font-bold text-white focus:outline-none focus:border-white disabled:opacity-50"
+        />
+        <button
+          data-testid={`menu-rename-${kind}-save`}
+          aria-disabled={saving}
+          onClick={saveEdit}
+          className="shrink-0 bg-black border border-black text-white text-[12px] font-bold rounded-full px-3 py-1 hover:bg-[#1a1a1a] transition-colors disabled:opacity-50"
+        >
+          {saving ? 'Saving…' : 'Save'}
+        </button>
+        <button
+          data-testid={`menu-rename-${kind}-cancel`}
+          aria-disabled={saving}
+          onClick={cancelEdit}
+          className="shrink-0 bg-black border border-[#262626] text-white text-[12px] font-bold rounded-full px-3 py-1 hover:bg-[#1a1a1a] transition-colors disabled:opacity-50"
+        >
+          Cancel
+        </button>
+      </div>
+      {sublabel && <div className="text-white/50 text-[11px] font-bold mt-1">{sublabel}</div>}
+      {editError && <p role="alert" data-testid={`menu-rename-${kind}-error`} className="text-[#dc2626] text-[12px] font-bold mt-1">{editError}</p>}
+    </div>
+  );
   return (
     <div className="relative shrink-0" ref={anchorRef}>
       <button
@@ -2496,7 +2620,7 @@ function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDa
         aria-haspopup="menu" aria-expanded={open}
         onMouseEnter={preloadEventGrid}
         onFocus={preloadEventGrid}
-        onClick={() => setOpen((o) => !o)}
+        onClick={() => { if (open) closeAll(); else setOpen(true); }}
         className="appearance-none bg-black border border-black rounded-full pl-3 pr-7 py-1.5 text-[13px] font-label-md font-bold text-white focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer max-w-[200px] flex items-center gap-1"
       >
         <span data-testid="dataset-menu-btn-label" className="truncate" title={label}>{label}</span>
@@ -2504,23 +2628,31 @@ function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDa
       </button>
       {open && (
         <>
-          {createPortal(<div data-testid="dataset-menu-backdrop" className="fixed inset-0 z-20" onClick={() => setOpen(false)} />, document.body)}
+          {createPortal(<div data-testid="dataset-menu-backdrop" className="fixed inset-0 z-20" onClick={closeAll} onContextMenu={(e) => { e.preventDefault(); closeAll(); }} />, document.body)}
           {menuRect && createPortal(
           <div
             ref={menuRef} role="menu" aria-label="Indices and events"
             data-testid="dataset-menu"
+            onScroll={() => { if (context) setContext(null); }}
             style={{ position: 'fixed', left: Math.max(8, Math.min(menuRect.left, window.innerWidth - 308)), top: menuRect.bottom + 8 }}
             className="z-50 w-[300px] max-h-[70vh] overflow-y-auto custom-scrollbar rounded-lg border border-[#262626] bg-[#212121] shadow-2xl py-2 px-1"
           >
             <div aria-hidden="true" className="text-[11px] font-bold tracking-wider text-white/50 px-2 pt-1 pb-2">INDICES</div>
             {indices.map((idx) => {
               const isCurrent = idx === currentDataset.index;
+              if (editing?.kind === 'index' && editing.key === idx) {
+                return <div key={idx}>{renderEditor('index')}</div>;
+              }
               return (
                 <button
                   key={idx} role="menuitem"
                   data-testid={`menu-index-${idxSlug(idx)}`}
                   aria-current={isCurrent && !activeEventId ? 'true' : undefined}
+                  aria-keyshortcuts="Shift+F10"
+                  title="Right-click to edit name"
                   onClick={pick(() => onOpenDataset(idx))}
+                  onContextMenu={(e) => openContext(e, 'index', idx, idx)}
+                  onKeyDown={(e) => openMenuFromKeyboard(e, (ev) => openContext(ev, 'index', idx, idx))}
                   className={rowCls(isCurrent && !activeEventId)}
                 >
                   <span className="truncate" title={idx}>{idx}</span>
@@ -2533,22 +2665,61 @@ function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDa
             </button>
             <div aria-hidden="true" className="text-[11px] font-bold tracking-wider text-white/50 px-2 pt-3 pb-2">EVENTS</div>
             {events.map((ev) => (
-              <button
-                key={ev.id} role="menuitem"
-                data-testid={`menu-event-${ev.id}`}
-                onMouseEnter={preloadEventGrid}
-                onFocus={preloadEventGrid}
-                onClick={pick(() => onOpenEvent(ev))}
-                className={`${rowCls(activeEventId === ev.id)} flex-col !items-start !gap-0 py-2`}
-              >
-                <span className="truncate w-full" title={ev.name}>{ev.name}</span>
-                <span className="text-white/50 text-[11px] font-bold">{ev.index}</span>
-              </button>
+              editing?.kind === 'event' && editing.key === ev.id
+                ? <div key={ev.id}>{renderEditor('event', ev.index)}</div>
+                : (
+                  <button
+                    key={ev.id} role="menuitem"
+                    data-testid={`menu-event-${ev.id}`}
+                    aria-keyshortcuts="Shift+F10"
+                    title="Right-click to edit name"
+                    onMouseEnter={preloadEventGrid}
+                    onFocus={preloadEventGrid}
+                    onClick={pick(() => onOpenEvent(ev))}
+                    onContextMenu={(e) => openContext(e, 'event', ev.id, ev.name)}
+                    onKeyDown={(e) => openMenuFromKeyboard(e, (ev2) => openContext(ev2, 'event', ev.id, ev.name))}
+                    className={`${rowCls(activeEventId === ev.id)} flex-col !items-start !gap-0 py-2`}
+                  >
+                    <span className="truncate w-full" title={ev.name}>{ev.name}</span>
+                    <span className="text-white/50 text-[11px] font-bold">{ev.index}</span>
+                  </button>
+                )
             ))}
             <button role="menuitem" data-testid="menu-new-event" onMouseEnter={preloadEventGrid} onFocus={preloadEventGrid} onClick={pick(onNewEvent)} className={rowCls(false)}>
               <span className="text-[16px] font-black leading-none shrink-0 w-[18px] text-center">+</span>
               <span>New event</span>
             </button>
+            {context && (
+              <div
+                ref={contextRef} role="menu"
+                aria-label={`Edit ${context.name}`}
+                data-testid="dataset-row-ctx-menu"
+                data-escape-self
+                style={{
+                  position: 'fixed', zIndex: 60,
+                  left: Math.max(8, Math.min(context.x, window.innerWidth - 168)),
+                  top: Math.max(8, Math.min(context.y, window.innerHeight - 64)),
+                }}
+                className="rounded-lg border border-[#262626] bg-black px-1.5 py-1 shadow-2xl"
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault(); e.stopPropagation();
+                    const { kind, key } = context;
+                    setContext(null); focusRow(kind, key);
+                  }
+                }}
+              >
+                <button
+                  autoFocus role="menuitem"
+                  data-testid="dataset-row-edit-btn"
+                  onClick={startEdit}
+                  className="flex w-[140px] items-center gap-2 rounded-full border border-[#262626] px-4 py-1.5 text-left text-[14px] font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors"
+                >
+                  <span aria-hidden="true" className="material-symbols-outlined text-[16px]">edit</span>
+                  Edit
+                </button>
+              </div>
+            )}
           </div>, document.body)}
         </>
       )}
@@ -2705,7 +2876,7 @@ function EventSettingsPanel({ event, onClose, onRenamed, onDeleted }) {
           try {
             const ev = await renameEvent(event.id, name);
             if (ev) onRenamed(ev);
-          } catch { alert('Could not rename the event. Please try again.'); }
+          } catch (err) { alert(err?.message ?? 'Could not rename the event. Please try again.'); }
           finally { setSaving(false); }
         }}
         className="w-full bg-black border border-black text-white font-bold rounded-full py-2 hover:bg-[#1a1a1a] transition-colors disabled:opacity-30"
@@ -3111,15 +3282,33 @@ export default function WeeklyJournal() {
     setActiveEventId(ev.id);
   }, []);
   const closeEvent = useCallback(() => setActiveEventId(null), []);
+  // Right-click Edit in the dropdown: rename only the stored name —
+  // dataset/event ids (and everything keyed by them) stay put, so
+  // selection, groups, search and view state carry over untouched.
+  const renameIndexFromMenu = useCallback(async (oldName, newName) => {
+    await renameIndex(oldName, newName);
+    setDatasets(getDatasets());
+    setCurrentDataset(getCurrentDataset());
+    refreshEvents(); // events filed under the index follow its name
+  }, [refreshEvents]);
+  const renameEventFromMenu = useCallback(async (id, newName) => {
+    await renameEvent(id, newName);
+    refreshEvents();
+  }, [refreshEvents]);
   // The menu picks the index only — the year pill picks the year (and
   // All). Another index lands on its latest year; the current index
   // is a no-op (it just closes an open event, if any).
   const openDatasetFromMenu = useCallback((index) => {
     if (index === getCurrentDataset().index) { closeEvent(); clearGroup(); return; }
-    const years = datasets.filter((d) => d.index === index).map((d) => d.year);
+    // Look the dataset up by index+year: a renamed index keeps its
+    // pre-rename dataset ids, so the id cannot be derived from the
+    // (new) name.
+    const target = datasets.filter((d) => d.index === index)
+      .sort((a, b) => b.year - a.year)[0];
+    if (!target) return;
     // Leave event/group only once the switch lands — a stalled or
     // failed switch must not strand the user out of their view.
-    handleSwitchDataset(datasetIdFor(index, Math.max(...years))).then((ok) => {
+    handleSwitchDataset(target.id).then((ok) => {
       if (ok) { closeEvent(); clearGroup(); }
     });
   }, [closeEvent, clearGroup, datasets, handleSwitchDataset]);
@@ -4075,6 +4264,8 @@ export default function WeeklyJournal() {
                 onOpenEvent={openEvent}
                 onNewIndex={() => setShowAddDataset(true)}
                 onNewEvent={() => setShowNewEvent(true)}
+                onRenameIndex={renameIndexFromMenu}
+                onRenameEvent={renameEventFromMenu}
               />
               {/* Year option: hidden in a saved event or saved group —
                   a preset view has no year variable. It stays while
@@ -4098,7 +4289,10 @@ export default function WeeklyJournal() {
                       setAllYears(true);
                       return;
                     }
-                    const targetId = datasetIdFor(currentDataset.index, Number(e.target.value));
+                    // By lookup, not derived id: renamed indexes
+                    // keep their pre-rename dataset ids.
+                    const targetId = datasets.find((d) => d.index === currentDataset.index && d.year === Number(e.target.value))?.id;
+                    if (!targetId) return;
                     if (targetId === currentDataset.id) { setAllYears(false); return; }
                     // Leave All only once the switch lands — a failed
                     // switch must not dump the user out of All.

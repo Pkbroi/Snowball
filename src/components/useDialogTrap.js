@@ -154,6 +154,9 @@ export function useMenuPattern({ open, onClose, anchorRef, menuRef, trap = false
         return;
       }
       if (e.key === 'Tab') {
+        // An inline form inside the menu (index/event rename) cycles
+        // Tab within itself and marks that with data-tab-self.
+        if (e.target?.closest?.('[data-tab-self]')) return;
         if (trap) {
           const items = [...menu.querySelectorAll(POPOVER_FOCUSABLE)]
             .filter((el) => isVisible(el));

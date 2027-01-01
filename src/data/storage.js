@@ -824,6 +824,11 @@ const createDatasetInner = async (index, year) => {
   }
   const id = datasetIdFor(cleanIndex, cleanYear);
   const datasets = getDatasets();
+  // A renamed index keeps its original dataset ids (renameIndex),
+  // so the same index+year may already exist under a pre-rename id:
+  // return it instead of creating a second journal for the pair.
+  const samePair = datasets.find((d) => d.index === cleanIndex && d.year === cleanYear);
+  if (samePair) return samePair;
   const existing = datasets.find((d) => d.id === id);
   if (existing) {
     // Round 18 A-M8: slug collisions silently merged indexes —
@@ -1001,13 +1006,63 @@ export const createEvent = (name, index) =>
 const renameEventInner = async (id, name) => {
   const cleanName = String(name ?? '').trim();
   if (!cleanName) throw new Error('Event name is required.');
-  const nextRaw = rawRegistry('sb_events', getEvents())
+  const events = getEvents();
+  if (!events.some((e) => e.id === id)) throw new Error('That event no longer exists.');
+  // The dropdown identifies events by name: a rename onto another
+  // event's name (case-insensitively) would make two rows read the
+  // same, so refuse it and leave the registry untouched.
+  const clash = events.find((e) => e.id !== id
+    && e.name.trim().toLowerCase() === cleanName.toLowerCase());
+  if (clash) throw new Error(`An event named "${clash.name}" already exists. Choose a different name.`);
+  const nextRaw = rawRegistry('sb_events', events)
     .map((e) => (isEventEntry(e) && e.id === id ? { ...e, name: cleanName } : e));
   await writeRegistry('sb_events', nextRaw, isEventEntry);
   return getEvents().find((e) => e.id === id) ?? null;
 };
 export const renameEvent = (id, name) =>
   withOperationLock('rename event', () => renameEventInner(id, name));
+
+/**
+ * Rename an index everywhere its name is stored, preserving every
+ * dataset id (so all journal data, the current-dataset pointer,
+ * groups/search/view state keyed by id, and backups are untouched):
+ * each dataset of the index gets the new `index` label, and events
+ * filed under the old name follow it. Empty names and names another
+ * index already uses (case-insensitively, or slugifying to the same
+ * storage slug) are refused before anything is written. If the
+ * events write fails after the datasets write landed, the datasets
+ * registry is rolled back so the two never disagree.
+ */
+const renameIndexInner = async (oldName, newName) => {
+  const cleanOld = String(oldName ?? '').trim();
+  const cleanNew = String(newName ?? '').trim();
+  if (!cleanNew) throw new Error('Index name is required.');
+  const datasets = getDatasets();
+  if (!datasets.some((d) => d.index === cleanOld)) {
+    throw new Error(`That index ("${cleanOld}") no longer exists.`);
+  }
+  if (cleanNew === cleanOld) return datasets;
+  const others = [...new Set(datasets.map((d) => d.index))].filter((i) => i !== cleanOld);
+  const clash = others.find((i) => i.trim().toLowerCase() === cleanNew.toLowerCase()
+    || slugifyIndex(i) === slugifyIndex(cleanNew));
+  if (clash) throw new Error(`An index named "${clash}" already exists. Choose a different name.`);
+  const prevDatasetsRaw = rawRegistry('sb_datasets', datasets);
+  const nextDatasetsRaw = prevDatasetsRaw
+    .map((d) => (isDatasetEntry(d) && d.index === cleanOld ? { ...d, index: cleanNew } : d));
+  const events = getEvents();
+  const nextEventsRaw = rawRegistry('sb_events', events)
+    .map((e) => (isEventEntry(e) && e.index === cleanOld ? { ...e, index: cleanNew } : e));
+  await writeRegistry('sb_datasets', nextDatasetsRaw, isDatasetEntry);
+  try {
+    await writeRegistry('sb_events', nextEventsRaw, isEventEntry);
+  } catch (e) {
+    await writeRegistry('sb_datasets', prevDatasetsRaw, isDatasetEntry).catch(() => {});
+    throw e;
+  }
+  return getDatasets();
+};
+export const renameIndex = (oldName, newName) =>
+  withOperationLock('rename index', () => renameIndexInner(oldName, newName));
 const deleteEventInner = async (id) => {
   deletedEventIds.add(id); // an in-flight save must not rewrite the grid after deletion
   // Drop any pending save first: a debounced write firing after the
