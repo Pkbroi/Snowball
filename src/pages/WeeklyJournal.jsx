@@ -2171,6 +2171,12 @@ function CrossYearView({ testid, scrollId, title, subtitle, totalText, emptyText
   const saveRafRef = useRef(null);
   const lastSaveAtRef = useRef(0);
   const scrollClassTimerRef = useRef(null);
+  // Never leave html.sb-scrolling stuck on unmount mid-scroll
+  // (it would keep dialogue glass opaque / transitions off).
+  useEffect(() => () => {
+    if (scrollClassTimerRef.current) clearTimeout(scrollClassTimerRef.current);
+    document.documentElement.classList.remove('sb-scrolling');
+  }, []);
   const restoringRef = useRef(false);
   const restoreEpochRef = useRef(0);
   const restoredForRef = useRef('');
@@ -2356,8 +2362,15 @@ function CrossYearView({ testid, scrollId, title, subtitle, totalText, emptyText
             noteGridScroll();
             const scroller = e.currentTarget;
             scroller.classList.add('sb-scrolling');
+            // GPU-crash fix: html-level class lets open dialogue/
+            // menu glass drop its backdrop blur while cells move
+            // under it (portals live outside the scroller).
+            document.documentElement.classList.add('sb-scrolling');
             if (scrollClassTimerRef.current) clearTimeout(scrollClassTimerRef.current);
-            scrollClassTimerRef.current = setTimeout(() => scroller.classList.remove('sb-scrolling'), 160);
+            scrollClassTimerRef.current = setTimeout(() => {
+              scroller.classList.remove('sb-scrolling');
+              document.documentElement.classList.remove('sb-scrolling');
+            }, 160);
             if (restoringRef.current) return;
             const top = scroller.scrollTop;
             lastKnownRef.current = { key: scrollKey, top, zoom };
@@ -3803,6 +3816,12 @@ export default function WeeklyJournal() {
 
   const scrollWriteRef = useRef({ last: 0, timer: null, pending: null });
   const scrollClassTimerRef = useRef(null);
+  // Never leave html.sb-scrolling stuck on unmount mid-scroll
+  // (it would keep dialogue glass opaque / transitions off).
+  useEffect(() => () => {
+    if (scrollClassTimerRef.current) clearTimeout(scrollClassTimerRef.current);
+    document.documentElement.classList.remove('sb-scrolling');
+  }, []);
   const flushScrollWrite = useCallback(() => {
     const w = scrollWriteRef.current;
     if (w.timer) { clearTimeout(w.timer); w.timer = null; }
@@ -3826,8 +3845,12 @@ export default function WeeklyJournal() {
     // Scrolling class disables hover transitions under a stationary
     // cursor (round D); removed 160ms after the last scroll event.
     el.classList.add('sb-scrolling');
+    document.documentElement.classList.add('sb-scrolling');
     if (scrollClassTimerRef.current) clearTimeout(scrollClassTimerRef.current);
-    scrollClassTimerRef.current = setTimeout(() => el.classList.remove('sb-scrolling'), 160);
+    scrollClassTimerRef.current = setTimeout(() => {
+      el.classList.remove('sb-scrolling');
+      document.documentElement.classList.remove('sb-scrolling');
+    }, 160);
     if (isRestoringRef.current) return;
     const top = el.scrollTop;
     const left = el.scrollLeft;

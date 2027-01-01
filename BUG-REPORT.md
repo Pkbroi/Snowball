@@ -4045,3 +4045,53 @@ year-menu-hover-{wide,narrow}.png. Verification: vitest 497/497
 header-menus + year-visibility batch passed (dropdown-outside-
 close detail-tag flake passed isolated rerun), all-years/groups
 targeted 6/6. Not pushed, no exe (parent ships).
+
+## Graphics process crashed (2027-01-02 photo, head 73b47d75)
+User photo: native "Graphics crashed" dialog, Restart Snowball /
+Continue — the FIRST-crash variant (repeat crashes offer GPU-off
+as default), data safe, chart grid behind. Investigation: the
+glass theme added 8 always-on header backdrop blurs (measured
+19,892px2 at blur(36px) saturate(2.05), journal at rest) over
+the SOLID in-flow header, where backdrop blur is invisible — pure
+GPU cost, repainting backdrop roots for nothing. Dialogue/menu/
+settings glass was blur36/saturate2.05 over many chart cells
+(settings panel measured 215,080px2; total 234,972px2 with
+header), remarks picker/tooltip nested a second backdrop root
+inside the blurred remarks modal, Evaluation panel blurred over
+solid black, and enable-gpu-rasterization forced GPU raster even
+on drivers Chromium would keep on CPU. Any of these can tip a
+weak/integrated display driver into killing the GPU process;
+the exact driver cause cannot be proven from the photo.
+Fix, glass look kept (screenshots dialog-glass-impl-* refreshed):
+- Header buttons fake glass: translucent gradient + specular
+  inset, backdrop-filter none. Journal at rest now has ZERO
+  backdrop-filter surfaces (was 8).
+- Dialogue/menu/settings glass bounded: blur(18px)
+  saturate(1.7) brightness(1.03), alpha .44 -> .50 (roughly a
+  quarter of the blur taps, same frosted read, colours still
+  bleed). Exactly one blur surface per open overlay.
+- Remarks picker/tooltip and detail Evaluation panel: fake
+  glass, no backdrop root (nested / solid background).
+- While the grid scrolls under an open overlay, its blur drops
+  (html.sb-scrolling, mirrors lightbox .lb-panning) and returns
+  160ms after scrolling stops; unmount cleanup added.
+- Lightbox panel blur 14px -> 10px saturate(1.3).
+- main.cjs: enable-gpu-rasterization removed (Chromium picks
+  per-driver). Crash record no longer wiped 60s after any
+  window opens — crashRecordClearDelay keeps it until its
+  10-minute counting window expires, so crashes just over a
+  minute apart still arm the GPU-off offer. First crash now
+  offers Restart / Restart without GPU acceleration / Continue
+  (repeat makes GPU-off default; flag persists 30 days as
+  before). Duplicate GPU-death reports never stack dialogs.
+Verification: vitest 503/503 (47 files; new
+src/data/gpu-crash.test.js 6 tests), build + verify-dist OK
+(25 assets), lint 0 errors / 23 warnings baseline. Playwright:
+new tests/gpu-glass-cost.spec.js 1/1 (0 blur surfaces at rest,
+exactly 1 blur18 with settings/dropdown open, 0 while scrolling
+under settings, returns after), dialog-glass-theme 1/1,
+header-menus + dropdown-outside-close + themed-dialogs 8 passed,
+year-menu updated to blur18/.50 and 1/1. Not pushed, no exe
+(parent ships). User-side: if it crashes again before this
+build, Continue is safe (data in IndexedDB); Restart without
+GPU acceleration is the cure on a bad driver.

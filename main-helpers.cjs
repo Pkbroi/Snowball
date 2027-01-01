@@ -168,6 +168,18 @@ function crashDecision(record, now, kind = null) {
   return { count, at: now, kind: kind ?? record?.kind ?? null, suggestDisableGpu: count >= 2 && kind !== 'renderer' };
 }
 
+/* GPU-crash fix (2027-01-02 photo): the clean-run clear used to
+   wipe the crash record 60s after ANY window opened, so crashes
+   spaced just over a minute apart (crash -> restart -> 61s ->
+   crash) never counted as a repeat and the GPU-off offer never
+   armed. The record now survives until its 10-minute counting
+   window has actually expired (minimum 60s clean run). */
+function crashRecordClearDelay(record, now = Date.now()) {
+  const MIN_CLEAN_MS = 60 * 1000;
+  if (!record || !Number.isFinite(record.at)) return MIN_CLEAN_MS;
+  return Math.max(MIN_CLEAN_MS, record.at + CRASH_WINDOW_MS - now);
+}
+
 /* Round 24 C-M7: the GPU-off flag expires. It used to disable
    hardware acceleration forever, with no way back after a driver
    update short of deleting a file in userData by hand. After the
@@ -219,7 +231,7 @@ function sleepBlockerDecision({ focused, visible, minimized, idleSeconds = null,
 module.exports = {
   MIN_WIDTH, MIN_HEIGHT, DEFAULT_WIDTH, DEFAULT_HEIGHT,
   isAppUrl, externalHttpsUrl, isPrivateHost, menuTemplate, isBlockedShortcut,
-  resolveWindowState, crashDecision, CRASH_WINDOW_MS,
+  resolveWindowState, crashDecision, CRASH_WINDOW_MS, crashRecordClearDelay,
   gpuFlagDecision, GPU_OFF_TTL_MS, downloadDecision,
   sleepBlockerDecision, SLEEP_BLOCK_IDLE_LIMIT_SECONDS,
 };

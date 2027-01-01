@@ -30,8 +30,8 @@ test('year menu is glass, hover never whites out, All/years/keyboard/outside-clo
     const cs = getComputedStyle(e);
     return { bg: cs.backgroundColor, filter: cs.backdropFilter || cs.webkitBackdropFilter, radius: cs.borderTopLeftRadius };
   });
-  expect(menuStyle.bg).toBe('rgba(16, 16, 20, 0.44)');
-  expect(menuStyle.filter).toContain('blur(36px)');
+  expect(menuStyle.bg).toBe('rgba(16, 16, 20, 0.5)');
+  expect(menuStyle.filter).toContain('blur(18px)');
   expect(menuStyle.radius).toBe('26px');
 
   // Hover a year row: translucent glass highlight, white text —

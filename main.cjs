@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const {
   MIN_WIDTH, MIN_HEIGHT, isAppUrl, externalHttpsUrl, menuTemplate,
-  isBlockedShortcut, resolveWindowState, crashDecision,
+  isBlockedShortcut, resolveWindowState, crashDecision, crashRecordClearDelay,
   gpuFlagDecision, downloadDecision, sleepBlockerDecision,
 } = require('./main-helpers.cjs');
 
@@ -56,7 +56,11 @@ if (gpuDisabled) {
   // (force GPU paths on drivers Chromium blocklisted) removed.
   // Vsync-capped frames are the smooth path; the crash-loop
   // disable-GPU flag above remains the fallback.
-  app.commandLine.appendSwitch('enable-gpu-rasterization');
+  // GPU-crash fix (2027-01-02): enable-gpu-rasterization removed
+  // too — forcing GPU raster on a driver Chromium would have
+  // kept on the CPU path is exactly the kind of pressure that
+  // kills the GPU process on weak/integrated graphics. Chromium
+  // picks per-driver; the glass blur budget was cut renderer-side.
 }
 
 function readJsonFile(file) {
@@ -167,6 +171,11 @@ function createWindow() {
   // the dialog is acting on.
   let cleanRunTimer = setTimeout(function clearWhenSettled() {
     if (crashDialogOpen > 0) { cleanRunTimer = setTimeout(clearWhenSettled, 30000); return; }
+    // GPU-crash fix: do not wipe a crash record still inside its
+    // 10-minute counting window — repeat crashes just over a
+    // minute apart must still arm the GPU-off offer.
+    const delay = crashRecordClearDelay(readJsonFile(userDataFile('crash-record.json')), Date.now());
+    if (delay > 60000) { cleanRunTimer = setTimeout(clearWhenSettled, delay - 60000); return; }
     clearCrashRecord();
   }, 60000);
   mainWindow.on('closed', () => clearTimeout(cleanRunTimer));
@@ -298,13 +307,27 @@ function createWindow() {
 
 /* GPU crash (round 16): first crash offers a restart; a repeat offers
    restarting with hardware acceleration disabled (persisted flag). */
+let gpuDialogOpen = false;
 app.on('child-process-gone', (_e, details) => {
   if (details?.type !== 'GPU' || details?.reason === 'clean-exit') return;
   console.error(`GPU process gone (${details?.reason ?? 'unknown'})`);
   const win = BrowserWindow.getAllWindows()[0];
   if (!win || win.isDestroyed()) return;
   const decision = noteCrash('gpu');
+  // Chromium can report one GPU death more than once; never stack
+  // a second crash dialog over the first.
+  if (gpuDialogOpen) return;
   const suggestOff = decision.suggestDisableGpu && !gpuDisabled;
+  // GPU-crash fix: even the FIRST crash offers restarting without
+  // GPU acceleration — a user whose driver just died should not
+  // have to crash twice to reach the cure. Repeat crashes make
+  // it the default.
+  const buttons = gpuDisabled
+    ? ['Restart Snowball', 'Continue']
+    : suggestOff
+      ? ['Restart without GPU acceleration', 'Restart Snowball', 'Continue']
+      : ['Restart Snowball', 'Restart without GPU acceleration', 'Continue'];
+  gpuDialogOpen = true;
   crashDialogOpen++;
   dialog.showMessageBox(win, {
     type: 'error',
@@ -312,23 +335,23 @@ app.on('child-process-gone', (_e, details) => {
     message: suggestOff
       ? 'The graphics process keeps crashing, which is usually a display-driver problem. Restarting without GPU acceleration should stop it. Your saved journal data is safe.'
       : 'The graphics process crashed. Your saved journal data is safe. Restart Snowball if the window looks wrong.',
-    buttons: suggestOff
-      ? ['Restart without GPU acceleration', 'Continue']
-      : ['Restart Snowball', 'Continue'],
+    buttons,
     defaultId: 0,
-    cancelId: 1,
+    cancelId: buttons.length - 1,
   }).then(({ response }) => {
+    gpuDialogOpen = false;
     crashDialogOpen = Math.max(0, crashDialogOpen - 1);
-    if (response !== 0) return;
-    if (suggestOff) {
+    const choice = buttons[response];
+    if (!choice || choice === 'Continue') return;
+    if (choice === 'Restart without GPU acceleration') {
       try {
         fs.mkdirSync(app.getPath('userData'), { recursive: true });
-        fs.writeFileSync(gpuOffFlag(), JSON.stringify({ disabledAt: Date.now(), reason: 'disabled after repeated GPU crashes' }));
+        fs.writeFileSync(gpuOffFlag(), JSON.stringify({ disabledAt: Date.now(), reason: 'disabled after GPU crash' }));
       } catch { /* relaunch still helps */ }
     }
     app.relaunch();
     app.quit();
-  }).catch(() => { crashDialogOpen = Math.max(0, crashDialogOpen - 1); });
+  }).catch(() => { gpuDialogOpen = false; crashDialogOpen = Math.max(0, crashDialogOpen - 1); });
 });
 
 // Single instance: focus the running window, never a second process

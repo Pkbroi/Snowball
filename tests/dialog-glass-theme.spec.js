@@ -21,9 +21,10 @@ async function glassStyle(locator) {
   });
 }
 function expectGlass(style) {
-  expect(style.bg).toBe('rgba(16, 16, 20, 0.44)');
-  expect(style.filter).toContain('blur(36px)');
-  expect(style.filter).toContain('saturate(2.05)');
+  // GPU-crash fix: bounded blur kernel (was blur36/saturate2.05/.44).
+  expect(style.bg).toBe('rgba(16, 16, 20, 0.5)');
+  expect(style.filter).toContain('blur(18px)');
+  expect(style.filter).toContain('saturate(1.7)');
   expect(style.radius).toBe('26px');
   expect(style.border).toBe('rgba(0, 0, 0, 0)');
 }
@@ -64,9 +65,9 @@ test('glass dialogue theme on menus, settings, confirm, header buttons, Evaluati
   await expect(page.locator('[data-testid^="day-cell-"] img').first()).toBeVisible({ timeout: 30000 });
   await page.waitForTimeout(800);
 
-  // Header buttons: translucent white glass pills, white 900 text,
-  // transparent border; toggle/zoom are one pill each with
-  // transparent inner buttons and a solid-white active toggle.
+  // Header buttons: fake-glass pills (GPU-crash fix — backdrop
+  // blur over the solid header was invisible pure GPU cost),
+  // white 900 text, transparent border; toggle/zoom one pill each.
   const headerGlass = async (locator) => locator.evaluate((e) => {
     const cs = getComputedStyle(e);
     return { bg: cs.backgroundColor, filter: cs.backdropFilter || cs.webkitBackdropFilter,
@@ -76,8 +77,7 @@ test('glass dialogue theme on menus, settings, confirm, header buttons, Evaluati
     'view-mode-toggle', 'zoom-controls', 'add-week-btn', 'settings-btn']) {
     const st = await headerGlass(page.getByTestId(id));
     expect(st.bg, id).toBe('rgba(255, 255, 255, 0.08)');
-    expect(st.filter, id).toContain('blur(36px)');
-    expect(st.filter, id).toContain('saturate(2.05)');
+    expect(st.filter, id).toBe('none');
     expect(st.border, id).toBe('rgba(0, 0, 0, 0)');
     expect(st.weight, id).toBe('900');
     expect(st.height, id).toBeGreaterThan(0);
@@ -154,7 +154,12 @@ test('glass dialogue theme on menus, settings, confirm, header buttons, Evaluati
   await page.getByTestId('notes-view-evaluation-btn').click();
   await page.waitForTimeout(1000);
   await expect(page.getByTestId('eval-panel')).toBeVisible({ timeout: 10000 });
-  expectGlass(await glassStyle(page.getByTestId('eval-panel')));
+  // Evaluation panel: fake glass on solid black page — no
+  // backdrop root (GPU-crash fix), same frosted read.
+  const evalStyle = await glassStyle(page.getByTestId('eval-panel'));
+  expect(evalStyle.filter).toBe('none');
+  expect(evalStyle.bg).toBe('rgba(22, 22, 28, 0.88)');
+  expect(evalStyle.radius).toBe('26px');
   const setup = page.getByTestId('param-setup');
   await setup.getByRole('button', { name: /followed, plus 1 points/ }).click();
   await expect(page.getByTestId('rule-check-total')).toHaveText('+1');
