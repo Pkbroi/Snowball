@@ -3423,3 +3423,39 @@ insert-row, settings, event-grid-edit, groups-preview); four
 seed/reload flakes in those batches passed on isolated rerun.
 Screenshot: dropdown-outside-close-index.png (your_files).
 Not pushed, no exe (parent ships).
+
+## Event first/last column delete enabled (2027-01-01)
+
+User: "enable the delete column option for the first and last column
+in the events default table. now i am not able to delete those."
+Cause: column type (notes vs chart) followed position only, so the
+edge columns were fixed — deleting one would have turned the next
+chart column into a notes column and stranded its detail (round 23
+B3 guard).
+Fix: a column may carry an explicit `role` ('notes'|'chart',
+`src/data/eventColumns.js`); unstamped existing grids keep the
+positional reading exactly. Delete/add column stamp every column's
+effective role first (storage `deleteEventColumn` strip + EventGrid
+merge strip + addColumn), so remaining columns keep type, content,
+heading and width at their new position; new default grids carry
+roles from creation. Only the last remaining column is protected.
+Detail prev/next step across chart-role columns; add-column lands
+exactly on the side asked for except outside a notes edge (still
+disabled there with reason); after deleting a notes edge, add at
+that edge works. Lock still disables delete. Role rides the column
+object, so backup export/import and sanitising preserve it.
+Known limit: no way to add a notes column back (pre-existing;
+new columns are chart columns).
+Verification: vitest 428/428 (40 files; +6 event-columns, B3 guard
+expectations updated), build + verify-dist OK. New
+`tests/event-delete-edge-columns.spec.js` 1/1: delete first (roles
+chart×5+notes, heading/width/detail preserved, detail prev/next at
+edge), delete last (chart×5), add-left at chart edge, reload
+persistence, tag search, locked existing event (disabled, then
+delete after unlock), delete down to 1 column (last protected,
+title reason), reload. Existing event-replica, stability-round-23
+(main), event-grid-edit, event-lock-lightbox green. Pre-existing
+2027 date failures untouched: event-search + round-23 kbNav seeds
+wait for a week row in the 2026 dataset (year rollover).
+Screenshot: event-delete-edge-columns.png (your_files).
+Not pushed, no exe (parent ships).

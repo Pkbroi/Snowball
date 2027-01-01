@@ -9,12 +9,15 @@ import { prefixSums, gridWindow, axisSegments, containRect, columnDeleteBlock, E
 import { parseSearchQuery } from '../data/searchQuery.js';
 import { findEventMatches } from '../data/eventSearch.js';
 import { readViewState, writeViewState, removeViewState } from '../data/viewState.js';
+import { colRoleOf, stampColumnRoles } from '../data/eventColumns.js';
 
 const NotesEditor = lazy(() => import('./NotesEditor.jsx'));
-// Replica roles: first/last columns are typed-text notes, every
-// middle column is a chart cell with a detail page. Roles follow
-// position; add/delete keep first/last fixed (see addColumn).
-const colRole = (colIndex, totalCols) => (colIndex === 0 || colIndex === totalCols - 1 ? 'notes' : 'chart');
+// Replica roles: notes columns are typed text, chart columns
+// carry a detail page. A column's stored role wins; grids from
+// before roles were stored read positionally (first/last notes,
+// middle chart). Delete/add stamp roles first, so first/last
+// columns delete like any other and the rest keep their type
+// (see data/eventColumns.js).
 const cellDetail = (cell) => {
   const seen = new Set();
   const tags = [];
@@ -82,7 +85,7 @@ const stripColumn = (g, colId) => {
   if (!g.cols.some((c) => c.id === colId)) return g;
   return {
     ...g,
-    cols: g.cols.filter((c) => c.id !== colId),
+    cols: stampColumnRoles(g.cols).filter((c) => c.id !== colId),
     rows: g.rows.map((row) => {
       if (!(colId in row.cells)) return row;
       const cells = { ...row.cells };
@@ -255,12 +258,11 @@ const sanitizeEventGrid = (g, onWarn = null) => {
    Props are primitives / stable cell objects and every handler is a
    stable callback, so a cell re-renders only when IT changes. */
 const EventCell = memo(function EventCell({
-  rowId, colId, rowIndex, colIndex, totalCols, colW, rowH, cell, url, natural,
+  rowId, colId, rowIndex, colIndex, role, colW, rowH, cell, url, natural,
   isEditing, isSelected, isDragOver, matches, locked, handlers, isVisible, heading = '',
 }) {
   const key = `${rowId}|${colId}`;
   const rootRef = useRef(null);
-  const role = colRole(colIndex, totalCols);
   const isImage = cell?.t === 'image' && !cell.empty;
   useEffect(() => {
     const el = rootRef.current;
@@ -877,7 +879,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         if (saved?.rowId && saved?.colId) {
           const colIdx = clean.cols.findIndex((c) => c.id === saved.colId);
           const cell = clean.rows.find((r) => r.id === saved.rowId)?.cells[saved.colId];
-          const openable = colIdx >= 0 && (colRole(colIdx, clean.cols.length) === 'chart'
+          const openable = colIdx >= 0 && (colRoleOf(clean.cols[colIdx], colIdx, clean.cols.length) === 'chart'
             || (cell?.detail && typeof cell.detail === 'object'));
           if (openable) {
             detailScrollRef.current = {
@@ -1286,11 +1288,14 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     }
     const idx = g.cols.findIndex((c) => c.id === m.colId);
     if (idx < 0) return;
-    // First/last are fixed notes columns: a new column always
-    // lands in the middle as a chart column.
-    const at = Math.max(1, Math.min(g.cols.length - 1, side === 'left' ? idx : idx + 1));
-    const cols = [...g.cols];
-    cols.splice(at, 0, { id: `c${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, w: 225, heading: '' });
+    // A new column is a chart column landing exactly on the
+    // side asked for — except outside a notes edge column,
+    // where the menu disables that side (notes stay outermost
+    // until deleted). Existing roles are stamped first so an
+    // unstamped legacy grid keeps its types after insertion.
+    const at = side === 'left' ? idx : idx + 1;
+    const cols = stampColumnRoles(g.cols);
+    cols.splice(at, 0, { id: `c${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, w: 225, heading: '', role: 'chart' });
     setMenu(null);
     update({ ...g, cols });
   }, [update]);
@@ -1378,7 +1383,8 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     if (!m || structuralBusyRef.current) return;
     const g = gridRef.current;
     if (!g) return;
-    // Round 23 B3: never strand chart detail in a notes column.
+    // Only the last remaining column is protected; roles are
+    // stamped by the delete, so detail is never stranded.
     if (columnDeleteBlock(g.cols, g.rows, m.colId)) return;
     if (!window.confirm('Delete this column? All cells in the column, including pictures, will be permanently deleted.')) return;
     const { colId } = m;
@@ -1801,8 +1807,12 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   const stepDetail = useCallback((dir) => {
     const g = gridRef.current; const dc = detailCell; if (!g || !dc) return;
     const idx = g.cols.findIndex((c) => c.id === dc.colId);
-    const nextIdx = idx + dir;
-    if (nextIdx < 1 || nextIdx > g.cols.length - 2) return;
+    // Step to the next CHART column (roles, not positions —
+    // edge columns may be chart after a notes column delete).
+    let nextIdx = idx + dir;
+    while (nextIdx >= 0 && nextIdx < g.cols.length
+      && colRoleOf(g.cols[nextIdx], nextIdx, g.cols.length) !== 'chart') nextIdx += dir;
+    if (nextIdx < 0 || nextIdx >= g.cols.length) return;
     if (gridRef.current) saveEventGrid(event.id, gridRef.current);
     const nextCell = { rowId: dc.rowId, colId: g.cols[nextIdx].id };
     try {
@@ -1817,6 +1827,8 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     && grid.cols.some((c) => c.id === detailCell.colId));
   const detailColIdx = detailOpen ? grid.cols.findIndex((c) => c.id === detailCell.colId) : -1;
   const detailHeading = detailOpen ? (grid.cols[detailColIdx]?.heading ?? '') : '';
+  const detailHasPrev = detailOpen && grid.cols.some((c, i) => i < detailColIdx && colRoleOf(c, i, grid.cols.length) === 'chart');
+  const detailHasNext = detailOpen && grid.cols.some((c, i) => i > detailColIdx && colRoleOf(c, i, grid.cols.length) === 'chart');
 
   // Prev/next search jump: cycles the reading-order matches,
   // scrolls the container to the target, then focuses it (heading
@@ -1964,9 +1976,9 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         {detailOpen && (
           <>
             <span className="flex-1" />
-            <button data-testid="event-detail-prev" disabled={!(detailColIdx > 1)} onClick={() => stepDetail(-1)} aria-label="Previous chart"
+            <button data-testid="event-detail-prev" disabled={!detailHasPrev} onClick={() => stepDetail(-1)} aria-label="Previous chart"
               className="bg-[#050505] text-white font-black rounded-full w-9 h-9 border border-white/20 disabled:opacity-30">←</button>
-            <button data-testid="event-detail-next" disabled={!(detailColIdx < grid.cols.length - 2)} onClick={() => stepDetail(1)} aria-label="Next chart"
+            <button data-testid="event-detail-next" disabled={!detailHasNext} onClick={() => stepDetail(1)} aria-label="Next chart"
               className="bg-[#050505] text-white font-black rounded-full w-9 h-9 border border-white/20 disabled:opacity-30">→</button>
           </>
         )}
@@ -2100,7 +2112,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
                           colId={col.id}
                           rowIndex={rowIndex}
                           colIndex={colIndex}
-                          totalCols={grid.cols.length}
+                          role={colRoleOf(col, colIndex, grid.cols.length)}
                           colW={col.w}
                           rowH={row.h}
                           cell={cell}
@@ -2160,13 +2172,15 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
               // the label — those sides are disabled with the why.
               const menuColIdx = grid?.cols.findIndex((c) => c.id === menu.colId) ?? -1;
               const atCap = (grid?.cols.length ?? 0) >= MAX_COLS;
-              const leftBlocked = menuColIdx === 0 && (grid?.cols.length ?? 0) > 1;
-              const rightBlocked = menuColIdx === (grid?.cols.length ?? 0) - 1 && (grid?.cols.length ?? 0) > 1;
+              const leftBlocked = !!grid && menuColIdx === 0
+                && colRoleOf(grid.cols[0], 0, grid.cols.length) === 'notes';
+              const rightBlocked = !!grid && menuColIdx === grid.cols.length - 1
+                && colRoleOf(grid.cols[grid.cols.length - 1], grid.cols.length - 1, grid.cols.length) === 'notes';
               const delBlock = grid ? columnDeleteBlock(grid.cols, grid.rows, menu.colId) : null;
               const addTitle = (blocked, side) => locked
                 ? 'Locked — unlock to adjust rows/columns'
                 : atCap ? `This event already has the maximum ${MAX_COLS} columns`
-                : blocked ? `The ${side} notes column is fixed — new chart columns go on its inner side`
+                : blocked ? `New chart columns go on the inner side of the ${side} notes column`
                 : undefined;
               return (
                 <>

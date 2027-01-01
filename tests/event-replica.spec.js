@@ -41,7 +41,7 @@ async function openEvent(page, evId) {
   await expect(page.getByTestId('event-grid')).toBeVisible();
 }
 
-test('events replica: headings, notes, chart detail, fixed roles, carryover', async ({ page }) => {
+test('events replica: headings, notes, chart detail, roles, carryover', async ({ page }) => {
   test.setTimeout(180000);
   const { evId, oldId } = await seed(page);
   await openEvent(page, evId);
@@ -97,11 +97,11 @@ test('events replica: headings, notes, chart detail, fixed roles, carryover', as
   await page.getByTestId('event-detail-back').click();
 
   // Add column from first column lands in the middle; first/last
-  // delete fixed. Round 23 B10: "add left" of the first column is
+  // delete enabled (2027-01-01). Round 23 B10: "add left" of the first column is
   // disabled (it inserted on the right of the label); add-right
   // is the accurate side.
   await page.getByTestId('event-cell-r1-c1').click({ button: 'right' });
-  await expect(page.getByTestId('ev-ctx-del-col')).toBeDisabled();
+  await expect(page.getByTestId('ev-ctx-del-col')).toBeEnabled();
   await expect(page.getByTestId('ev-ctx-add-left')).toBeDisabled();
   await page.getByTestId('ev-ctx-add-right').click();
   await expect(page.getByTestId('event-grid')).toContainText('4 rows · 8 columns');

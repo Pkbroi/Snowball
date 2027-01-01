@@ -124,7 +124,7 @@ test('lock button locks adjustments; + copies the last row height', async ({ pag
   await expect(page.getByTestId('event-lock-btn')).toHaveAttribute('aria-pressed', 'false');
   await page.getByTestId(`event-cell-${rowIds[0]}-${colIds[0]}`).click({ button: 'right' });
   // Round 23 B10: add-left of the first column stays disabled
-  // (fixed notes column); add-right re-enables on unlock.
+  // (notes edge); add-right + delete re-enable on unlock.
   await expect(page.getByTestId('ev-ctx-add-right')).toBeEnabled();
   await page.keyboard.press('Escape');
 });

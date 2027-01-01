@@ -192,12 +192,12 @@ test('heading menu, side labels, delete guard, legacy detail, cap/window', async
   await expect(page.getByTestId('ev-ctx-del-col')).toBeEnabled();
   await page.keyboard.press('Escape');
 
-  // B10/B3: first column — add-left + delete disabled with reasons.
+  // B10: first column — add-left disabled with reason; delete
+  // enabled since 2027-01-01 (roles stamped, nothing stranded).
   await page.getByTestId('event-cell-r1-c1').click({ button: 'right' });
   await expect(page.getByTestId('ev-ctx-add-left')).toBeDisabled();
   await expect(page.getByTestId('ev-ctx-add-right')).toBeEnabled();
-  await expect(page.getByTestId('ev-ctx-del-col')).toBeDisabled();
-  await expect(page.getByTestId('ev-ctx-del-col')).toHaveAttribute('title', /fixed/);
+  await expect(page.getByTestId('ev-ctx-del-col')).toBeEnabled();
   await page.keyboard.press('Escape');
   // Last column — add-right disabled.
   await page.getByTestId('event-cell-r1-c7').click({ button: 'right' });
@@ -232,11 +232,11 @@ test('heading menu, side labels, delete guard, legacy detail, cap/window', async
   await expect(page.getByTestId('event-detail-tag-old')).toBeVisible();
   await page.getByTestId('event-detail-back').click();
 
-  // B3 strand guard.
+  // B3 strand guard retired 2027-01-01: roles stamp on delete,
+  // so the middle delete is enabled even with detail present.
   await openEvent(page, ids.threeId);
   await page.getByTestId('event-cell-x-b').click({ button: 'right' });
-  await expect(page.getByTestId('ev-ctx-del-col')).toBeDisabled();
-  await expect(page.getByTestId('ev-ctx-del-col')).toHaveAttribute('title', /strand/);
+  await expect(page.getByTestId('ev-ctx-del-col')).toBeEnabled();
   await page.keyboard.press('Escape');
 
   // B10 cap + heading windowing/tab stops.

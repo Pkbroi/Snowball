@@ -14,6 +14,7 @@ import { stripBlobImageEmbeds } from './sanitizeHtml.js';
 import { DEFAULT_PARAMS } from './rules.js';
 import { dayMatchesQuery, dayOutlineMatchesQuery, parseSearchQuery } from './searchQuery.js';
 import { currentMemoryBudget } from './memoryBudget.js';
+import { stampColumnRoles } from './eventColumns.js';
 
 /**
  * Snowball persistence helpers using idb-keyval (IndexedDB)
@@ -1102,8 +1103,8 @@ export const deleteEvent = (id) =>
   withOperationLock('delete event', () => deleteEventInner(id));
 export const defaultEventGrid = () => ({
   v: 1,
-  cols: [80, 225, 225, 225, 225, 225, 260]
-    .map((w, i) => ({ id: `c${i + 1}`, w, heading: '' })),
+  cols: stampColumnRoles([80, 225, 225, 225, 225, 225, 260]
+    .map((w, i) => ({ id: `c${i + 1}`, w, heading: '' }))),
   rows: [0, 1, 2, 3].map((i) => ({ id: `r${i + 1}`, h: 120, cells: {} })),
 });
 export const getEventGrid = async (eventId) => {
@@ -1737,9 +1738,13 @@ export const deleteEventColumn = (eventId, getGrid, colId) => chainEventStruct(e
   for (const row of grid.rows) {
     if (row.cells[colId]?.t === 'image') removed.push([row.id, colId]);
   }
+  // Stamp roles before stripping: remaining columns keep their
+  // type (notes/chart) at their new position, so deleting the
+  // first/last notes column never turns a chart column into
+  // notes or strands its detail (2027-01-01).
   const strip = (g) => ({
     ...g,
-    cols: g.cols.filter((c) => c.id !== colId),
+    cols: stampColumnRoles(g.cols).filter((c) => c.id !== colId),
     rows: g.rows.map((row) => {
       if (!(colId in row.cells)) return row;
       const cells = { ...row.cells };

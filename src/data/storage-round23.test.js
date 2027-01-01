@@ -53,28 +53,21 @@ describe('B1 containRect letterbox math', () => {
   });
 });
 
-describe('B3 column delete guard', () => {
+describe('B3 column delete guard (first/last deletable since 2027-01-01)', () => {
   const cols = (ids) => ids.map((id) => ({ id, w: 200 }));
   const rowsWith = (cells) => [{ id: 'r1', h: 120, cells }];
-  it('first/last fixed at any size, incl. legacy 2-col', () => {
-    expect(columnDeleteBlock(cols(['a', 'b', 'c']), rowsWith({}), 'a')).toMatch(/fixed/);
-    expect(columnDeleteBlock(cols(['a', 'b', 'c']), rowsWith({}), 'c')).toMatch(/fixed/);
-    expect(columnDeleteBlock(cols(['a', 'b']), rowsWith({}), 'a')).toMatch(/fixed/);
-    expect(columnDeleteBlock(cols(['a', 'b']), rowsWith({}), 'b')).toMatch(/fixed/);
+  it('first/last delete like any column, incl. legacy 2-col; last one protected', () => {
+    expect(columnDeleteBlock(cols(['a', 'b', 'c']), rowsWith({}), 'a')).toBeNull();
+    expect(columnDeleteBlock(cols(['a', 'b', 'c']), rowsWith({}), 'c')).toBeNull();
+    expect(columnDeleteBlock(cols(['a', 'b']), rowsWith({}), 'a')).toBeNull();
+    expect(columnDeleteBlock(cols(['a', 'b']), rowsWith({}), 'b')).toBeNull();
     expect(columnDeleteBlock(cols(['a']), rowsWith({}), 'a')).toMatch(/last column/);
+    expect(columnDeleteBlock(cols(['a', 'b']), rowsWith({}), 'zz')).toMatch(/not found/);
   });
-  it('middle delete allowed while a chart column remains', () => {
+  it('middle delete allowed; detail no longer blocks (roles stamped on delete)', () => {
     expect(columnDeleteBlock(cols(['a', 'b', 'c', 'd']), rowsWith({}), 'b')).toBeNull();
-    expect(columnDeleteBlock(cols(['a', 'b', 'c']), rowsWith({}), 'b')).toBeNull();
-  });
-  it('last middle delete blocked when remaining cell carries detail', () => {
     const rows = rowsWith({ a: { t: 'image', detail: { notes: '<p>x</p>', tags: [] } } });
-    expect(columnDeleteBlock(cols(['a', 'b', 'c']), rows, 'b')).toMatch(/strand/);
-    const tagRows = rowsWith({ c: { t: 'text', v: 'n', detail: { notes: '', tags: ['gapup'] } } });
-    expect(columnDeleteBlock(cols(['a', 'b', 'c']), tagRows, 'b')).toMatch(/strand/);
-    // Empty detail object strands nothing.
-    const emptyRows = rowsWith({ a: { t: 'image', detail: { notes: '', tags: [] } } });
-    expect(columnDeleteBlock(cols(['a', 'b', 'c']), emptyRows, 'b')).toBeNull();
+    expect(columnDeleteBlock(cols(['a', 'b', 'c']), rows, 'b')).toBeNull();
   });
 });
 
