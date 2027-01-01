@@ -2,7 +2,7 @@ import { memo, useRef, useState, useCallback, useEffect, useMemo } from 'react';
 import { AnnArrow, AnnPencil, AnnTrendline, PencilStroke, pencilPointsString } from './annIcons.jsx';
 import { pencilTopPoint, RESIZE_DIRS, RESIZE_HANDLE_POS, ANN_ARROW_STYLE, moveMark, markLabel } from './annMarks.js';
 import { sanitizeAnnotations, MAX_COMMENT_TEXT, MAX_PENCIL_POINTS, drainTruncationWarnings } from '../data/exportChart.js';
-import { runChartDownload, createChartPngBlob, downloadErrorMessage } from '../data/chartDownload.js';
+import { runChartDownload, pickSaveFilePicker, createChartPngBlob, downloadErrorMessage } from '../data/chartDownload.js';
 import { useDialogTrap } from './useDialogTrap.js';
 import { trackDownload, sanitizeDownloadName } from '../data/downloadFeedback.js';
 import { anchoredPan, oneToOneZoom } from './lightboxZoom.js';
@@ -768,10 +768,9 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
       // gesture) and exports while the dialog is open.
       await runChartDownload({
         suggestedName,
-        // The platform method needs its window receiver.
-        showSaveFilePicker: window.showSaveFilePicker
-          ? window.showSaveFilePicker.bind(window)
-          : undefined,
+        // Electron: anchor only (one Save As via will-download);
+        // browser: bound picker. See pickSaveFilePicker.
+        showSaveFilePicker: pickSaveFilePicker(window),
         onPickerRefused: (e) => console.warn(
           'Save As picker refused; falling back to a plain download:', e),
         exportBlob: () => createChartPngBlob({

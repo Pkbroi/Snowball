@@ -364,6 +364,35 @@ test.describe('Chart download (full-quality PNG with markers)', () => {
     await expect(page.locator('[data-testid="ann-mark"]')).toHaveCount(5);
   });
 
+  // Reported 2027-01-01: TWO Save dialogs one after another in
+  // the packaged app — picker dialog accepted a name, then
+  // createWritable refused and the anchor fallback showed
+  // will-download's dialog again. With the Electron preload
+  // bridge present the picker must never open: exactly one
+  // download (one Save As) per click.
+  test('Electron bridge: picker never opens, exactly one download', async ({ page }, testInfo) => {
+    test.setTimeout(180000);
+    await page.addInitScript(() => {
+      window.snowballDownloads = { onDone: () => () => {} };
+      window.__pickerCalls = 0;
+      window.showSaveFilePicker = async () => {
+        window.__pickerCalls++;
+        return { createWritable: async () => { throw new DOMException('Refused.', 'NotAllowedError'); } };
+      };
+    });
+    const dialogs = collectDialogs(page);
+    await openLightboxWithChart(page, testInfo);
+    let downloads = 0;
+    page.on('download', () => { downloads++; });
+    const { download, buf } = await downloadViaAnchor(page, testInfo, 'electron-one-dialog.png');
+    expect(download.suggestedFilename()).toMatch(/^Snowball .*\.png$/);
+    expect(pngDimensions(buf)).toEqual({ width: 2560, height: 1440 });
+    await page.waitForTimeout(1000);
+    expect(downloads).toBe(1);
+    expect(await page.evaluate(() => window.__pickerCalls)).toBe(0);
+    expect(dialogs).toEqual([]);
+  });
+
   test('without the dialog API it falls back to a Downloads-folder download', async ({ page }, testInfo) => {
     await page.addInitScript(() => {
       window.showSaveFilePicker = undefined;

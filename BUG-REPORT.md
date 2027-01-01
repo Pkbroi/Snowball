@@ -3915,3 +3915,23 @@ Playwright chart-download 11/11.
 Targeted MED23 1/1, export-displayable 1/1. Build +
 verify-dist OK (25 assets), lint 0 errors / 23 warnings =
 baseline. Not pushed, no exe (parent ships).
+
+## Double Save dialog on chart download (2027-01-01, head d4f20bb3)
+
+Reported: clicking download showed two Save dialogs one after
+another; saving once brought the same dialog again. Root cause:
+in the packaged Electron app `showSaveFilePicker` opens its
+dialog and accepts a filename, then `createWritable` is refused
+(deny-all permissions), and the previous fix's anchor fallback
+showed will-download's Save As as a second dialog. Fix: when
+the Electron preload bridge (`window.snowballDownloads`) is
+present, the picker is never opened — anchor download only,
+exactly one will-download Save As per click
+(`pickSaveFilePicker`). In a plain browser, picker refusal
+before any handle still falls back to anchor; once a handle
+exists (dialog shown) no fallback runs on createWritable/write
+failure (staged write error instead), so no second dialog on
+any path. Cancel stays silent. Tests: unit +1 (27 in
+chartDownload.test.js; createWritable-refusal now asserts no
+anchor), Playwright Electron-bridge spec counts picker calls 0
+and downloads exactly 1.

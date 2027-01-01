@@ -6,7 +6,7 @@
 // a strict img.decode() could reject a displayable legacy chart.
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
-  runChartDownload, createChartPngBlob, writeBlobToHandle, downloadErrorMessage,
+  runChartDownload, pickSaveFilePicker, createChartPngBlob, writeBlobToHandle, downloadErrorMessage,
 } from './chartDownload.js';
 import { loadChartImage, exportChartPng, chartDownloadError } from './exportChart.js';
 
@@ -314,16 +314,31 @@ describe('runChartDownload (picker refusal fallback)', () => {
     expect(anchorDownload).not.toHaveBeenCalled();
   });
 
-  it('createWritable permission refusal (before any write) falls back to anchor', async () => {
+  it('createWritable refusal after dialog shown: NO fallback (no second Save dialog)', async () => {
     const handle = {
       createWritable: async () => { throw refusal('NotAllowedError'); },
     };
     const anchorDownload = vi.fn();
-    const out = await runChartDownload({
+    const err = await runChartDownload({
       ...base(), anchorDownload, showSaveFilePicker: async () => handle,
-    });
-    expect(out.status).toBe('fallback');
-    expect(anchorDownload).toHaveBeenCalledTimes(1);
+    }).catch((e) => e);
+    expect(err.stage).toBe('write');
+    expect(anchorDownload).not.toHaveBeenCalled();
+  });
+
+  it('pickSaveFilePicker: Electron bridge means anchor-only, browser binds picker', () => {
+    const picker = vi.fn();
+    const win = { showSaveFilePicker: picker };
+    const bound = pickSaveFilePicker(win);
+    bound({ suggestedName: 'x.png' });
+    expect(picker).toHaveBeenCalledTimes(1);
+    expect(picker.mock.instances[0]).toBe(win);
+    // Packaged app: preload bridge present -> picker never opened,
+    // so will-download shows the only Save As dialog.
+    expect(pickSaveFilePicker({ ...win, snowballDownloads: { onDone: () => {} } }))
+      .toBeUndefined();
+    expect(pickSaveFilePicker({})).toBeUndefined();
+    expect(pickSaveFilePicker(undefined)).toBeUndefined();
   });
 
   it('anchor download failing is the write stage', async () => {
