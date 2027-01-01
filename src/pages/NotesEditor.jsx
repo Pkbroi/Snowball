@@ -158,6 +158,35 @@ function ImageResizeHandler({ quillRef }) {
           startH = activeImg.offsetHeight || activeImg.naturalHeight || 150;
         });
 
+        // Round 27: keyboard resize — the bottom-right handle is
+        // the one Tab stop; Left/Right (or Up/Down) resize by
+        // 10px (Shift = 1px), keeping proportions, persisted
+        // through the same Quill path as a drag.
+        if (key === 'se') {
+          h.tabIndex = 0;
+          h.setAttribute('role', 'button');
+          h.setAttribute('aria-label', 'Resize picture — arrow keys resize, Shift for fine steps');
+          h.title = 'Drag or use arrow keys to resize picture';
+          h.dataset.testid = 'notes-img-resize-handle';
+          h.addEventListener('keydown', (e) => {
+            if (!activeImg || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const step = (e.shiftKey ? 1 : 10)
+              * ((e.key === 'ArrowRight' || e.key === 'ArrowDown') ? 1 : -1);
+            const curW = activeImg.offsetWidth || activeImg.naturalWidth || 200;
+            const curH = activeImg.offsetHeight || activeImg.naturalHeight || 150;
+            const ratio = curW / curH;
+            const newW = Math.max(20, curW + step);
+            const newH = Math.max(20, newW / ratio);
+            activeImg.style.width = `${newW}px`;
+            activeImg.style.height = `${newH}px`;
+            positionOverlay(activeImg);
+            if (overlay?._label) overlay._label.textContent = `${Math.round(newW)} × ${Math.round(newH)}`;
+            persistSize();
+          });
+        }
+
         overlay.appendChild(h);
       });
 
@@ -239,29 +268,33 @@ function ImageResizeHandler({ quillRef }) {
       }
     };
 
+    // Persist the live size through Quill: a width/height set
+    // directly on the img's style is not part of Quill's Delta, so
+    // it is lost on reload — but the image blot stores width/height
+    // as attributes, which Quill saves with the notes. Apply both,
+    // then re-point at the live node in case the editor rebuilt it.
+    const persistSize = () => {
+      try {
+        const blot = Quill.find(activeImg);
+        if (quill && blot) {
+          const index = quill.getIndex(blot);
+          const w = `${Math.round(activeImg.offsetWidth)}`;
+          const h = `${Math.round(activeImg.offsetHeight)}`;
+          quill.formatText(index, 1, 'width', w);
+          quill.formatText(index, 1, 'height', h);
+          const leaf = quill.getLeaf(index);
+          if (leaf && leaf[0] && leaf[0].domNode) {
+            activeImg = leaf[0].domNode;
+            positionOverlay(activeImg);
+          }
+        }
+      } catch { /* keep the live size; saving stays best-effort */ }
+    };
+
     const onMouseUp = () => {
       if (currentHandle && dragged && activeImg) {
         justDragged = true;
-        // Persist the new size through Quill: a width/height set directly
-        // on the img's style is not part of Quill's Delta, so it is lost
-        // on reload — but the image blot stores width/height as attributes,
-        // which Quill saves with the notes. Apply both, then re-point at
-        // the live node in case the editor rebuilt it.
-        try {
-          const blot = Quill.find(activeImg);
-          if (quill && blot) {
-            const index = quill.getIndex(blot);
-            const w = `${Math.round(activeImg.offsetWidth)}`;
-            const h = `${Math.round(activeImg.offsetHeight)}`;
-            quill.formatText(index, 1, 'width', w);
-            quill.formatText(index, 1, 'height', h);
-            const leaf = quill.getLeaf(index);
-            if (leaf && leaf[0] && leaf[0].domNode) {
-              activeImg = leaf[0].domNode;
-              positionOverlay(activeImg);
-            }
-          }
-        } catch { /* keep the drag's live size; saving stays best-effort */ }
+        persistSize();
       }
       currentHandle = null;
       dragged = false;
@@ -387,7 +420,12 @@ export default function NotesEditor({ quillRef, value, onChange, autoFocus, dayK
     return () => { cancelled = true; if (timer) clearTimeout(timer); };
   }, [dayKey, quillRef]);
   const handleChange = (content, delta, source, editor) => {
-    if (suppressEchoRef.current) return; // day-swap echo, not an edit
+    // Round 27: suppress only the swap's own echo (Quill source
+    // 'api' from dangerouslyPasteHTML). A user keystroke landing
+    // inside the 0ms suppression window used to miss the save
+    // path until the next keystroke; user-source changes always
+    // save.
+    if (suppressEchoRef.current && source !== 'user') return;
     onChange(content, delta, source, editor);
   };
   useEffect(() => {

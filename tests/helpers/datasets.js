@@ -58,3 +58,29 @@ export async function closeMenu(page) {
   if ((await backdrop.count()) > 0) await backdrop.dispatchEvent('click');
   await expect(page.getByTestId('dataset-menu')).toHaveCount(0);
 }
+
+// Round 28 C2 seed hardening: the event-search / round-23 seeds used
+// to click add-week, sleep 500 ms, reload and wait for a week row —
+// ledgered as a "2027 rollover" failure, but rerun on 2027-01-01
+// (real clock, trace on) passed 5/5: nothing in the seed path reads
+// the calendar year. The real brittleness was the sleep + assuming
+// reload lands on the journal. These helpers pin the intended
+// dataset explicitly (the documented fresh-profile default, Nifty
+// 50 / 2026 — see DEFAULT_DATASET) and wait on journal-ready
+// controls instead of sleeping, so the seed is year-agnostic: it
+// passes whatever the wall clock says, and fails loudly naming the
+// dataset if the default ever changes on purpose.
+export async function expectJournalReady(page) {
+  await expect(page.getByTestId('add-week-btn')).toBeVisible({ timeout: 30000 });
+  await expect(page.locator('[data-testid^="week-row-"]').first())
+    .toBeVisible({ timeout: 30000 });
+}
+
+export async function seedDefaultJournalWeek(page) {
+  await page.goto('/');
+  await expect(page.getByTestId('add-week-btn')).toBeVisible({ timeout: 30000 });
+  await expectCurrentIndex(page, 'Nifty 50');
+  await expect(page.getByTestId('dataset-year-select')).toHaveValue('2026');
+  await page.getByTestId('add-week-btn').click();
+  await expectJournalReady(page);
+}

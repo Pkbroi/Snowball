@@ -6,7 +6,13 @@ test.describe('Index / Year datasets', () => {
     await page.goto('/');
   });
 
-  test('defaults to Nifty 50 / 2026 with the index list in the header button', async ({ page }) => {
+  // Round 28 C2: this pins the DOCUMENTED default, it does not mask
+  // a rollover bug. DEFAULT_DATASET (2026) is the legacy-migration /
+  // damaged-registry / delete-last fallback as well as the fresh-
+  // install journal; changing it to the calendar year is the open
+  // 2027-rollover product choice. If that choice is made, this test
+  // changes with it — deliberately, in the same commit.
+  test('fresh profile defaults to the pinned Nifty 50 / 2026 (rollover choice open)', async ({ page }) => {
     await expectCurrentIndex(page, 'Nifty 50');
     await expect(page.getByTestId('dataset-year-select')).toHaveValue('2026');
     // The dataset button sits between the search bar and the year pill.

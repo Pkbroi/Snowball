@@ -273,9 +273,29 @@ const EventCell = memo(function EventCell({
 
   const ann = isImage && Array.isArray(cell.ann) ? cell.ann : null;
   const detailTags = cellDetail(cell).tags;
-  const notesStyle = colIndex === 0
+  // Round 27: keyed on ROLE + position — after the first notes
+  // column is deleted, a chart column landing at index 0 used to
+  // inherit the notes column's larger text.
+  const notesStyle = role === 'notes' && colIndex === 0
     ? 'p-3 font-bold text-white text-[14px] leading-5 whitespace-pre-wrap break-words overflow-hidden'
     : 'p-3 font-bold text-white text-[13px] leading-snug whitespace-pre-wrap break-words overflow-hidden';
+  // Round 27: the text-cell aria-label embedded the full unbounded
+  // cell text; cap it (the full text is one Enter away).
+  const ariaText = cell?.t === 'text' && typeof cell.v === 'string'
+    ? (cell.v.length > 120 ? `${cell.v.slice(0, 120)}…` : cell.v)
+    : '';
+  // Round 27: text-edit Escape cancels — remember the value the
+  // edit started from so Escape can restore it (every keystroke
+  // already saved, so blur alone committed).
+  const editStartRef = useRef(null);
+  useEffect(() => {
+    if (isEditing) {
+      if (editStartRef.current === null) {
+        editStartRef.current = cell?.t === 'text' && typeof cell.v === 'string' ? cell.v : '';
+      }
+    } else editStartRef.current = null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isEditing]);
   // Round 23 B11: a picture cell whose thumb has not landed shows
   // the journal skeleton (never blank glass, never "No Trade");
   // mounted imgs are eager with a visible/overscan priority split,
@@ -322,7 +342,7 @@ const EventCell = memo(function EventCell({
       aria-label={isImage
         ? `Row ${rowIndex + 1} column ${colIndex + 1}${heading ? `, ${heading}` : ''}, picture${detailTags.length ? `, tags ${detailTags.join(', ')}` : ''}${ann?.length ? ` with ${ann.length} mark${ann.length === 1 ? '' : 's'}` : ''}. Press Enter to open, Delete to remove, Shift+F10 for row and column options`
         : cell?.t === 'text'
-          ? `Row ${rowIndex + 1} column ${colIndex + 1}${heading ? `, ${heading}` : ''}: ${cell.v}. Press Enter to ${role === 'chart' ? 'open detail' : 'edit'}, Shift+F10 for row and column options`
+          ? `Row ${rowIndex + 1} column ${colIndex + 1}${heading ? `, ${heading}` : ''}: ${ariaText}. Press Enter to ${role === 'chart' ? 'open detail' : 'edit'}, Shift+F10 for row and column options`
           : `Row ${rowIndex + 1} column ${colIndex + 1}${heading ? `, ${heading}` : ''}, empty ${role}. Press Enter to ${role === 'chart' ? 'open detail' : 'type'}, Shift+F10 for row and column options`}
       className={`${role === 'chart' ? 'glass-cell p-1' : ''} relative shrink-0 border-r border-b border-[#262626] bg-black overflow-hidden outline-none hover:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.3)] ${matches || isDragOver || isSelected ? 'ring-2 ring-inset ring-[#2962ff] z-10' : ''}`}
       // Inline shadow: .glass-cell's box-shadow (later in
@@ -336,7 +356,10 @@ const EventCell = memo(function EventCell({
       onContextMenu={(e) => handlers.cellContextMenu(e, rowId, colId)}
       onKeyDown={(e) => {
         if (openMenuFromKeyboard(e, (ev) => handlers.cellContextMenu(ev, rowId, colId))) return;
-        if ((e.key === 'Delete' || e.key === 'Backspace') && isSelected && isImage) {
+        // Round 27: Delete works on the FOCUSED picture (arrow-key
+        // / search-jump arrival), not only a mouse-selected one —
+        // the aria-label always advertised it.
+        if ((e.key === 'Delete' || e.key === 'Backspace') && isImage) {
           e.preventDefault(); handlers.deletePicture(rowId, colId); return;
         }
         if (e.altKey && !locked && e.key.startsWith('Arrow')) {
@@ -362,7 +385,17 @@ const EventCell = memo(function EventCell({
           onBlur={() => handlers.finishEditing()}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.currentTarget.blur(); }
-            if (e.key === 'Escape') e.currentTarget.blur();
+            else if (e.key === 'Escape') {
+              // Cancel, not commit: restore the starting value,
+              // then blur (finishEditing saves the restored grid).
+              e.preventDefault(); e.stopPropagation();
+              if (editStartRef.current !== null) handlers.editText(rowId, colId, editStartRef.current);
+              e.currentTarget.blur();
+            }
+            // Alt+Arrow (cell resize) and Shift+F10 (context menu)
+            // belong to the cell, not the editor — while typing
+            // they must not bubble out and resize/open the menu.
+            else if (e.altKey || e.key === 'F10' || e.key === 'ContextMenu') e.stopPropagation();
           }}
           className={`w-full h-full bg-transparent resize-none outline-none block ${notesStyle}`}
         />
@@ -378,7 +411,7 @@ const EventCell = memo(function EventCell({
             )}
         </div>
       ) : isImage ? imageBlock
-      : cell?.t === 'text' ? <div className={`w-full h-full ${notesStyle}`}>{cell.v}</div>
+      : cell?.t === 'text' ? <div className={`w-full h-full selectable ${notesStyle}`}>{cell.v}</div>
       : null}
       {isSelected && isImage && (() => {
         const scale = natural ? Math.min(colW / natural.w, rowH / natural.h) : null;
@@ -386,6 +419,7 @@ const EventCell = memo(function EventCell({
         const picH = natural ? natural.h * scale : rowH;
         return (
           <button
+            tabIndex={-1}
             data-testid={`event-cell-del-img-${rowId}-${colId}`}
             title="Delete picture" aria-label="Delete picture"
             onClick={(e) => { e.stopPropagation(); handlers.deletePicture(rowId, colId); }}
@@ -485,6 +519,12 @@ function EventDetail({ cellKey, cell, url, thumbUrl, zoom, heading = '', onStep,
   const frameRef = useRef(null);
   const [frameSize, setFrameSize] = useState(null);
   const quillRef = useRef(null);
+  // Round 26 B-M4: this component is keyed by cell — stepping to
+  // another chart unmounts it. A notes image drop still converting
+  // at that moment must not insert into whatever editor is current
+  // when it lands (TradeDetail's drop-day guard, event form).
+  const mountedRef = useRef(true);
+  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
   const isImage = cell?.t === 'image' && !cell.empty;
   const ann = isImage && Array.isArray(cell.ann) ? cell.ann : [];
   const setTags = (tags) => onUpdateDetail({ ...detail, tags });
@@ -565,7 +605,7 @@ function EventDetail({ cellKey, cell, url, thumbUrl, zoom, heading = '', onStep,
       <div className="flex flex-wrap items-center gap-2" data-testid="event-detail-tags">
         {detail.tags.map((tag, i) => (
           <span key={`${tag}-${i}`} data-testid={`event-detail-tag-${tag}`} title="Right-click to edit tag"
-            className="bg-black text-white font-black text-[12px] rounded-full pl-3 pr-1.5 py-1 border border-white/20 flex items-center gap-1"
+            className="selectable bg-black text-white font-black text-[12px] rounded-full pl-3 pr-1.5 py-1 border border-white/20 flex items-center gap-1"
             onContextMenu={(e) => { e.preventDefault(); editingTagRef.current = i; setEditingTag(i); }}>
             {editingTag === i ? (
               <input autoFocus defaultValue={tag} aria-label={`Edit tag ${tag}`} data-testid="event-detail-tag-edit"
@@ -602,12 +642,20 @@ function EventDetail({ cellKey, cell, url, thumbUrl, zoom, heading = '', onStep,
           if (!file) return;
           e.preventDefault();
           e.stopPropagation();
+          // B-M4: capture this cell + editor; bail if the detail
+          // stepped away (unmounted) or the editor was replaced
+          // while validation/conversion ran.
+          const dropCellKey = cellKey;
+          const dropEditor = quillRef.current?.getEditor?.() ?? null;
+          const stillThisCell = () => mountedRef.current && dropCellKey === cellKey
+            && (quillRef.current?.getEditor?.() ?? null) === dropEditor;
           if (!(await validateDecodableImage(file).catch(() => false))) {
-            alert('That file is not a valid image. Please choose another file.');
+            if (stillThisCell()) alert('That file is not a valid image. Please choose another file.');
             return;
           }
+          if (!stillThisCell()) return;
           const dataUrl = await fileToDataUrl(file).catch(() => null);
-          if (!dataUrl) return;
+          if (!dataUrl || !stillThisCell()) return;
           const quill = quillRef.current?.getEditor();
           if (quill) {
             const range = quill.getSelection(true) || { index: quill.getLength() };
@@ -657,7 +705,11 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   // row window expanded contiguously, mounting everything between
   // the viewport and a selected picture). kbNav scrolls + retries
   // for unmounted target cells, which then enter the window.
-  const [win, setWin] = useState({ rows: { start: 0, end: 80 }, cols: { start: 0, end: 50 } });
+  // Round 27 B-M1: seed EMPTY — the old 80x50 seed mounted up to
+  // 4,000 cells for one frame on a big grid before the rAF window
+  // recompute shrank it to the 900 budget. The load handler below
+  // computes the real first window synchronously with the grid.
+  const [win, setWin] = useState({ rows: { start: 0, end: 0 }, cols: { start: 0, end: 0 } });
   const gridBodyRef = useRef(null);
   const [lightboxOriginalEntry, setLightboxOriginalEntry] = useState(null); // { key, url }
   const [lightboxOriginalSettledKey, setLightboxOriginalSettledKey] = useState(null);
@@ -850,6 +902,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     setLightboxCell(null);
     setDetailCell(null);
     setDetailMediumUrls({});
+    setWin({ rows: { start: 0, end: 0 }, cols: { start: 0, end: 0 } }); // B-M1
     setReturnCell(null);
     detailScrollRef.current = null;
     pendingReturnRef.current = null;
@@ -868,6 +921,26 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       // save persists the cut.
       const warnings = [];
       const clean = sanitizeEventGrid(g, (m) => warnings.push(m));
+      // B-M1: first window computed NOW (budget-capped), in the
+      // same batch as the grid, so the first cell render is
+      // already windowed. Geometry is the viewport at the origin;
+      // the scroll-driven recompute corrects it next frame if the
+      // restored scroll place is elsewhere.
+      {
+        const z = zoomRef.current || 1;
+        const rp = prefixSums(clean.rows.map((r) => r.h));
+        const cp = prefixSums(clean.cols.map((c) => c.w));
+        if (clean.rows.length * clean.cols.length <= EVENT_CELL_BUDGET) {
+          setWin({ rows: { start: 0, end: clean.rows.length }, cols: { start: 0, end: clean.cols.length } });
+        } else {
+          const { rows, cols } = gridWindow(rp, cp, {
+            top: 0, left: 0,
+            bottom: (typeof window !== 'undefined' ? window.innerHeight : 900) / z,
+            right: (typeof window !== 'undefined' ? window.innerWidth : 1400) / z,
+          });
+          setWin({ rows, cols });
+        }
+      }
       applyGrid(clean);
       if (warnings.length) alert(warnings.join('\n\n'));
       // Round 23 B7: reload while detail was open returns to that
@@ -1280,7 +1353,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     const m = menuRef.current;
     if (!m) return;
     const g = gridRef.current;
-    if (!g) return;
+    if (!g || g.locked) return; // round 26 A5: lock guard in the callback, not only the menu button
     if (g.cols.length >= MAX_COLS) { // round 23 B10: cap feedback
       setMenu(null);
       alert(`This event already has the maximum ${MAX_COLS} columns.`);
@@ -1288,6 +1361,12 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     }
     const idx = g.cols.findIndex((c) => c.id === m.colId);
     if (idx < 0) return;
+    // A5: notes-edge side block in the callback too (menu title
+    // explains it; a programmatic caller must not insert outside
+    // a notes edge column).
+    if ((side === 'left' && idx === 0 && colRoleOf(g.cols[0], 0, g.cols.length) === 'notes')
+      || (side === 'right' && idx === g.cols.length - 1
+        && colRoleOf(g.cols[idx], idx, g.cols.length) === 'notes')) return;
     // A new column is a chart column landing exactly on the
     // side asked for — except outside a notes edge column,
     // where the menu disables that side (notes stay outermost
@@ -1313,7 +1392,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   const runStructuralDelete = useCallback(async (kind, targetId) => {
     if (structuralBusyRef.current) return;
     const startGrid = gridRef.current;
-    if (!startGrid) return;
+    if (!startGrid || startGrid.locked) return; // A5
     structuralBusyRef.current = true;
     try {
       const result = kind === 'col'
@@ -1378,34 +1457,67 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
 
   // Delete the column / row the right-clicked cell sits in. Both ask
   // first: a column or row holds every cell in it, pictures included.
+  // Round 27: after a structural delete, focus lands on a
+  // surviving neighbour cell (the opener cell is gone; returning
+  // focus to it dropped focus to <body>). Retries a few frames
+  // while the window remounts; a neighbour outside the window
+  // mounts via the returnCell keep segment.
+  const focusAfterStructuralDelete = useCallback((rowId, colId) => {
+    if (!rowId || !colId) return;
+    setReturnCell({ rowId, colId });
+    let tries = 0;
+    const attempt = () => {
+      const el = cellElsRef.current.get(`${rowId}|${colId}`)
+        || document.querySelector(`[data-testid="event-cell-${rowId}-${colId}"]`);
+      if (el) {
+        el.focus();
+        el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        setReturnCell((cur) => (cur?.rowId === rowId && cur?.colId === colId ? null : cur));
+        return;
+      }
+      if (++tries < 30) requestAnimationFrame(attempt);
+      else setReturnCell((cur) => (cur?.rowId === rowId && cur?.colId === colId ? null : cur));
+    };
+    requestAnimationFrame(attempt);
+  }, []);
+
   const deleteColumn = useCallback(async () => {
     const m = menuRef.current;
     if (!m || structuralBusyRef.current) return;
     const g = gridRef.current;
-    if (!g) return;
+    if (!g || g.locked) return; // A5
     // Only the last remaining column is protected; roles are
     // stamped by the delete, so detail is never stranded.
     if (columnDeleteBlock(g.cols, g.rows, m.colId)) return;
     if (!window.confirm('Delete this column? All cells in the column, including pictures, will be permanently deleted.')) return;
-    const { colId } = m;
+    const { colId, rowId } = m;
+    // Neighbour that survives: next column, else previous; same
+    // row when the menu came from a cell, else the first row.
+    const colIdx = g.cols.findIndex((c) => c.id === colId);
+    const neighbourCol = g.cols[colIdx + 1] ?? g.cols[colIdx - 1];
+    const neighbourRowId = rowId && g.rows.some((r) => r.id === rowId) ? rowId : g.rows[0]?.id;
     setMenu(null);
     setSelected(null);
     if (editingRef.current?.colId === colId) setEditing(null);
     await runStructuralDelete('col', colId);
-  }, [runStructuralDelete]);
+    if (neighbourCol && neighbourRowId) focusAfterStructuralDelete(neighbourRowId, neighbourCol.id);
+  }, [runStructuralDelete, focusAfterStructuralDelete]);
 
   const deleteRow = useCallback(async () => {
     const m = menuRef.current;
     if (!m || structuralBusyRef.current) return;
     const g = gridRef.current;
-    if (!g || g.rows.length <= 1) return;
+    if (!g || g.locked || g.rows.length <= 1) return; // A5
     if (!window.confirm('Delete this row? All cells in the row, including pictures, will be permanently deleted.')) return;
-    const { rowId } = m;
+    const { rowId, colId } = m;
+    const rowIdx = g.rows.findIndex((r) => r.id === rowId);
+    const neighbourRow = g.rows[rowIdx + 1] ?? g.rows[rowIdx - 1];
     setMenu(null);
     setSelected(null);
     if (editingRef.current?.rowId === rowId) setEditing(null);
     await runStructuralDelete('row', rowId);
-  }, [runStructuralDelete]);
+    if (neighbourRow && colId) focusAfterStructuralDelete(neighbourRow.id, colId);
+  }, [runStructuralDelete, focusAfterStructuralDelete]);
 
   // Delete the selected picture (the × on a selected picture cell).
   // Asks first, like the column/row deletes.
@@ -1664,8 +1776,11 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     cellContextMenu: (e, rowId, colId) => {
       e.preventDefault();
       setMenu({
-        x: Math.min(e.clientX, window.innerWidth - 220),
-        y: Math.min(e.clientY, window.innerHeight - 200),
+        // Round 27: clamp with a lower bound too — a viewport
+        // narrower than the assumed menu width put left/top
+        // negative, off-screen.
+        x: Math.max(8, Math.min(e.clientX, window.innerWidth - 220)),
+        y: Math.max(8, Math.min(e.clientY, window.innerHeight - 200)),
         rowId,
         colId,
       });
@@ -1675,8 +1790,8 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
     headingContextMenu: (e, colId) => {
       e.preventDefault();
       setMenu({
-        x: Math.min(e.clientX, window.innerWidth - 220),
-        y: Math.min(e.clientY, window.innerHeight - 200),
+        x: Math.max(8, Math.min(e.clientX, window.innerWidth - 220)),
+        y: Math.max(8, Math.min(e.clientY, window.innerHeight - 200)),
         rowId: null,
         colId,
         heading: true,
@@ -1727,11 +1842,23 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       if (gridRef.current) saveEventGrid(event.id, gridRef.current);
     },
     editHeading: (colId, heading) => {
+      // Round 26 B-M5: HeadingInput commits a pending draft on
+      // unmount — deleting the column/event (or switching event,
+      // whose default column ids collide) while the debounce was
+      // pending used to schedule a save for a grid/column that no
+      // longer exists. Only commit onto this event's still-present
+      // column, and only when the heading actually changed.
+      if (eventIdRef.current !== event.id) return;
       const g = gridRef.current; if (!g) return;
+      const col = g.cols.find((c) => c.id === colId);
+      if (!col || (typeof col.heading === 'string' ? col.heading : '') === heading) return;
       const next = { ...g, cols: g.cols.map((c) => (c.id === colId ? { ...c, heading } : c)) };
       applyGrid(next); scheduleEventGridSave(event.id, next);
     },
-    finishHeading: () => { if (gridRef.current) saveEventGrid(event.id, gridRef.current); },
+    finishHeading: () => {
+      if (eventIdRef.current !== event.id) return; // B-M5
+      if (gridRef.current) saveEventGrid(event.id, gridRef.current);
+    },
     imgLoaded: (key, w, h) => {
       queueImgNatural(key, w, h); // Package 2: coalesced per frame
     },
@@ -1763,6 +1890,16 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   const matchedHeadingIds = useMemo(() => new Set(
     searchMatches.filter((m) => m.kind === 'heading').map((m) => m.colId),
   ), [searchMatches]);
+  // Round 27: the jump index goes stale when edits shrink/move
+  // the match list — cycling then restarted from a meaningless
+  // position. The stored target must still BE the match at the
+  // stored index; otherwise the cycle restarts from the top.
+  const jumpTargetStillValid = searchJumpTarget != null
+    && searchJumpIndex >= 0 && searchJumpIndex < searchMatches.length
+    && searchMatches[searchJumpIndex].kind === searchJumpTarget.kind
+    && searchMatches[searchJumpIndex].rowId === searchJumpTarget.rowId
+    && searchMatches[searchJumpIndex].colId === searchJumpTarget.colId;
+  const effectiveJumpIndex = jumpTargetStillValid ? searchJumpIndex : -1;
 
   const updateDetail = useCallback((rowId, colId, detail) => {
     const g = gridRef.current; if (!g) return;
@@ -1838,9 +1975,9 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
   // first so the window itself also moves to the match.
   const jumpToSearchMatch = (dir) => {
     if (!searchMatches.length || !grid) return;
-    const nextIndex = searchJumpIndex < 0
+    const nextIndex = effectiveJumpIndex < 0
       ? (dir > 0 ? 0 : searchMatches.length - 1)
-      : ((searchJumpIndex + dir) % searchMatches.length + searchMatches.length) % searchMatches.length;
+      : ((effectiveJumpIndex + dir) % searchMatches.length + searchMatches.length) % searchMatches.length;
     const target = searchMatches[nextIndex];
     setSearchJump({ key: searchJumpKey, index: nextIndex, target });
     if (detailOpen) {
@@ -1853,6 +1990,22 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       setDetailCell(null);
     }
     const token = ++searchJumpTokenRef.current;
+    // Round 27: a user pointer press or wheel during the retry
+    // loop cancels the jump — it used to yank focus back for up
+    // to ~60 frames after the user clicked/scrolled elsewhere.
+    // (Presses on the jump buttons themselves start a fresh jump
+    // on click, superseding this token anyway.)
+    const cancelJump = (e) => {
+      if (e.target?.closest?.('[data-testid="event-search-prev"], [data-testid="event-search-next"]')) return;
+      if (searchJumpTokenRef.current === token) searchJumpTokenRef.current++;
+      cleanupCancel();
+    };
+    const cleanupCancel = () => {
+      document.removeEventListener('pointerdown', cancelJump, true);
+      document.removeEventListener('wheel', cancelJump, true);
+    };
+    document.addEventListener('pointerdown', cancelJump, true);
+    document.addEventListener('wheel', cancelJump, true);
     let attempts = 0;
     let geometryScrolled = false;
     const lookup = () => (target.kind === 'heading'
@@ -1882,15 +2035,20 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
       return true;
     };
     const attempt = () => {
-      if (searchJumpTokenRef.current !== token || searchJumpKeyRef.current !== searchJumpKey) return;
+      if (searchJumpTokenRef.current !== token || searchJumpKeyRef.current !== searchJumpKey) {
+        cleanupCancel();
+        return;
+      }
       const el = lookup();
       if (el) {
         el.scrollIntoView({ block: 'center', inline: 'center' });
         el.focus({ preventScroll: true });
+        cleanupCancel();
         return;
       }
       if (!geometryScrolled) geometryScrolled = scrollGeometry();
       if (++attempts < 60) requestAnimationFrame(attempt);
+      else cleanupCancel();
     };
     requestAnimationFrame(attempt);
   };
@@ -1956,8 +2114,8 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
             className="flex items-center gap-2 rounded-full border border-[#2962ff] bg-black px-3 py-1 text-[12px] font-bold text-white whitespace-nowrap">
             <span aria-live="polite">{searchMatches.length} {searchMatches.length === 1 ? 'match' : 'matches'}</span>
             <span aria-hidden="true" className="text-white/50 font-bold">heading · detail notes · tags</span>
-            {searchJumpIndex >= 0 && searchMatches.length > 0 && (
-              <span className="sr-only" aria-live="polite">Match {Math.min(searchJumpIndex + 1, searchMatches.length)} of {searchMatches.length}</span>
+            {effectiveJumpIndex >= 0 && searchMatches.length > 0 && (
+              <span className="sr-only" aria-live="polite">Match {effectiveJumpIndex + 1} of {searchMatches.length}</span>
             )}
             <button data-testid="event-search-prev" disabled={!searchMatches.length}
               aria-label="Previous search match" title="Previous search match"
@@ -1975,11 +2133,16 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
         )}
         {detailOpen && (
           <>
+            {/* Round 27: aria-disabled, not disabled — disabling the
+                focused button at the first/last chart dropped focus
+                to <body> and killed arrow stepping. */}
             <span className="flex-1" />
-            <button data-testid="event-detail-prev" disabled={!detailHasPrev} onClick={() => stepDetail(-1)} aria-label="Previous chart"
-              className="bg-[#050505] text-white font-black rounded-full w-9 h-9 border border-white/20 disabled:opacity-30">←</button>
-            <button data-testid="event-detail-next" disabled={!detailHasNext} onClick={() => stepDetail(1)} aria-label="Next chart"
-              className="bg-[#050505] text-white font-black rounded-full w-9 h-9 border border-white/20 disabled:opacity-30">→</button>
+            <button data-testid="event-detail-prev" aria-disabled={!detailHasPrev || undefined} onClick={() => { if (detailHasPrev) stepDetail(-1); }} aria-label="Previous chart"
+              onKeyDown={(e) => { if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); stepDetail(e.key === 'ArrowLeft' ? -1 : 1); } }}
+              className={`bg-[#050505] text-white font-black rounded-full w-9 h-9 border border-white/20 ${detailHasPrev ? '' : 'opacity-30 cursor-not-allowed'}`}>←</button>
+            <button data-testid="event-detail-next" aria-disabled={!detailHasNext || undefined} onClick={() => { if (detailHasNext) stepDetail(1); }} aria-label="Next chart"
+              onKeyDown={(e) => { if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); stepDetail(e.key === 'ArrowLeft' ? -1 : 1); } }}
+              className={`bg-[#050505] text-white font-black rounded-full w-9 h-9 border border-white/20 ${detailHasNext ? '' : 'opacity-30 cursor-not-allowed'}`}>→</button>
           </>
         )}
       </div>
@@ -2211,7 +2374,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
               role="menuitem" data-testid="ev-ctx-del-col"
               disabled={locked || !!delBlock}
               title={locked ? 'Locked — unlock to adjust rows/columns' : (delBlock ?? undefined)}
-              onClick={() => { deleteColumn(); closeEvMenuAndReturn(); }}
+              onClick={() => { deleteColumn(); }}
               className="flex w-full items-center rounded-full border border-[#262626] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
               style={{ fontSize: '14px' }}
             >
@@ -2224,7 +2387,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
                   role="menuitem" data-testid="ev-ctx-del-row"
                   disabled={locked || (grid?.rows.length ?? 0) <= 1}
                   title={locked ? 'Locked — unlock to adjust rows/columns' : (grid?.rows.length ?? 0) <= 1 ? 'Cannot delete the last row' : undefined}
-                  onClick={() => { deleteRow(); closeEvMenuAndReturn(); }}
+                  onClick={() => { deleteRow(); }}
                   className="flex w-full items-center rounded-full border border-[#262626] px-4 py-1.5 text-left font-label-md font-bold text-white hover:bg-[#2f2f2f] transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
                   style={{ fontSize: '14px' }}
                 >

@@ -1,10 +1,10 @@
-const { app, BrowserWindow, dialog, Menu, powerSaveBlocker, screen, session, shell } = require('electron');
+const { app, BrowserWindow, dialog, Menu, powerMonitor, powerSaveBlocker, screen, session, shell } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const {
   MIN_WIDTH, MIN_HEIGHT, isAppUrl, externalHttpsUrl, menuTemplate,
   isBlockedShortcut, resolveWindowState, crashDecision,
-  gpuFlagDecision, downloadDecision,
+  gpuFlagDecision, downloadDecision, sleepBlockerDecision,
 } = require('./main-helpers.cjs');
 
 const isDev = !app.isPackaged;
@@ -209,25 +209,42 @@ function createWindow() {
   mainWindow.webContents.on('will-attach-webview', (event) => event.preventDefault());
 
   // Prevent display sleep only while the window is FOCUSED and
-  // visible (round 21 C-M6: an unfocused journal left open used to
-  // hold the display awake indefinitely — battery/fan cost for a
-  // window nobody is looking at).
+  // visible (round 21 C-M6) AND the system is not long-idle
+  // (round 28 C10: a focused-but-unattended journal held the
+  // display awake indefinitely; after 30 min without input
+  // anywhere the OS sleep policy takes over, and the next input
+  // re-arms the blocker on the poll below).
   let blocker = null;
-  const startBlocker = () => {
-    if (blocker == null || !powerSaveBlocker.isStarted(blocker)) {
-      blocker = powerSaveBlocker.start('prevent-display-sleep');
-    }
-  };
   const stopBlocker = () => {
     if (blocker != null && powerSaveBlocker.isStarted(blocker)) powerSaveBlocker.stop(blocker);
     blocker = null;
   };
-  if (mainWindow.isFocused()) startBlocker();
-  mainWindow.on('focus', startBlocker);
-  mainWindow.on('blur', stopBlocker);
-  mainWindow.on('minimize', stopBlocker);
-  mainWindow.on('hide', stopBlocker);
-  mainWindow.on('closed', stopBlocker);
+  const updateBlocker = () => {
+    if (mainWindow.isDestroyed()) { stopBlocker(); return; }
+    let idleSeconds = null;
+    try { idleSeconds = powerMonitor.getSystemIdleTime(); } catch { /* keep round-21 scope */ }
+    const want = sleepBlockerDecision({
+      focused: mainWindow.isFocused(),
+      visible: mainWindow.isVisible(),
+      minimized: mainWindow.isMinimized(),
+      idleSeconds,
+    });
+    if (want && (blocker == null || !powerSaveBlocker.isStarted(blocker))) {
+      blocker = powerSaveBlocker.start('prevent-display-sleep');
+    } else if (!want) {
+      stopBlocker();
+    }
+  };
+  updateBlocker();
+  mainWindow.on('focus', updateBlocker);
+  mainWindow.on('blur', updateBlocker);
+  mainWindow.on('minimize', updateBlocker);
+  mainWindow.on('restore', updateBlocker);
+  mainWindow.on('show', updateBlocker);
+  mainWindow.on('hide', updateBlocker);
+  const blockerPoll = setInterval(updateBlocker, 60000);
+  if (typeof blockerPoll.unref === 'function') blockerPoll.unref();
+  mainWindow.on('closed', () => { clearInterval(blockerPoll); stopBlocker(); });
 
   // LOW 41: crashed renderer offers Reload (data is in IndexedDB).
   // Round 16 loop guard: repeat crashes default to Close.
@@ -256,7 +273,7 @@ function createWindow() {
   });
 
   if (isDev && !loadDist) {
-    mainWindow.loadURL('http://localhost:5173');
+    mainWindow.loadURL('http://127.0.0.1:5173');
     if (!process.env.SNOWBALL_USER_DATA) mainWindow.webContents.openDevTools();
   } else {
     // NEVER show a bare black window again: the v2 exe shipped without

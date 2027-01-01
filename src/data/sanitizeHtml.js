@@ -176,9 +176,13 @@ export const inlineBlobImages = async (html) => {
  *  value for a key supersedes its pending one; cancel(key)
  *  (a later non-blob edit saved directly) stops a stale
  *  conversion overwriting it. push returns a promise that
- *  resolves when that value was applied or superseded. */
+ *  resolves when that value was applied or superseded.
+ *  Round 26 B-M2: a conversion/apply failure calls the push's
+ *  onError (remarks shows Save failed) instead of vanishing —
+ *  and resolvers always settle, so one failure cannot wedge
+ *  the queue behind it. */
 export const createBlobInlineQueue = () => {
-  const pending = new Map(); // key -> { html, apply, resolvers }
+  const pending = new Map(); // key -> { html, apply, resolvers, onErrors }
   const generations = new Map(); // key -> cancel generation
   let converting = false;
   const pump = async () => {
@@ -191,7 +195,16 @@ export const createBlobInlineQueue = () => {
         let gen = generations.get(key) ?? 0;
         let current = entry;
         for (;;) {
-          const inlined = await inlineBlobImages(current.html);
+          let inlined;
+          try {
+            inlined = await inlineBlobImages(current.html);
+          } catch (err) {
+            if ((generations.get(key) ?? 0) === gen) {
+              for (const onError of current.onErrors) { try { onError(err); } catch { /* reporter must not wedge the queue */ } }
+            }
+            for (const resolve of current.resolvers) resolve();
+            break;
+          }
           const newer = pending.get(key);
           if (newer) {
             // Typed more (same key) during conversion: convert
@@ -199,11 +212,14 @@ export const createBlobInlineQueue = () => {
             pending.delete(key);
             gen = generations.get(key) ?? 0; // a cancel+repush is a fresh edit
             newer.resolvers.push(...current.resolvers);
+            newer.onErrors.push(...current.onErrors);
             current = newer;
             continue;
           }
           if ((generations.get(key) ?? 0) === gen) {
-            try { current.apply(inlined); } catch { /* save path reports its own failures */ }
+            try { current.apply(inlined); } catch (err) {
+              for (const onError of current.onErrors) { try { onError(err); } catch { /* as above */ } }
+            }
           }
           for (const resolve of current.resolvers) resolve();
           break;
@@ -214,15 +230,16 @@ export const createBlobInlineQueue = () => {
     }
   };
   return {
-    push(key, html, apply) {
+    push(key, html, apply, onError = null) {
       return new Promise((resolve) => {
         const existing = pending.get(key);
         if (existing) {
           existing.html = html;
           existing.apply = apply;
           existing.resolvers.push(resolve);
+          if (onError) existing.onErrors.push(onError);
         } else {
-          pending.set(key, { html, apply, resolvers: [resolve] });
+          pending.set(key, { html, apply, resolvers: [resolve], onErrors: onError ? [onError] : [] });
         }
         pump();
       });

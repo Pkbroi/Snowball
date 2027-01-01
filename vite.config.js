@@ -120,16 +120,59 @@ function packagedCsp() {
   };
 }
 
+/**
+ * Round 28 C9: modulepreload the WeeklyJournal chunk. It is the
+ * first screen on every launch (App.jsx already preloads the same
+ * import beside initStorage), but without this the chunk was only
+ * discovered after the index chunk parsed and React mounted, so
+ * its fetch/parse serialised behind both. The link is relative
+ * (./assets/…) like the jsx-runtime preload Vite emits itself, so
+ * file:// loading is unchanged; TradeDetail/EventGrid/Quill stay
+ * lazy. verify-dist pins the link's presence.
+ */
+function preloadWeeklyJournal() {
+  return {
+    name: 'preload-weekly-journal',
+    apply: 'build',
+    transformIndexHtml: {
+      order: 'post',
+      handler(html, ctx) {
+        const chunk = Object.keys(ctx.bundle || {})
+          .find((f) => /^assets\/WeeklyJournal-[^/]+\.js$/.test(f));
+        if (!chunk || html.includes(chunk)) return html;
+        return html.replace(
+          '</head>',
+          `    <link rel="modulepreload" href="./${chunk}">\n  </head>`,
+        );
+      },
+    },
+  };
+}
+
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [interUnicodeRange(), react(), stripCrossOrigin(), dropWoff(), packagedCsp()],
+  plugins: [interUnicodeRange(), react(), stripCrossOrigin(), dropWoff(), packagedCsp(), preloadWeeklyJournal()],
   base: './',
   build: {
     assetsInlineLimit: 4096,
   },
+  // Round 28 C3: pin the dev-server identity. Without strictPort,
+  // a busy 5173 silently moved Vite to 5174 while Electron and
+  // Playwright still loaded/waited on 5173 — i.e. whatever stale
+  // server owned it. Host is loopback-only (never LAN-exposed);
+  // every consumer (main.cjs, main-helpers isAppUrl, Playwright,
+  // wait-on) uses the same 127.0.0.1:5173 origin.
   server: {
+    host: '127.0.0.1',
+    port: 5173,
+    strictPort: true,
     watch: {
       ignored: ['**/.electron-userdata/**']
     }
+  },
+  preview: {
+    host: '127.0.0.1',
+    port: 4173,
+    strictPort: true,
   }
 });

@@ -27,7 +27,7 @@ import {
 import { scoreParamMap, scoreVerdict } from '../data/rules.js';
 import { idxSlug } from '../utils/slug.js';
 import { handleKbNav, installRovingGrids } from '../utils/kbNav.js';
-import { sanitizeRichTextHtml, inlineBlobImages } from '../data/sanitizeHtml.js';
+import { sanitizeRichTextHtml, createBlobInlineQueue } from '../data/sanitizeHtml.js';
 import { trackDownload, onDownloadDone } from '../data/downloadFeedback.js';
 import { readLastExport, recordLastExport, formatLastExport, formatBackupSize } from '../data/backupTrust.js';
 import { useDialogTrap, openMenuFromKeyboard, useMenuPattern } from '../components/useDialogTrap.js';
@@ -105,7 +105,7 @@ function useAnchorRect(open, ref) {
    parent after the same 100ms debounce. The parent mirrors the
    draft into a ref (for "save current search as group", read when
    that menu opens) and clears via the imperative handle. */
-const SearchBox = forwardRef(function SearchBox({ committed, onCommit, disabled, draftRef, placeholder = 'Search… tag=(gapup+loss) + loss' }, ref) {
+const SearchBox = forwardRef(function SearchBox({ committed, onCommit, disabled, draftRef, placeholder = 'Search… tag=(gapup+loss) + loss', title }, ref) {
   const [draft, setDraft] = useState(committed);
   const timerRef = useRef(null);
   const inputRef = useRef(null);
@@ -114,6 +114,13 @@ const SearchBox = forwardRef(function SearchBox({ committed, onCommit, disabled,
   const [acIndex, setAcIndex] = useState(0);
   const [acToken, setAcToken] = useState(null); // { start, end, items }
   const acListRef = useRef(null);
+  // Round 27 autocomplete races: a load generation (only the
+  // latest load may land), an Escape-dismissed flag (a late tag
+  // load must not reopen suggestions the user just dismissed),
+  // and the blur timer held in a ref so refocus/typing cancels it.
+  const acLoadGenRef = useRef(0);
+  const acDismissedRef = useRef(false);
+  const acBlurTimerRef = useRef(null);
   const acMenuRect = useAnchorRect(acOpen && !!acToken, inputRef);
   // Outside press closes the suggestions at once (2026-12-28, same
   // rule as every dropdown): the input's blur timeout alone left
@@ -157,10 +164,26 @@ const SearchBox = forwardRef(function SearchBox({ committed, onCommit, disabled,
     if (timerRef.current) return;
     setDraftBoth(committed);
   }, [committed, setDraftBoth]);
-  useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current); }, []);
+  useEffect(() => () => {
+    if (timerRef.current) clearTimeout(timerRef.current);
+    if (acBlurTimerRef.current) clearTimeout(acBlurTimerRef.current);
+    acLoadGenRef.current++; // no load lands after unmount
+  }, []);
 
   const acLoad = useCallback(() => {
-    collectIndexTags().then(setAcTags).catch(() => {});
+    const gen = ++acLoadGenRef.current;
+    const datasetId = getCurrentDataset().id;
+    collectIndexTags().then((tags) => {
+      if (acLoadGenRef.current !== gen) return; // superseded load
+      if (getCurrentDataset().id !== datasetId) {
+        // Dataset switched mid-load: these are the previous
+        // index's tags — reload for the current one instead of
+        // populating stale suggestions.
+        acLoad();
+        return;
+      }
+      setAcTags(tags);
+    }).catch(() => {});
   }, []);
   const acCompute = useCallback((value, cursor, tags) => {
     const before = value.slice(0, cursor);
@@ -194,7 +217,7 @@ const SearchBox = forwardRef(function SearchBox({ committed, onCommit, disabled,
   }, []);
   useEffect(() => {
     const el = inputRef.current;
-    if (el && document.activeElement === el && draft) {
+    if (el && document.activeElement === el && draft && !acDismissedRef.current) {
       acCompute(draft, el.selectionStart ?? draft.length, acTags);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -223,7 +246,7 @@ const SearchBox = forwardRef(function SearchBox({ committed, onCommit, disabled,
     // Round 24 B13: Tab leaves the field (closing suggestions)
     // instead of being trapped into picking one.
     else if (e.key === 'Tab') { setAcOpen(false); setAcToken(null); }
-    else if (e.key === 'Escape') { e.preventDefault(); setAcOpen(false); }
+    else if (e.key === 'Escape') { e.preventDefault(); acDismissedRef.current = true; setAcOpen(false); }
   }, [acOpen, acToken, acIndex, acPick]);
 
   return (
@@ -239,11 +262,22 @@ const SearchBox = forwardRef(function SearchBox({ committed, onCommit, disabled,
         data-testid="search-input"
         value={draft}
         disabled={disabled}
-        title={disabled ? 'Search does not apply inside a saved group' : undefined}
-        onFocus={() => { acLoad(); }}
-        onBlur={() => setTimeout(() => setAcOpen(false), 120)}
+        title={disabled ? 'Search does not apply inside a saved group' : title}
+        onFocus={() => {
+          if (acBlurTimerRef.current) { clearTimeout(acBlurTimerRef.current); acBlurTimerRef.current = null; }
+          acLoad();
+        }}
+        onBlur={() => {
+          if (acBlurTimerRef.current) clearTimeout(acBlurTimerRef.current);
+          acBlurTimerRef.current = setTimeout(() => {
+            acBlurTimerRef.current = null;
+            // A blur/refocus/type inside the window must not have
+            // this stale timer close fresh suggestions.
+            if (document.activeElement !== inputRef.current) setAcOpen(false);
+          }, 120);
+        }}
         onKeyDown={acKeyDown}
-        onChange={(e) => { handleChange(e.target.value); acCompute(e.target.value, e.target.selectionStart ?? e.target.value.length, acTags); }}
+        onChange={(e) => { acDismissedRef.current = false; handleChange(e.target.value); acCompute(e.target.value, e.target.selectionStart ?? e.target.value.length, acTags); }}
         className="w-full bg-black rounded-full border border-black py-1.5 pl-9 pr-8 text-white font-bold placeholder:text-white/50 focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent font-body-md text-body-md text-[13px] disabled:opacity-40"
         placeholder={placeholder}
       />
@@ -417,6 +451,11 @@ function FlipBox({ evaluation, className, front, back }) {
   const shownRef = useRef(evaluation);
   const timerRef = useRef(null);
   useEffect(() => {
+    // Round 27: a previous flip's settle timer must not fire
+    // mid-retoggle (it set animating=false and unmounted the
+    // hidden face early — a snap), including on the instant /
+    // reduced-motion swap path below.
+    if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
     if (evaluation === shownRef.current) return undefined;
     const now = performance.now();
     if (now - flipBurst.at > 120) flipBurst = { at: now, count: 0 };
@@ -439,8 +478,7 @@ function FlipBox({ evaluation, className, front, back }) {
         setShown(evaluation);
       });
     });
-    if (timerRef.current) clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => setAnimating(false), 750);
+    timerRef.current = setTimeout(() => { timerRef.current = null; setAnimating(false); }, 750);
     return () => { cancelAnimationFrame(raf1); if (raf2) cancelAnimationFrame(raf2); };
   }, [evaluation]);
   useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current); }, []);
@@ -473,6 +511,13 @@ function FlipBox({ evaluation, className, front, back }) {
 // so the journal's initial load carries no editor bundle.
 const RemarksEditor = lazy(() => import('./RemarksEditor.jsx'));
 
+// Round 26 B-M2: remarks blob: conversion goes through the shared
+// per-key queue (like detail/event notes). Module-level, keyed by
+// week: closing and reopening the modal mid-conversion, then
+// typing a newer edit, cancels the stale conversion instead of
+// it overwriting the newer text when it lands.
+const remarksBlobInlineQueue = createBlobInlineQueue();
+
 function RemarksModal({ trade, onClose }) {
   const dialogRef = useDialogTrap();
   // B-M7: uncontrolled editor (like notes) — content is the mount
@@ -488,7 +533,8 @@ function RemarksModal({ trade, onClose }) {
   // (plain spaces → &nbsp;) and fires onChange for it, so opening the
   // modal used to rewrite the stored remarks without the user typing.
   // Only persist — and only flash the save status — on a real change.
-  const blobInlineRef = useRef({ converting: false, latest: null });
+  const mountedRef = useRef(true);
+  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
   // B-M7: cached stored-side normalisation (see persistNotes).
   const remarksNormCacheRef = useRef({ raw: null, norm: null });
   const handleChange = (val) => {
@@ -503,28 +549,27 @@ function RemarksModal({ trade, onClose }) {
       cache.raw = html; cache.norm = norm;
       flashSaving();
     };
-    // A-M15: inline live blob: embeds to data: before storage
-    // (stored blob: URLs die on reload); latest value wins.
+    // A-M15 + round 26 B-M2: inline live blob: embeds to data:
+    // before storage (stored blob: URLs die on reload) through
+    // the shared queue — the old hand-rolled loop only re-checked
+    // its latest value for edits that also entered the blob
+    // branch, so deleting the image / typing a later non-blob
+    // edit saved directly and the older conversion then landed
+    // stale HTML over it. A non-blob edit now cancels the
+    // pending conversion for this week; a conversion failure
+    // shows Save failed instead of vanishing.
     if (/blob:/i.test(val)) {
-      const state = blobInlineRef.current;
-      state.latest = val;
-      if (state.converting) return;
-      state.converting = true;
-      (async () => {
-        try {
-          let current = state.latest;
-          for (;;) {
-            const inlined = await inlineBlobImages(current);
-            if (state.latest === current) { setContent(inlined); setEditorKey((k) => k + 1); save(inlined); break; }
-            current = state.latest;
-          }
-        } finally {
-          state.converting = false;
-          state.latest = null;
-        }
-      })();
+      remarksBlobInlineQueue.push(trade.id, val, (inlined) => {
+        if (mountedRef.current) { setContent(inlined); setEditorKey((k) => k + 1); }
+        save(inlined);
+      }, () => {
+        if (!mountedRef.current) return;
+        if (timeoutRef.current) clearTimeout(timeoutRef.current);
+        setSaveStatus('Save failed');
+      });
       return;
     }
+    remarksBlobInlineQueue.cancel(trade.id);
     save(val);
   };
   const flashSaving = () => {
@@ -1170,10 +1215,10 @@ const WeekRow = memo(function WeekRow({ trade, onOpenRemarks, onDeleteWeek, onWe
         data-testid={`remarks-cell-${trade.id}`}
         tabIndex={0} role="button" aria-label={`Edit remarks for week ${weekStart} ${weekEnd}`}
         onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpenRemarks(trade); } }}
-        onClick={() => onOpenRemarks(trade)}
+        onClick={() => { if (!window.getSelection()?.toString()) onOpenRemarks(trade); }}
         title="Click to add or edit remarks"
       >
-        <div className="w-full font-body-md text-[calc(13px*var(--tz))] leading-snug text-primary font-bold line-clamp-5 whitespace-pre-line">
+        <div className="selectable w-full font-body-md text-[calc(13px*var(--tz))] leading-snug text-primary font-bold line-clamp-5 whitespace-pre-line">
           {remarksPreview || <span className="text-on-surface-variant/70 font-normal">Click to add remarks…</span>}
         </div>
         <span aria-hidden="true"
@@ -1542,7 +1587,10 @@ function SettingsModal({ onClose }) {
             <span aria-hidden="true" className="material-symbols-outlined text-[32px] text-white animate-spin select-none">
               progress_activity
             </span>
-            <p aria-live="polite" className="text-white font-bold text-center leading-snug">{op.step}</p>
+            {/* Round 27: no aria-live on the per-image step string
+                (chatter on large backups); the progressbar below
+                carries the value for assistive tech. */}
+            <p className="text-white font-bold text-center leading-snug">{op.step}</p>
 
             {op.total > 0 && (
               <div className="w-full flex flex-col gap-1.5">
@@ -1774,16 +1822,28 @@ function GoToModal({ onClose, onApply }) {
         </div>
 
         {/* Tabs */}
-        <div role="tablist" aria-label="Go to mode" className="flex gap-4 border-b border-outline-variant font-label-md">
+        {/* Round 27: full tab pattern — panels, aria-controls,
+            roving tabindex, Left/Right/Home/End walk. */}
+        <div role="tablist" aria-label="Go to mode" className="flex gap-4 border-b border-outline-variant font-label-md"
+          onKeyDown={(e) => {
+            if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+            e.preventDefault();
+            const next = e.key === 'Home' ? 'date' : e.key === 'End' ? 'range'
+              : (tab === 'date' ? 'range' : 'date');
+            setTab(next);
+            requestAnimationFrame(() => document.getElementById(`goto-tab-${next}`)?.focus());
+          }}>
           <button
-            role="tab" aria-selected={tab === 'date'}
+            id="goto-tab-date" role="tab" aria-selected={tab === 'date'}
+            aria-controls="goto-panel-date" tabIndex={tab === 'date' ? 0 : -1}
             className={`pb-2 ${tab === 'date' ? 'text-primary border-b-2 border-primary' : 'text-on-surface-variant hover:text-on-surface'}`}
             onClick={() => setTab('date')}
           >
             Date
           </button>
           <button
-            role="tab" aria-selected={tab === 'range'}
+            id="goto-tab-range" role="tab" aria-selected={tab === 'range'}
+            aria-controls="goto-panel-range" tabIndex={tab === 'range' ? 0 : -1}
             className={`pb-2 ${tab === 'range' ? 'text-primary border-b-2 border-primary' : 'text-on-surface-variant hover:text-on-surface'}`}
             onClick={() => setTab('range')}
           >
@@ -1793,7 +1853,7 @@ function GoToModal({ onClose, onApply }) {
 
         {/* Form content */}
         {tab === 'date' ? (
-          <div className="flex flex-col gap-2 py-2">
+          <div id="goto-panel-date" role="tabpanel" aria-labelledby="goto-tab-date" className="flex flex-col gap-2 py-2">
             <input
               type="date"
               aria-label="Date"
@@ -1803,7 +1863,7 @@ function GoToModal({ onClose, onApply }) {
             />
           </div>
         ) : (
-          <div className="flex flex-col gap-3 py-2">
+          <div id="goto-panel-range" role="tabpanel" aria-labelledby="goto-tab-range" className="flex flex-col gap-3 py-2">
             <div className="flex flex-col gap-1">
               <label className="text-on-surface-variant text-[12px] font-label-sm">From</label>
               <input
@@ -2266,6 +2326,10 @@ function CrossYearView({ testid, scrollId, title, subtitle, totalText, emptyText
           ref={virtuosoRef}
           key={`${testid}-${scrollId ?? title}-${zoom}`}
           data={weeks}
+          // Round 27: key rows by week identity, not index, so
+          // insert/delete/reorder cannot reuse a row component
+          // (label/thumb/drag state) for a different week.
+          computeItemKey={(index, week) => `${week.datasetId}|${week.weekId}`}
           style={{ flex: '1 1 auto', minHeight: 0 }}
           className="custom-scrollbar"
           overscan={{ main: crossRowHeight * 3, reverse: crossRowHeight * 3 }}
@@ -2324,7 +2388,7 @@ function CrossYearView({ testid, scrollId, title, subtitle, totalText, emptyText
                 {remOnly && (
                   <div
                     data-testid={`group-remarks-${week.datasetId}-${week.weekId}`}
-                    className="mb-[calc(8px*var(--tz))] rounded px-[calc(8px*var(--tz))] py-[calc(6px*var(--tz))] ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10 text-primary font-bold text-[calc(13px*var(--tz))] leading-snug whitespace-pre-line"
+                    className="selectable mb-[calc(8px*var(--tz))] rounded px-[calc(8px*var(--tz))] py-[calc(6px*var(--tz))] ring-2 ring-inset ring-[#2962ff] bg-[#2962ff]/10 text-primary font-bold text-[calc(13px*var(--tz))] leading-snug whitespace-pre-line"
                   >
                     {remarksText}
                   </div>
@@ -2452,10 +2516,10 @@ const AllYearRow = memo(function AllYearRow({ week, gridCols, matchedDays = null
         data-testid={`all-remarks-cell-${week.datasetId}-${week.weekId}`}
         tabIndex={0} role="button" aria-label={`Edit remarks for week ${week.weekStart} ${week.weekEnd}`}
         onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpenRemarks(week); } }}
-        onClick={() => onOpenRemarks(week)}
+        onClick={() => { if (!window.getSelection()?.toString()) onOpenRemarks(week); }}
         title="Click to add or edit remarks"
       >
-        <div className="w-full font-body-md text-[calc(13px*var(--tz))] leading-snug text-primary font-bold line-clamp-5 whitespace-pre-line">
+        <div className="selectable w-full font-body-md text-[calc(13px*var(--tz))] leading-snug text-primary font-bold line-clamp-5 whitespace-pre-line">
           {week.remarksPreview || <span className="text-on-surface-variant/70 font-normal">Click to add remarks…</span>}
         </div>
       </div>
@@ -2479,10 +2543,17 @@ function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDa
   // menu and editor render INSIDE the dropdown portal, so the menu
   // pattern's outside-press close never fires on their own presses.
   const [context, setContext] = useState(null);
-  const [editing, setEditing] = useState(null);
+  const [editing, setEditing] = useState(null); // { kind, key, name, seq }
   const [draft, setDraft] = useState('');
   const [editError, setEditError] = useState('');
-  const [saving, setSaving] = useState(false);
+  // Round 26 B-M3: saving is scoped to ONE editor (by seq), not
+  // shared — closing/reopening the dropdown mid-save and starting
+  // a rename on another row used to freeze the second editor
+  // behind the first save's flag, and the first completion then
+  // cleared/stole focus from/dropped its error into the second.
+  const [savingSeq, setSavingSeq] = useState(null);
+  const editSeqRef = useRef(0);
+  const saving = savingSeq !== null && editing !== null && savingSeq === editing.seq;
   const anchorRef = useRef(null);
   const btnRef = useRef(null);
   const menuRef = useRef(null);
@@ -2490,6 +2561,7 @@ function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDa
   const editInputRef = useRef(null);
   const menuRect = useAnchorRect(open, anchorRef);
   const closeAll = useCallback(() => {
+    editSeqRef.current++; // invalidate any in-flight save's side-effects
     setOpen(false); setContext(null); setEditing(null); setEditError('');
   }, []);
   // Round 17 portal-menu pattern: Escape/focus-return/arrows/aria
@@ -2511,6 +2583,7 @@ function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDa
   const openContext = (e, kind, key, name) => {
     e.preventDefault();
     e.stopPropagation();
+    editSeqRef.current++; // B-M3: an in-flight save no longer owns the UI
     setEditing(null); setEditError('');
     setContext({ kind, key, name, x: e.clientX, y: e.clientY });
   };
@@ -2529,33 +2602,42 @@ function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDa
   const startEdit = () => {
     if (!context) return;
     setDraft(context.name); setEditError('');
-    setEditing(context); setContext(null);
+    setEditing({ ...context, seq: ++editSeqRef.current }); setContext(null);
   };
   const cancelEdit = () => {
     if (!editing || saving) return;
     const { kind, key } = editing;
+    editSeqRef.current++;
     setEditing(null); setEditError('');
     focusRow(kind, key);
   };
   const saveEdit = async () => {
     if (!editing || saving) return;
+    const target = editing;
     const clean = draft.trim();
-    if (!clean) { setEditError(editing.kind === 'index' ? 'Index name is required.' : 'Event name is required.'); return; }
-    if (clean === editing.name) { cancelEdit(); return; }
-    setSaving(true); setEditError('');
+    if (!clean) { setEditError(target.kind === 'index' ? 'Index name is required.' : 'Event name is required.'); return; }
+    if (clean === target.name) { cancelEdit(); return; }
+    setSavingSeq(target.seq); setEditError('');
+    // B-M3: completion side-effects (clear editor, focus, error)
+    // apply only while THIS editor is still the active one — the
+    // dropdown may have closed/reopened and another rename may be
+    // in progress by the time the storage write lands. The rename
+    // itself still completes in storage either way.
+    const stillActive = () => editSeqRef.current === target.seq;
     try {
-      if (editing.kind === 'index') await onRenameIndex(editing.key, clean);
-      else await onRenameEvent(editing.key, clean);
-      const { kind } = editing;
+      if (target.kind === 'index') await onRenameIndex(target.key, clean);
+      else await onRenameEvent(target.key, clean);
+      if (!stillActive()) return;
       setEditing(null);
-      focusRow(kind, kind === 'index' ? clean : editing.key);
+      focusRow(target.kind, target.kind === 'index' ? clean : target.key);
     } catch (err) {
+      if (!stillActive()) return;
       setEditError(err?.message ?? 'Could not rename. Please try again.');
       // Keep focus in the editor so Escape cancels the rename
       // instead of closing the whole dropdown.
       requestAnimationFrame(() => { editInputRef.current?.focus(); editInputRef.current?.select(); });
     } finally {
-      setSaving(false);
+      setSavingSeq((prev) => (prev === target.seq ? null : prev));
     }
   };
   const renderEditor = (kind, sublabel) => (
@@ -2852,7 +2934,7 @@ function EventSettingsPanel({ event, onClose, onRenamed, onDeleted }) {
     return () => document.removeEventListener('pointerdown', onPointerDown, true);
   }, [onClose, confirming, saving]);
   return (
-    <div ref={(el) => { dialogRef.current = el; panelRef.current = el; }} role="dialog" aria-modal="true" aria-label="Event settings" data-testid="event-settings" className="fixed right-4 top-[60px] z-50 w-[320px] max-w-[calc(100vw-2rem)] rounded-lg border border-[#262626] bg-black shadow-2xl p-4 flex flex-col gap-3">
+    <div ref={(el) => { dialogRef.current = el; panelRef.current = el; }} role="dialog" aria-modal="false" aria-label="Event settings" data-testid="event-settings" className="fixed right-4 top-[60px] z-50 w-[320px] max-w-[calc(100vw-2rem)] rounded-lg border border-[#262626] bg-black shadow-2xl p-4 flex flex-col gap-3">
       <div className="flex justify-between items-center">
         <span className="font-bold text-white text-[14px]">Event settings</span>
         <button onClick={onClose} aria-label="Close settings" className="w-7 h-7 flex items-center justify-center rounded-full text-white/60 hover:text-white hover:bg-[#2f2f2f] transition-colors">
@@ -3463,9 +3545,14 @@ export default function WeeklyJournal() {
       if (targetWeekId && targetDay) {
         // Normal cell, or the stacked All-years cell (its testid
         // carries the dataset id before the week id).
+        // Round 27: the plain day-cell fallback only applies when
+        // the target dataset IS the one on screen (week ids repeat
+        // across datasets — a stale sb_last_* highlighted the
+        // same-id cell in the wrong year).
         cellEl = (targetDatasetId && (container.querySelector(`[data-testid="all-day-cell-${targetDatasetId}-${targetWeekId}-${targetDay}"]`)
             || container.querySelector(`[data-testid="group-cell-${targetDatasetId}-${targetWeekId}-${targetDay}"]`)))
-          || container.querySelector(`[data-testid="day-cell-${targetWeekId}-${targetDay}"]`)
+          || ((!targetDatasetId || targetDatasetId === getCurrentDataset().id)
+            && container.querySelector(`[data-testid="day-cell-${targetWeekId}-${targetDay}"]`))
           || (!targetDatasetId && (container.querySelector(`[data-testid^="all-day-cell-"][data-testid$="-${targetWeekId}-${targetDay}"]`)
             || container.querySelector(`[data-testid^="group-cell-"][data-testid$="-${targetWeekId}-${targetDay}"]`)));
       }
@@ -4222,7 +4309,10 @@ export default function WeeklyJournal() {
 
               {/* Inline search bar — matte black with bold white text, like the header buttons */}
               <SearchBox ref={searchBoxRef} committed={search} onCommit={setSearch} disabled={!!activeGroup} draftRef={searchDraftRef}
-                placeholder={eventMode ? 'Search event… tag=gapup + word' : undefined} />
+                placeholder={eventMode ? 'Search event… tag=gapup + word' : undefined}
+                title={eventMode
+                  ? 'Searching this event (headings, cell text, detail notes and tags) — the same query carries back to the journal'
+                  : 'Searching the journal — the same query carries into an event when you open one'} />
               {search && parsedQuery && !eventMode && !activeGroup && (
                 <span aria-live="polite" data-testid="search-matched-count" className="text-[11px] font-label-sm text-on-surface-variant shrink-0 whitespace-nowrap">
                   {matchedDayCount} matched
@@ -4231,9 +4321,12 @@ export default function WeeklyJournal() {
               
               <button
                 onClick={() => setShowGoTo(true)}
+                disabled={allYears || !!activeGroup || eventMode}
                 aria-label="Go to date filter" aria-haspopup="dialog" aria-pressed={!!dateFilter}
-                className="p-1.5 ml-2 hover:bg-surface-bright rounded text-on-surface-variant transition-colors flex items-center justify-center relative"
-                title="Go to date filter"
+                className="p-1.5 ml-2 hover:bg-surface-bright rounded text-on-surface-variant transition-colors flex items-center justify-center relative disabled:opacity-40 disabled:cursor-not-allowed"
+                title={(allYears || activeGroup || eventMode)
+                  ? 'Go to date filter applies to the single-year journal — leave All years / group / event view to use it'
+                  : 'Go to date filter'}
               >
                 <span aria-hidden="true" className="material-symbols-outlined text-[20px]">calendar_month</span>
                 {dateFilter && <span className="absolute top-1 right-1 w-2 h-2 bg-primary rounded-full"></span>}
@@ -4505,7 +4598,10 @@ export default function WeeklyJournal() {
                 aria-label={eventMode ? 'Add row to event' : 'Add new week'}
                 className="flex items-center justify-center w-9 h-9 rounded-full border border-black transition-colors hover:opacity-90 active:scale-95"
                 style={{ backgroundColor: '#000000', color: '#ffffff', fontSize: '22px', fontWeight: 900, lineHeight: 1 }}
-                title={eventMode ? 'Add row to event' : 'Add new week (Ctrl+N)'}
+                title={eventMode ? 'Add row to event'
+                  : (activeGroup || allYears || search || dateFilter)
+                    ? 'Add new week (Ctrl+N) — clears search, group, All years and date filter so the new row is visible'
+                    : 'Add new week (Ctrl+N)'}
               >
                 +
               </button>
@@ -4623,6 +4719,7 @@ export default function WeeklyJournal() {
                           key={`${tableZoom}-${allYears ? 'all' : 'year'}`}
                           customScrollParent={scrollParent}
                           data={allYears ? filteredStack : filtered}
+                          computeItemKey={(index, trade) => (allYears ? `${trade.datasetId}|${trade.weekId}` : trade.id)}
                           initialTopMostItemIndex={isFirstVirtuosoMount.current ? initialIndex : undefined}
                           // Scroll round B: overscan scaled to ROWS
                           // (2 + 2 = 4 rows/side at every zoom; the

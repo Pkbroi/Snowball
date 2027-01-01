@@ -92,9 +92,13 @@ describe('deleteEventColumn role transition', () => {
       locked: true,
     };
     await saveEventGrid(ev.id, g);
+    // Round 26 A5: storage itself refuses while locked.
+    const lockedRefused = await deleteEventColumn(ev.id, () => g, 'a');
+    expect(lockedRefused.cols).toHaveLength(3);
+    g = { ...g, locked: false };
+    await saveEventGrid(ev.id, g);
     g = await deleteEventColumn(ev.id, () => g, 'a');
     expect(g.cols.map((c) => [c.id, c.role])).toEqual([['b', 'chart'], ['c', 'notes']]);
-    expect(g.locked).toBe(true);
     g = await deleteEventColumn(ev.id, () => g, 'c');
     expect(g.cols.map((c) => [c.id, c.role, c.w])).toEqual([['b', 'chart', 222]]);
     expect(g.rows[0].cells.b).toEqual({ t: 'text', v: 'keep' });

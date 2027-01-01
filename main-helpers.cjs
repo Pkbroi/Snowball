@@ -22,7 +22,7 @@ function normPath(s, platform) {
 function isAppUrl(url, { isDev, appIndexPath, platform = process.platform }) {
   try {
     const u = new URL(url);
-    if (isDev) return u.origin === 'http://localhost:5173';
+    if (isDev) return u.origin === 'http://127.0.0.1:5173';
     if (u.protocol !== 'file:') return false;
     let p = decodeURIComponent(u.pathname);
     if (/^\/[a-zA-Z]:\//.test(p)) p = p.slice(1);
@@ -201,9 +201,25 @@ function downloadDecision({ url = '', filename = '' } = {}) {
   return { allowed, disclosePath: allowed && /^snowball-backup-.*\.json$/i.test(name) };
 }
 
+/* Round 28 C10: display-sleep blocker scope. Round 21 narrowed it
+   to focused+visible; a focused-but-unattended journal still held
+   the display awake indefinitely. The blocker now also releases
+   once the SYSTEM has been idle (no input anywhere) past the
+   limit — reading a chart untouched for half an hour lets the OS
+   sleep policy take over, and any input re-arms it on the next
+   poll while the window stays focused+visible. Unknown idle time
+   (null) keeps the round-21 behaviour rather than guessing. */
+const SLEEP_BLOCK_IDLE_LIMIT_SECONDS = 30 * 60;
+function sleepBlockerDecision({ focused, visible, minimized, idleSeconds = null, idleLimitSeconds = SLEEP_BLOCK_IDLE_LIMIT_SECONDS } = {}) {
+  if (!focused || !visible || minimized) return false;
+  if (Number.isFinite(idleSeconds) && idleSeconds >= idleLimitSeconds) return false;
+  return true;
+}
+
 module.exports = {
   MIN_WIDTH, MIN_HEIGHT, DEFAULT_WIDTH, DEFAULT_HEIGHT,
   isAppUrl, externalHttpsUrl, isPrivateHost, menuTemplate, isBlockedShortcut,
   resolveWindowState, crashDecision, CRASH_WINDOW_MS,
   gpuFlagDecision, GPU_OFF_TTL_MS, downloadDecision,
+  sleepBlockerDecision, SLEEP_BLOCK_IDLE_LIMIT_SECONDS,
 };

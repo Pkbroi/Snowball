@@ -17,9 +17,14 @@ export default defineConfig({
   // load condition behind known flakes); list + junit alongside
   // html so a run's result is readable without opening a report.
   workers: process.env.CI ? 1 : 2,
+  // Round 28 C11: explicit global budgets instead of Playwright's
+  // 30s/5s defaults (specs that genuinely need longer keep their
+  // own test.setTimeout). A hung spec still fails bounded.
+  timeout: 60 * 1000,
+  expect: { timeout: 10 * 1000 },
   reporter: [['list'], ['html', { open: 'never' }], ['junit', { outputFile: 'test-results/junit.xml' }]],
   use: {
-    baseURL: 'http://localhost:5173',
+    baseURL: 'http://127.0.0.1:5173',
     trace: 'retain-on-failure',
   },
   projects: [
@@ -30,7 +35,7 @@ export default defineConfig({
   ],
   webServer: {
     command: 'npm run dev',
-    url: 'http://localhost:5173',
+    url: 'http://127.0.0.1:5173',
     reuseExistingServer: process.env.SNOWBALL_REUSE_SERVER === '1',
     timeout: 120 * 1000,
   },

@@ -56,7 +56,7 @@ describe('round 16 main-helpers', () => {
     expect(isAppUrl('file:///C:/other/dist/index.html', opts)).toBe(false);
     expect(isAppUrl('https://example.com', opts)).toBe(false);
     expect(isAppUrl('file:///etc/passwd', opts)).toBe(false);
-    expect(isAppUrl('http://localhost:5173/#/x', { isDev: true, appIndexPath: '' })).toBe(true);
+    expect(isAppUrl('http://127.0.0.1:5173/#/x', { isDev: true, appIndexPath: '' })).toBe(true);
     expect(isAppUrl('http://localhost:9999/', { isDev: true, appIndexPath: '' })).toBe(false);
   });
 

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { seedDefaultJournalWeek, expectJournalReady } from './helpers/datasets.js';
 
 // Package 1: event search speaks the journal language (bare word /
 // tag= / rem= over text cells, headings and detail notes/tags),
@@ -8,9 +9,7 @@ import { test, expect } from '@playwright/test';
 test.use({ viewport: { width: 1700, height: 950 } });
 
 async function seedEvent(page) {
-  await page.goto('/');
-  await page.getByTestId('add-week-btn').click();
-  await page.waitForTimeout(500);
+  await seedDefaultJournalWeek(page);
   const evId = await page.evaluate(async () => {
     const s = await import('/src/data/storage.js');
     const ev = await s.createEvent('Budget Day', 'Nifty 50');
@@ -33,7 +32,7 @@ async function seedEvent(page) {
     return ev.id;
   });
   await page.reload();
-  await expect(page.locator('[data-testid^="week-row-"]').first()).toBeVisible({ timeout: 30000 });
+  await expectJournalReady(page);
   await page.getByTestId('dataset-menu-btn').click();
   await page.getByTestId(`menu-event-${evId}`).click();
   await expect(page.getByTestId('event-grid')).toBeVisible();

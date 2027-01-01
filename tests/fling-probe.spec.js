@@ -23,7 +23,7 @@ import { makeChartPng } from './helpers/chart-png.js';
  * probe scrolls, which persists scroll position in that copy):
  *   SNOWBALL_FLING_PROBE=1 SNOWBALL_PROBE_EXISTING=1 \
  *   SNOWBALL_PROBE_USER_DATA_DIR=/path/to/profile-copy \
- *   SNOWBALL_PROBE_URL=http://localhost:5173 \
+ *   SNOWBALL_PROBE_URL=http://127.0.0.1:5173 \
  *     npx playwright test tests/fling-probe.spec.js --headed
  * (start `npm run dev` first, or let the config's webServer do it;
  *  --headed shows the real raster path, headless numbers differ.)
@@ -42,7 +42,7 @@ const SPEED = Number(process.env.SNOWBALL_PROBE_SPEED || 2600);
 const SECONDS = Number(process.env.SNOWBALL_PROBE_SECONDS || 4);
 const EXISTING = process.env.SNOWBALL_PROBE_EXISTING === '1';
 const USER_DATA_DIR = process.env.SNOWBALL_PROBE_USER_DATA_DIR || '';
-const PROBE_URL = process.env.SNOWBALL_PROBE_URL || 'http://localhost:5173';
+const PROBE_URL = process.env.SNOWBALL_PROBE_URL || 'http://127.0.0.1:5173';
 
 test.describe('Fling probe (manual, env-gated)', () => {
   test.skip(!PROBE, 'set SNOWBALL_FLING_PROBE=1 to run the fling probe');

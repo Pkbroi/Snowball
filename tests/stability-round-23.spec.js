@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { makeChartPng } from './helpers/chart-png.js';
 import { OUT } from './helpers/screenshots.js';
+import { seedDefaultJournalWeek, expectJournalReady } from './helpers/datasets.js';
 
 // Round 23 events replica correctness (scan 2026-12-27 B1, B2/A-M2,
 // B3, B7, B8, B10, B11, B12) + user detail fixes: top text in the
@@ -10,9 +11,7 @@ import { OUT } from './helpers/screenshots.js';
 test.use({ viewport: { width: 1700, height: 950 } });
 
 async function seedBase(page) {
-  await page.goto('/');
-  await page.getByTestId('add-week-btn').click();
-  await page.waitForTimeout(500);
+  await seedDefaultJournalWeek(page);
 }
 
 async function openEvent(page, evId) {
@@ -50,7 +49,7 @@ test('detail: contain marks, 1600px medium, centred, header top row, tag reset/e
     return ev.id;
   }, { pngB64: png.toString('base64') });
   await page.reload();
-  await expect(page.locator('[data-testid^="week-row-"]').first()).toBeVisible({ timeout: 30000 });
+  await expectJournalReady(page);
   await openEvent(page, evId);
 
   // B11: grid img eager + priority split.
@@ -182,7 +181,7 @@ test('heading menu, side labels, delete guard, legacy detail, cap/window', async
     return { evId: ev.id, legacyId: legacy.id, threeId: three.id, wideId: wide.id };
   });
   await page.reload();
-  await expect(page.locator('[data-testid^="week-row-"]').first()).toBeVisible({ timeout: 30000 });
+  await expectJournalReady(page);
   await openEvent(page, ids.evId);
 
   // B10: heading right-click is a column menu — no Delete row.
@@ -268,7 +267,7 @@ test('kbNav ArrowRight crosses the event column window', async ({ page }) => {
     return ev.id;
   });
   await page.reload();
-  await expect(page.locator('[data-testid^="week-row-"]').first()).toBeVisible({ timeout: 30000 });
+  await expectJournalReady(page);
   await openEvent(page, evId);
   const mountedCols = await page.getByTestId('event-grid-body')
     .getAttribute('data-mounted-cols');

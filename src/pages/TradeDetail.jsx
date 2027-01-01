@@ -336,7 +336,11 @@ export default function TradeDetail() {
       if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const t = e.target;
-      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.tagName === 'BUTTON' || t.isContentEditable)) return;
+      // Round 27: Left/Right still step when focus is on the
+      // prev/next buttons themselves (clicking one used to kill
+      // arrow stepping until focus moved elsewhere).
+      const onNavBtn = t?.dataset?.testid === 'prev-day-btn' || t?.dataset?.testid === 'next-day-btn';
+      if (!onNavBtn && t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.tagName === 'BUTTON' || t.isContentEditable)) return;
       if (document.querySelector('[data-testid="chart-lightbox"]')) return;
       e.preventDefault();
       goToDay(e.key === 'ArrowLeft' ? prevDay : nextDay);
@@ -1110,25 +1114,28 @@ export default function TradeDetail() {
           while the page scrolls, so the day can be changed from anywhere
           on the notes page, and they sit under the lightbox (z-40 vs
           z-[60]) so they can't be hit while the fullscreen chart is open. */}
+      {/* Round 27: aria-disabled, not disabled — disabling the
+          focused button on the first/last day dropped focus to
+          <body> and killed arrow stepping. */}
       <button
-        onClick={() => goToDay(prevDay)}
-        disabled={!prevDay}
+        onClick={() => { if (prevDay) goToDay(prevDay); }}
+        aria-disabled={!prevDay || undefined}
         data-testid="prev-day-btn"
         aria-label="Previous day"
         title="Previous day"
         style={{ fontVariationSettings: "'FILL' 0, 'wght' 700" }}
-        className="detail-glass-btn fixed left-4 md:left-6 top-1/2 -translate-y-1/2 z-40 w-12 h-12 rounded-full bg-[#212121]/50 border border-[#262626]/50 text-white flex items-center justify-center shadow-sm hover:bg-[#212121]/80 hover:shadow-md disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-[#212121]/50 transition-all"
+        className="detail-glass-btn fixed left-4 md:left-6 top-1/2 -translate-y-1/2 z-40 w-12 h-12 rounded-full bg-[#212121]/50 border border-[#262626]/50 text-white flex items-center justify-center shadow-sm hover:bg-[#212121]/80 hover:shadow-md aria-disabled:opacity-30 aria-disabled:cursor-not-allowed transition-all"
       >
         <span aria-hidden="true" className="material-symbols-outlined text-[26px]">chevron_left</span>
       </button>
       <button
-        onClick={() => goToDay(nextDay)}
-        disabled={!nextDay}
+        onClick={() => { if (nextDay) goToDay(nextDay); }}
+        aria-disabled={!nextDay || undefined}
         data-testid="next-day-btn"
         aria-label="Next day"
         title="Next day"
         style={{ fontVariationSettings: "'FILL' 0, 'wght' 700" }}
-        className="detail-glass-btn fixed right-4 md:right-6 top-1/2 -translate-y-1/2 z-40 w-12 h-12 rounded-full bg-[#212121]/50 border border-[#262626]/50 text-white flex items-center justify-center shadow-sm hover:bg-[#212121]/80 hover:shadow-md disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-[#212121]/50 transition-all"
+        className="detail-glass-btn fixed right-4 md:right-6 top-1/2 -translate-y-1/2 z-40 w-12 h-12 rounded-full bg-[#212121]/50 border border-[#262626]/50 text-white flex items-center justify-center shadow-sm hover:bg-[#212121]/80 hover:shadow-md aria-disabled:opacity-30 aria-disabled:cursor-not-allowed transition-all"
       >
         <span aria-hidden="true" className="material-symbols-outlined text-[26px]">chevron_right</span>
       </button>
@@ -1336,7 +1343,7 @@ export default function TradeDetail() {
               <TagEditInput tag={tag} onCommit={commitEditTag} onCancel={cancelEditTag} />
             </span>
           ) : (
-            <span key={tag} data-testid="tag-chip" tabIndex={0} role="button" title="Right-click to edit tag" aria-label={`Tag ${tag}. Shift+F10 to edit`} onContextMenu={(e) => openTagMenu(e, tag)} onKeyDown={(e) => { if (!openMenuFromKeyboard(e, (ev) => openTagMenu(ev, tag)) && e.key === 'Enter') { e.preventDefault(); startEditTag(tag); } }} className="glass-capsule flex items-center gap-1 text-white font-bold px-2.5 py-0.5 text-[12px]">
+            <span key={tag} data-testid="tag-chip" tabIndex={0} role="button" title="Right-click to edit tag" aria-label={`Tag ${tag}. Shift+F10 to edit`} onContextMenu={(e) => openTagMenu(e, tag)} onKeyDown={(e) => { if (!openMenuFromKeyboard(e, (ev) => openTagMenu(ev, tag)) && e.key === 'Enter') { e.preventDefault(); startEditTag(tag); } }} className="selectable glass-capsule flex items-center gap-1 text-white font-bold px-2.5 py-0.5 text-[12px]">
               {tag}
               <button onClick={() => removeTag(tag)} aria-label={`Remove tag ${tag}`} title={`Remove tag ${tag}`} className="sb-hit-24 text-white/60 hover:text-white mt-0.5">
                 <span aria-hidden="true" className="material-symbols-outlined text-[12px]">close</span>

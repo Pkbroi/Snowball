@@ -3505,3 +3505,324 @@ dropdown-outside-close (6), header-menus-visible (1) green.
 Screenshots: dropdown-rename-context-menu.png,
 dropdown-rename-index-editor.png (your_files).
 Not pushed, no exe (parent ships).
+
+## Round 26 DATA SAFETY (2027-01-01 scans A + B-M2..M5)
+
+Scope: partition A A1-A7 + partition B M2-M5 from
+scan-2027-01-01-A-data.md / scan-2027-01-01-B-ui.md. Step log:
+(1) read both partitions, mapped each finding to code; (2) storage
++ backupParse fixes; (3) sanitize queue + WeeklyJournal/EventGrid
+UI fixes; (4) round-26 unit tests, two superseded expectations
+updated; (5) Playwright round-26 spec; (6) full vitest, targeted
+existing specs, build/verify-dist/lint.
+
+Dispositions — 11 fixed, 0 partial, 0 deferred in scope:
+- A1 FIXED: createDataset resolves a case/slug variant of an
+  existing index to the canonical name (new year lands under it;
+  same year is the idempotent re-add). Legacy data already holding
+  two slug-matching index names: a variant is refused by name as
+  ambiguous, exact names still work. Supersedes round-18 A-M8's
+  same-year refusal / different-year split (test updated).
+- A2 FIXED: createEvent refuses a duplicate name
+  (case-insensitive, before any write), matching rename. Import
+  warn-and-keeps legacy duplicate event names (named in warnings)
+  instead of rejecting the whole restore.
+- A3 FIXED: edits landing inside an import wipe window for data
+  the import replaces are discarded, not queued to replay onto
+  imported data (whole-database: every kind, kept-events exempt;
+  single-dataset: only the target dataset — surviving
+  datasets/events still queue and replay). Queued edits carry the
+  import epoch (saveGeneration); one queued before a wipe-all
+  drops at replay, and event-grid replay requires a still-
+  registered event (no orphan resurrection). Kept-events snapshot
+  failure now lifts the wipe guards instead of sticking them.
+- A4 FIXED: invalid column role warn-and-normalises to the
+  positional reading on export AND on import (post-checksum, so
+  the file verifies as written); valid/absent roles untouched.
+  Preserved-exact entries stay byte-faithful (exempt, as before).
+- A5 FIXED: lock guards in EventGrid add/delete callbacks
+  (incl. notes-edge add side block) and in storage
+  deleteEventColumn/deleteEventRow — no longer UI-only. Add-row
+  while locked stays by design (header +, copies last height).
+- A6 FIXED: rename-index rollback failure surfaces a combined
+  error naming the partial state and the recovery rename path;
+  rollback success keeps the original error, registries agreeing.
+- A7 FIXED (warn-and-keep readable legacy, never reject a
+  readable restore): padded index/event names trim post-checksum
+  (renameable again, events follow); duplicate index+year pairs,
+  fractional years and slug-variant index names keep every entry
+  and are named in import warnings. All-whitespace names are
+  unreadable and reject. Kept-current globals untouched.
+- B-M2 FIXED: remarks blob: conversion routes through the shared
+  per-key queue (module-level, keyed by week — close/reopen
+  mid-conversion is covered); a later non-blob edit cancels the
+  pending conversion; conversion/apply failure shows Save failed
+  (queue onError; resolvers always settle).
+- B-M3 FIXED: rename saving is scoped to one editor by sequence;
+  completion side-effects (clear/focus/error) apply only while
+  that editor is still active. Close/reopen mid-save no longer
+  freezes or corrupts a second rename; the first rename still
+  completes in storage.
+- B-M4 FIXED: event-detail notes drop captures cell + editor and
+  bails if the detail stepped away (unmounted) or the editor was
+  replaced during validation/conversion. Normal drop unchanged.
+- B-M5 FIXED: heading commit requires this event's still-present
+  column and an actual change; finishHeading is event-guarded.
+  Unmount/debounce commit after column/event delete or event
+  switch schedules no save.
+
+Verification: vitest 447/447 (42 files; +15 round-26 mechanism
+tests in storage-round26.test.js, round-18 A-M8 + event-columns
+locked expectations updated to the new behaviour). New
+tests/stability-round-26.spec.js 4/4 (A1+A2 UI, B-M3 delayed-IDB
+race, B-M4 drop-step + normal drop, B-M5 heading-delete).
+Targeted existing specs: event-delete-edge-columns, datasets,
+stability-round-22 green in batch (9 passed); dropdown-rename
+failed once in batch on a week-row-after-reload seed flake and
+passed isolated rerun. Build + verify-dist OK (25 assets), lint
+0 errors / 23 warnings = baseline.
+Not pushed, no exe (parent ships).
+
+## Round 27 UI (2027-01-01 scan B: M1, M6, M7 + Lows)
+
+Scope: partition B remaining after round 26 (M2–M5 shipped there):
+B-M1, B-M6, B-M7 and the Low list. Step log: (1) read partition B
++ round-26 dispositions, mapped each finding to code; (2) kbNav /
+eventSearch / viewState / dialog-trap fixes + unit tests; (3)
+EventGrid fixes (window, Delete, text Escape, menu, search jump,
+detail nav); (4) WeeklyJournal fixes (autocomplete, FlipBox,
+Virtuoso keys, view-state guard, GoTo, selectable remarks);
+(5) TradeDetail / ChartLightbox / NotesEditor fixes; (6) new
+round-27 Playwright spec, full vitest, targeted existing specs,
+build/verify-dist/lint.
+
+Dispositions — Medium:
+- B-M1 FIXED: EventGrid window seeds empty (was 80×50 = up to
+  4,000 cells for one frame); the load handler computes the real
+  budget-capped first window synchronously in the same batch as
+  the grid, and event switch resets to empty. Spec: 200×20 grid
+  mounts ≤900 cells at first paint.
+- B-M6 FIXED: kbNav captures starting scroll (both axes) + focus
+  before any speculative scrolling. Home/End and row-wrap search
+  first and scroll to the edge only on retry; a dead-end (gap-only
+  edge, wrap with nowhere to land, exhausted crossing) restores
+  scroll + focus instead of stranding focus on <body> with the
+  view displaced. Wrap also refuses to settle for a mid-window
+  cell while the true edge column is unmounted.
+- B-M7 FIXED: stripped-notes cache is byte-bounded (4 MB LRU by
+  key+value chars; a note larger than the budget is never pinned)
+  instead of 256 raw-HTML keys. Per-cell match memo (WeakMap by
+  parsed query × cell object identity — grid edits are immutable,
+  so only the edited cell re-evaluates) makes the per-keystroke
+  rescan a lookup per cell; no debounce, highlights stay live.
+
+Dispositions — Low, fixed:
+- Keyboard Delete/Backspace now removes the FOCUSED event picture
+  (arrow-key/search-jump arrival), not only a mouse-selected one;
+  the × button is no longer a nested tab stop inside the
+  role="button" cell (keyboard path is Delete itself).
+- Detail prev/next (journal + event): arrows step while focus is
+  on the prev/next buttons; the buttons are aria-disabled at the
+  first/last day/chart instead of disabled, so focus is never
+  dropped to <body> at the edge.
+- SearchBox autocomplete races: load generation (only the latest
+  load lands), dataset-switch mid-load reloads instead of
+  populating the previous index's tags, Escape-dismissed
+  suggestions are not reopened by a late tag load, and the 120 ms
+  blur timer is ref-held/cancelled and checks focus before closing.
+- Event text cells: notesStyle keys on role + position (a chart
+  column landing at index 0 after a notes-column delete no longer
+  inherits notes sizing); Escape CANCELS the edit (restores the
+  starting value) instead of committing; Alt+Arrow / Shift+F10 no
+  longer bubble out of the editing textarea; the aria-label caps
+  embedded cell text at 120 chars.
+- Event context menu: position clamps with a lower bound
+  (Math.max(8, …)); Delete row/column no longer closes the menu
+  before the confirm (cancelling keeps the menu), and confirming
+  lands focus on the surviving neighbour cell.
+- Event search jump: a user pointer press or wheel cancels the
+  retry loop (no more focus yank); the stored jump index is
+  validated against the current match list, so edits that shrink
+  matches restart the cycle cleanly instead of from a stale index.
+- View-state return target: the plain day-cell fallback applies
+  only when the target dataset is the one on screen (week ids
+  repeat across datasets). Legacy migration keeps the session copy
+  when the local write fails on quota; writeViewState falls back
+  to sessionStorage on quota and migrates back on next read.
+- ChartLightbox: wheel over a comment textarea/input scrolls the
+  text, Ctrl/Cmd+wheel stays the browser's zoom; Ctrl/Cmd/Alt
+  chords no longer trigger lightbox zoom/Delete; initial dialog
+  focus lands on Close (data-initial-focus in useDialogTrap), so
+  Enter after opening closes instead of downloading.
+- Selectable text: remarks previews (journal/All/group), tag
+  chips (journal + event detail) and event text cells are
+  user-select:text; a text-selection drag on a remarks cell no
+  longer opens the remarks modal on release.
+- Virtuoso rows key by week identity (computeItemKey) in journal,
+  All-years and Groups — insert/delete/reorder cannot reuse a row
+  component for a different week.
+- FlipBox: a previous flip's settle timer is cleared on retoggle
+  and on the instant/reduced-motion swap (no mid-flip snap).
+- NotesEditor: day-swap echo suppression is source-gated (Quill
+  'api' echo suppressed, a user keystroke inside the window always
+  saves); notes picture resize has a keyboard path (bottom-right
+  handle is a Tab stop, arrows resize ±10px / Shift ±1px through
+  the same Quill persist path as a drag).
+- GoTo: the button is disabled with an explaining title outside
+  the single-year journal (All-years/group/event) instead of
+  opening a modal that silently discards the filter; its tabs are
+  a full tab pattern (panels, aria-controls, roving tabindex,
+  arrow/Home/End walk). Existing goto-modal spec updated to
+  role="tab" locators.
+- Dialog labelling: EventSettingsPanel is aria-modal="false"
+  (outside press intentionally activates underlying controls);
+  Settings backup progress no longer aria-live-announces every
+  per-image step (the progressbar carries the value).
+- Add-week from group/All/search/date-filter view: the button
+  title now says it clears those filters so the new row is
+  visible. Shared search: the search box title states which
+  corpus it searches and that the query carries across.
+
+Partial / deferred (named):
+- Dialog inert background: NOT done — aria-modal dialogs trap Tab
+  but the background remains reachable by screen-reader virtual
+  navigation. Making the app root inert per dialog needs a
+  portal/ancestor audit (menus, lightbox, settings panel all
+  portal differently); deferred as a design item, not a safe
+  drive-by.
+- GoTo applying inside All-years/group/event (vs disabled there):
+  deferred — the date filter's meaning across stacked years /
+  saved searches / event grids is a product choice; disabling
+  with explanation removes the silent no-op meanwhile.
+- Shared-search corpus switch itself (query carrying journal↔
+  event) kept as package-1 behaviour; only the indication added.
+- Lightbox +/-/0/Delete while a toolbar button has focus: kept
+  (documented shortcuts; only modifier chords were excluded).
+- Event picture × remains nested in the cell's DOM (absolute
+  positioning); it is out of the tab order and Delete is the
+  keyboard path, but a full sibling restructure is deferred.
+
+Verification: vitest 454/454 (43 files; +7 round-27 mechanism
+tests in src/data/round27.test.js — cache byte bound, per-cell
+memo, view-state quota, kbNav restore). New
+tests/stability-round-27.spec.js 4/4 (B-M1 budget, kb Delete +
+text Escape, menu delete cancel/focus + GoTo disabled, detail
+nav edges + lightbox initial focus). Targeted existing specs:
+keyboard-nav, day-navigation, event-search, search-autocomplete,
+goto-modal, event-grid-edit, groups-virtualised-kb, annotations,
+notes-images, event-replica, search-matching-cells, evaluation
+green (33 passed in the last batch).
+Build + verify-dist OK (25 assets), lint 0 errors / 23 warnings
+= baseline.
+Not pushed, no exe (parent ships).
+
+## Round 28 SHELL (2027-01-01 scan C + B 2027 seed section)
+
+Scope: partition C C1–C11 after rounds 26–27, plus partition B's
+2027 seed section. Step log: (1) read scan C + B seed section;
+(2) reran event-search + round-23 BEFORE changing seeds — real
+2027-01-01 clock, trace on, 5/5 passed, confirming B's suspicion
+that the ledgered "2027 rollover" mechanism was unverified (nothing
+in the seed path reads the calendar year); (3) verify-dist/vite/
+worker/generation-map/sleep-blocker fixes; (4) seed hardening +
+default-dataset decision; (5) unit + targeted specs, build/verify/
+lint/coverage, strictPort occupied-port proof, pinned-clock probe
+either side of 2027-01-01 (temporary spec, 2/2, removed).
+
+Dispositions:
+- C1 FIXED: verify-dist pins are exact — nsis
+  deleteAppDataOnUninstall === false (true would delete the
+  journal on uninstall), requestedExecutionLevel asInvoker,
+  electronLanguages [en-US], product/artifact/shortcut names, win
+  targets, build.files exact allowlist; every src/href in
+  dist/index.html and every hashed chunk/worker/font named in the
+  built JS/CSS must exist non-empty (required lazy/worker prefixes
+  pinned too); CSP in the built HTML AND vite.config.js's exported
+  CSP must equal the pinned policy verbatim (unsafe-eval / `*` /
+  widened connect-src fail); WeeklyJournal modulepreload present,
+  dist/icon.png present, Material Symbols subset size-capped
+  (full-font fallback fails). Script refactored to exported
+  collectProblems(root) so unit tests mutate one pin at a time on
+  fixture trees.
+- C2 FIXED (seed) + DECISION DOCUMENTED (default year): seeds now
+  use seedDefaultJournalWeek/expectJournalReady helpers — explicit
+  intended dataset (Nifty 50 / 2026), journal-ready waits, no
+  500 ms sleep, year-agnostic (real-clock 2027 + pinned-clock
+  2026-12-31/2027-01-02 probes pass). DEFAULT_DATASET stays
+  nifty-50_2026, documented in storage.js: it is also the legacy
+  migration target, damaged-registry fallback, delete-last
+  fallback and import default, so a calendar-derived default
+  would move migrated/fallback data to the wrong journal;
+  existing users keep their selection, fresh installs open 2026
+  and add 2027 explicitly. Fresh-install-current-year (with the
+  fallback roles split onto a separate pinned constant) remains
+  the open 2027-rollover product choice — not decided here.
+  datasets.spec.js renamed/commented to pin this knowingly.
+- C3 FIXED: vite server host 127.0.0.1 port 5173 strictPort,
+  preview 127.0.0.1:4173 strictPort; every consumer (main.cjs
+  loadURL, main-helpers isAppUrl dev origin, Playwright base/
+  webServer both configs, wait-on) uses the same 127.0.0.1
+  origin. Occupied-5173 proof: vite exits 1 instead of moving.
+- C5 KEPT BY DECISION (no safe saving): window icon stays the
+  full-quality 1024px PNG (no recompression/downscale — icon
+  quality rule) and latin-ext Inter stays packaged (unicode-range
+  means it is only fetched for latin-ext glyphs; removing it
+  would degrade those glyphs to system-font fallback). The
+  subset-font size cap in C1 guards the one silent dead-weight
+  regression (full Material font).
+- C7 FIXED: WorkerChannel queue bounded (maxQueue, default 128;
+  image 64, backup 4 — queued backup payloads are real transferred
+  bytes). Overflow rejects WORKER_QUEUE_FULL at call time, only
+  when all slots are busy and the line is full; re-dispatches
+  never count against it. Callers treat it like a timeout (no
+  main-thread decode storm; export validation falls back;
+  large-backup message names the busy reader).
+- C8 FIXED: groupThumbEpochs (2048), datasetGenerations and
+  eventGenerations (512 each) are bounded generation maps
+  (src/data/generationMap.js): monotonic sequence values + a
+  floor that only moves to fresh uncaptured values, so pruning/
+  clearing can never resurrect a captured generation (the plain-
+  counter prune would have). clearGroupThumbCache now clears
+  epochs too.
+- C9 FIXED: build plugin modulepreloads the WeeklyJournal chunk
+  (relative ./assets/…, file://-safe, same form Vite emits for
+  jsx-runtime); it was previously discovered only after index
+  parse + React mount. TradeDetail/EventGrid/Quill stay lazy.
+  verify-dist pins the link; dist-smoke + electron-packaging
+  (file://) green with it.
+- C10 FIXED (scope): sleep blocker holds only while focused +
+  visible + not minimized + system idle < 30 min
+  (sleepBlockerDecision in main-helpers, powerMonitor poll 60 s
+  in main.cjs; unknown idle keeps the round-21 scope). A focused-
+  but-unattended journal no longer holds the display awake
+  indefinitely; input re-arms it. enable-gpu-rasterization kept
+  (crash-loop GPU-off flag is the mitigation, as scanned).
+- C11 FIXED (safe parts): Playwright global timeout 60 s /
+  expect 10 s in both configs (long specs keep their own
+  setTimeout); vitest testTimeout 15 s (5 s timed out a codec
+  test under coverage on a loaded host — reproduced, then green);
+  coverage include now covers main-helpers.cjs +
+  scripts/verify-dist.cjs (thresholds still pass: stmts 76.7 /
+  branches 68.8 / funcs 79.9 / lines 81.0). NOT done, named:
+  waitForTimeout reservoir (228 calls) — no mechanical sweep;
+  packaged-asar launch test; version bump 4.6.0 (release call);
+  forcing test:e2e:packaged inside electron:build (heavy/headless
+  — verify-dist, now exact, is the build gate).
+
+Deferred by name (unchanged):
+- C4: build/icon.png gitignored — verify it is tracked in the
+  real repo (no .git in this export; parent/push side). Three
+  identical 1.1 MB copies (root/public/build) kept.
+- C6: CSP file: breadth / custom-protocol migration (round 16
+  deferred). C1's exact-CSP pin prevents silent widening meanwhile.
+
+Verification: vitest 468/468 (44 files; +14 round28 mechanism
+tests — queue bound, generation-map prune/clear, sleep decision,
+vite identity/CSP, verify-dist fixture mutations). Coverage run
+468/468, thresholds pass. New tests/stability-round-28.spec.js
+2/2; targeted event-search + round-23 + datasets +
+electron-packaging batch 13/13; dist-smoke 1/1; round-16 spec
+2 passed + 1 skipped (Electron launch, headless Linux). Build +
+verify-dist OK (25 assets, WeeklyJournal modulepreload in
+dist/index.html), lint 0 errors / 23 warnings = baseline.
+Not pushed, no exe (parent ships).

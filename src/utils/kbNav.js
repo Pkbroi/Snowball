@@ -54,7 +54,13 @@ export function handleKbNav(e, { enterAction = 'dblclick' } = {}) {
   // off-window, scrolled nowhere, and never wrapped to the next
   // row (search-matching-cells ArrowRight failure).
   const mountedAt = (r, c) => !!scope.querySelector(`[data-kb-row="${r}"][data-kb-col="${c}"]`);
-  const ctx = { scope, totalRows, totalCols, find, rowMounted, current, epoch, fromRow: row, fromCol: col };
+  // Round 27 B-M6: remember where the user started (scroll +
+  // focus) BEFORE any speculative scrolling, so a dead-end search
+  // (all gaps that way) restores both instead of stranding focus
+  // on <body> with the view displaced.
+  const startScroller = scrollAncestor(current);
+  const ctx = { scope, totalRows, totalCols, find, rowMounted, mountedAt, current, epoch, fromRow: row, fromCol: col,
+    startScroll: startScroller ? { top: startScroller.scrollTop, left: startScroller.scrollLeft } : null };
 
   if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
     const dir = e.key === 'ArrowRight' ? 1 : -1;
@@ -74,18 +80,21 @@ export function handleKbNav(e, { enterAction = 'dblclick' } = {}) {
     }
     // At the true edge: wrap to the next/previous row, scanning
     // from its edge and skipping rows with no matching cell. The
-    // wrap target sits at the opposite horizontal edge, so scroll
-    // there first or it stays unmounted in a windowed grid.
-    const scroller = scrollAncestor(current);
-    if (scroller) scroller.scrollLeft = dir > 0 ? 0 : scroller.scrollWidth;
+    // wrap target sits at the opposite horizontal edge and may be
+    // unmounted in a windowed grid — but scroll there only once
+    // the first search fails (moveToRow retries), never before
+    // knowing a landing exists (B-M6: a failed wrap used to leave
+    // the view displaced at the edge).
+    ctx.wrapLeft = dir > 0 ? 0 : Number.POSITIVE_INFINITY;
     const cols = dir > 0
       ? Array.from({ length: totalCols }, (_, i) => i)
       : Array.from({ length: totalCols }, (_, i) => totalCols - 1 - i);
     return moveToRow(row + dir, cols, dir, ctx);
   }
   if (e.key === 'Home' || e.key === 'End') {
-    const scroller = scrollAncestor(current);
-    if (scroller) scroller.scrollTop = e.key === 'Home' ? 0 : scroller.scrollHeight;
+    // B-M6: search first; moveToRow's retry scrolls to the edge
+    // only if the edge rows are not mounted yet, and a gap-only
+    // edge restores the starting scroll/focus.
     const dir = e.key === 'Home' ? 1 : -1;
     const start = e.key === 'Home' ? 0 : (totalRows ? totalRows - 1 : row);
     return moveToRow(start, nearestCols(col, totalCols), dir, ctx, true);
@@ -132,7 +141,7 @@ function moveAcrossWindow(row, targetCol, dir, ctx) {
       // stop at the first missing column and keep scrolling.
       break;
     }
-    if (++tries >= 90) { if (current.isConnected) focusCell(current); return; }
+    if (++tries >= 90) { restoreAcrossStart(); return; }
     if (scroller) {
       const before = scroller.scrollLeft;
       scroller.scrollLeft += dir * step;
@@ -142,11 +151,17 @@ function moveAcrossWindow(row, targetCol, dir, ctx) {
           const next = find(row, c);
           if (next) { focusCell(next); return; }
         }
-        if (current.isConnected) focusCell(current);
+        restoreAcrossStart();
         return;
       }
     }
     requestAnimationFrame(attempt);
+  };
+  // B-M6: a failed crossing puts scroll + focus back where the
+  // press started, not wherever the retries scrolled to.
+  const restoreAcrossStart = () => {
+    if (scroller && ctx.startScroll) scroller.scrollLeft = ctx.startScroll.left;
+    if (current.isConnected) focusCell(current);
   };
   if (scroller) scroller.scrollLeft += dir * step;
   requestAnimationFrame(attempt);
@@ -324,6 +339,11 @@ function moveToRow(r, cols, dir, ctx, fromEdge = false) {
   const search = () => {
     let range = null;
     for (let rr = r; inBounds(rr); rr += dir) {
+      // Row-wrap (B-M6): if this row is mounted but its edge
+      // column is outside the column window, do not settle for a
+      // mid-window cell — block so the retry scrolls to the edge
+      // and the true edge cell mounts.
+      if (ctx.wrapLeft != null && ctx.rowMounted(rr) && !ctx.mountedAt(rr, cols[0])) return null;
       const picked = pickInRow(rr, cols, ctx);
       if (picked && picked !== 'empty') return picked;
       if (picked === null) {
@@ -368,25 +388,20 @@ function moveToRow(r, cols, dir, ctx, fromEdge = false) {
     return 'none';
   };
 
-  const found = search();
-  if (found && found !== 'none') { focusCell(found); return true; }
-  if (found === 'none' && fromEdge) return true; // Home/End already scan inward
-  if (found === 'none') {
-    const back = backSearch();
-    if (back && back !== 'none') { focusCell(back); return true; }
-    if (back === 'none') return true; // trailing gaps, nothing past the start: stay
-  }
-  if (!totalRows && Math.abs(r - fromRow) > 10 && !fromEdge) return true;
-
   const scroller = scrollAncestor(current);
-  const startScrollTop = scroller ? scroller.scrollTop : null;
   // A dead-end search (trailing gaps, retries exhausted) may have
   // scrolled the starting cell out of the mounted window, dropping
-  // focus to <body>. Put the user back where they started instead
-  // of stranding them with no focus at all.
+  // focus to <body>. Put the user back where they started (both
+  // axes, B-M6) instead of stranding them with no focus at all.
   const restoreStart = () => {
+    const displaced = scroller && ctx.startScroll
+      && (scroller.scrollTop !== ctx.startScroll.top || scroller.scrollLeft !== ctx.startScroll.left);
+    if (current.isConnected && document.activeElement === current && !displaced) return;
+    if (scroller && ctx.startScroll) {
+      scroller.scrollTop = ctx.startScroll.top;
+      scroller.scrollLeft = ctx.startScroll.left;
+    }
     if (current.isConnected) { focusCell(current); return; }
-    if (scroller && startScrollTop !== null) scroller.scrollTop = startScrollTop;
     let t = 0;
     const again = () => {
       if (epoch !== kbEpoch) return;
@@ -398,6 +413,17 @@ function moveToRow(r, cols, dir, ctx, fromEdge = false) {
     };
     requestAnimationFrame(again);
   };
+
+  const found = search();
+  if (found && found !== 'none') { focusCell(found); return true; }
+  if (found === 'none' && fromEdge) { restoreStart(); return true; } // gap-only edge: stay put
+  if (found === 'none') {
+    const back = backSearch();
+    if (back && back !== 'none') { focusCell(back); return true; }
+    if (back === 'none') { restoreStart(); return true; } // trailing gaps: stay
+  }
+  if (!totalRows && Math.abs(r - fromRow) > 10 && !fromEdge) { restoreStart(); return true; }
+
   const pitch = rowPitch(ctx, scroller);
   // Each retry scrolls at most ~one viewport: the mounted window
   // (viewport + overscan) is taller than that, so rows are never
@@ -407,6 +433,12 @@ function moveToRow(r, cols, dir, ctx, fromEdge = false) {
   const step = Math.max(pitch, Math.min(viewport * 0.9, Math.abs(r - fromRow) * pitch || pitch));
 
   let phase = found === 'none' ? 'back' : 'forward';
+  if (scroller && phase === 'forward' && ctx.wrapLeft != null) {
+    // Row-wrap: the landing column is at the opposite edge and
+    // unmounted; scroll there now that the first search failed.
+    scroller.scrollLeft = ctx.wrapLeft === Number.POSITIVE_INFINITY
+      ? scroller.scrollWidth : ctx.wrapLeft;
+  }
   if (scroller && phase === 'forward') {
     if (fromEdge) scroller.scrollTop = dir > 0 ? 0 : scroller.scrollHeight;
     else {

@@ -132,11 +132,11 @@ test.describe('Round 16 security', () => {
       // Nav guard: http navigation and file window.open go nowhere.
       await page.evaluate(() => { window.location.href = 'http://example.com/'; });
       await page.waitForTimeout(700);
-      expect(page.url()).toContain('localhost:5173');
+      expect(page.url()).toContain('127.0.0.1:5173');
       await page.evaluate(() => window.open('file:///etc/passwd'));
       await page.waitForTimeout(500);
       expect(app.windows().length).toBe(1);
-      expect(page.url()).toContain('localhost:5173');
+      expect(page.url()).toContain('127.0.0.1:5173');
 
       // Download: saved-path feedback + revoke-on-done. The test
       // handler (registered after the app's) pins the save path so

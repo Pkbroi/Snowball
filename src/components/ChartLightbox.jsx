@@ -493,6 +493,11 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
     const cont = lbContainerRef.current;
     if (!cont) return;
     const onWheel = (e) => {
+      // Round 27: wheel over a comment textarea / input scrolls
+      // the text, not the chart; Ctrl/Cmd+wheel is the browser's
+      // own zoom and must not compound with lightbox zoom.
+      if (e.ctrlKey || e.metaKey) return;
+      if (e.target?.closest?.('textarea, input, [contenteditable]')) return;
       e.preventDefault();
       // C-M1: zoom into the candle under the cursor.
       applyAnchoredZoom(lbZoomRef.current * Math.exp(-e.deltaY * 0.0015), { x: e.clientX, y: e.clientY });
@@ -574,6 +579,10 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
       // instead of closing the lightbox.
       if (e.key === 'Escape' && annActionsRef.current.disarm?.()) return;
       if (e.key === 'Escape') onCloseRef.current();
+      // Round 27: Ctrl/Cmd/Alt chords belong to the browser/OS
+      // (Ctrl+0 / Ctrl+- browser zoom compounded with lightbox
+      // zoom; Ctrl+Delete is word-delete in text fields).
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       // Delete / Backspace removes the selected mark (never while typing).
       if ((e.key === 'Delete' || e.key === 'Backspace') && ae?.tagName !== 'TEXTAREA' && ae?.tagName !== 'INPUT' && !ae?.isContentEditable) {
         annActionsRef.current.deleteSelected?.();
@@ -1554,6 +1563,7 @@ export default function ChartLightbox({ imgSrc, imgBlurred = false, annotations:
           )}
 
           <button
+            data-initial-focus
             onClick={onClose} aria-label="Close fullscreen chart" data-testid="lightbox-close-btn"
             className="lb-glass-btn absolute top-4 right-4 flex items-center justify-center w-10 h-10 rounded-full transition-colors z-[60] cursor-default"
           >

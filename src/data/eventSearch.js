@@ -60,18 +60,42 @@ export const stripHtmlText = (html) => {
 
 /* Stripped-notes cache: a bare-word search rescans on every grid
    change, and detail notes can carry embedded picture data URLs
-   that are expensive to re-strip per keystroke. Bounded: the map
-   clears rather than growing with every edited version. */
-const strippedNotesCache = new Map();
+   that are expensive to re-strip per keystroke. Round 27 B-M7:
+   bounded by BYTES (key + value chars), not just entry count —
+   256 keys of raw notes HTML with embedded data URLs could retain
+   tens of MB. LRU eviction; a single note larger than the whole
+   budget is stripped fresh each time rather than pinned. */
+const STRIPPED_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+const strippedNotesCache = new Map(); // notes -> stripped lower
+let strippedCacheBytes = 0;
 const strippedNotesLower = (notes) => {
   let hit = strippedNotesCache.get(notes);
-  if (hit === undefined) {
-    if (strippedNotesCache.size >= 256) strippedNotesCache.clear();
-    hit = stripHtmlText(notes).toLowerCase();
+  if (hit !== undefined) {
+    // Refresh LRU position.
+    strippedNotesCache.delete(notes);
     strippedNotesCache.set(notes, hit);
+    return hit;
+  }
+  hit = stripHtmlText(notes).toLowerCase();
+  const cost = notes.length + hit.length;
+  if (cost <= STRIPPED_CACHE_MAX_BYTES) {
+    while (strippedCacheBytes + cost > STRIPPED_CACHE_MAX_BYTES
+      && strippedNotesCache.size) {
+      const [oldKey, oldVal] = strippedNotesCache.entries().next().value;
+      strippedNotesCache.delete(oldKey);
+      strippedCacheBytes -= oldKey.length + oldVal.length;
+    }
+    strippedNotesCache.set(notes, hit);
+    strippedCacheBytes += cost;
   }
   return hit;
 };
+// Test/diagnostic surface for the byte bound.
+export const strippedNotesCacheStats = () => ({
+  entries: strippedNotesCache.size,
+  bytes: strippedCacheBytes,
+  maxBytes: STRIPPED_CACHE_MAX_BYTES,
+});
 
 const needsText = (parsed) => parsed.orGroups.some((group) =>
   group.some((term) => term.type !== 'tags'));
@@ -110,10 +134,30 @@ const termMatchesFields = (term, fields) => {
 const fieldsMatchQuery = (parsed, fields) =>
   parsed.orGroups.some((group) => group.every((term) => termMatchesFields(term, fields)));
 
+/* Round 27 B-M7: per-cell match memo. findEventMatches re-runs on
+   every grid edit while search is active; grid updates are
+   immutable (an edit replaces only the edited cell object), so a
+   cell's match result for a given parsed query can be cached by
+   object identity. WeakMaps both ways: a new query or a replaced
+   cell simply misses, and dead entries collect themselves. The
+   rescan becomes a WeakMap lookup per cell instead of re-stripping
+   notes / re-checking terms over the whole grid per keystroke. */
+const cellMatchMemo = new WeakMap(); // parsed -> WeakMap(cell -> bool)
+const cellMatchesMemoised = (parsed, cell, withText) => {
+  let byCell = cellMatchMemo.get(parsed);
+  if (!byCell) { byCell = new WeakMap(); cellMatchMemo.set(parsed, byCell); }
+  let hit = byCell.get(cell);
+  if (hit === undefined) {
+    hit = fieldsMatchQuery(parsed, cellFields(cell, withText));
+    byCell.set(cell, hit);
+  }
+  return hit;
+};
+
 /** Does this one event cell match the whole parsed query? */
 export const eventCellMatchesQuery = (parsed, cell) => {
   if (!parsed || !cell || typeof cell !== 'object') return false;
-  return fieldsMatchQuery(parsed, cellFields(cell, needsText(parsed)));
+  return cellMatchesMemoised(parsed, cell, needsText(parsed));
 };
 
 /** Does this column heading match the whole parsed query, as its
@@ -145,7 +189,7 @@ export const findEventMatches = (query, grid) => {
       if (!col) return;
       const cell = row.cells[col.id];
       if (cell && typeof cell === 'object'
-        && fieldsMatchQuery(parsed, cellFields(cell, withText))) {
+        && cellMatchesMemoised(parsed, cell, withText)) {
         matches.push({ kind: 'cell', rowId: row.id, colId: col.id, rowIndex, colIndex });
       }
     });

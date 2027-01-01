@@ -29,11 +29,19 @@
  *  - No worker available at all rejects immediately with
  *    err.code 'NO_WORKER', so callers can take their fallback path
  *    without queueing behind a worker that will never exist.
+ *  - Round 28 C7: the queue itself is bounded (maxQueue). Producers
+ *    are bounded today, but a future bulk producer — or repeated
+ *    backup parses, whose transferred ArrayBuffers are real bytes —
+ *    could queue unbounded promises/buffers behind a stuck worker
+ *    (timeouts start only at dispatch). Overflow rejects at call
+ *    time with err.code 'WORKER_QUEUE_FULL'; re-queued active calls
+ *    (crash/timeout re-dispatch) never count against the bound.
  */
 export class WorkerChannel {
-  constructor({ createWorker, maxConcurrent = 2, timeoutMs = 10000, name = 'worker' }) {
+  constructor({ createWorker, maxConcurrent = 2, maxQueue = 128, timeoutMs = 10000, name = 'worker' }) {
     this.createWorker = createWorker;
     this.maxConcurrent = Math.max(1, maxConcurrent);
+    this.maxQueue = Math.max(0, maxQueue);
     this.timeoutMs = timeoutMs;
     this.name = name;
     this.worker = null;
@@ -42,7 +50,7 @@ export class WorkerChannel {
     this.active = new Map(); // id -> entry dispatched to the worker
     this.stats = {
       dispatched: 0, completed: 0, timedOut: 0, redispatched: 0,
-      peakActive: 0, peakQueued: 0,
+      peakActive: 0, peakQueued: 0, queueFull: 0,
     };
   }
 
@@ -50,6 +58,7 @@ export class WorkerChannel {
     return {
       name: this.name,
       maxConcurrent: this.maxConcurrent,
+      maxQueue: this.maxQueue,
       active: this.active.size,
       queued: this.queue.length,
       ...this.stats,
@@ -60,6 +69,16 @@ export class WorkerChannel {
    *  absoluteTimeoutMs }. Resolves with the worker's reply object. */
   call(payload, opts = {}) {
     return new Promise((resolve, reject) => {
+      // Bounded queue (C7): only reject when every slot is busy AND
+      // the waiting line is full — a call that can dispatch now is
+      // never turned away, whatever maxQueue is.
+      if (this.active.size >= this.maxConcurrent && this.queue.length >= this.maxQueue) {
+        this.stats.queueFull++;
+        const err = new Error(`${this.name} queue full`);
+        err.code = 'WORKER_QUEUE_FULL';
+        reject(err);
+        return;
+      }
       const entry = {
         id: 0, payload, opts, resolve, reject,
         timer: null, absoluteTimer: null, attempts: 0, settled: false,

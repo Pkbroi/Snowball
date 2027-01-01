@@ -284,14 +284,18 @@ describe('A-M6 scanGroupCounts compound rem=', () => {
 });
 
 describe('A-M8 slug collisions', () => {
-  it('a different name slugifying to an existing id is refused by name', async () => {
-    await expect(createDataset('Nifty-50', 2026)).rejects.toThrow(/same storage id as the existing "Nifty 50 · 2026"/);
-    await expect(createDataset('nifty 50!', 2026)).rejects.toThrow(/same storage id/);
-    // Exact re-add stays idempotent; a different year is fine.
+  it('a case/slug variant is the same index, never a second journal (round 26 A1)', async () => {
+    // Superseded by round 26 A1: the variant used to be refused
+    // for the same year yet created a split second index for a
+    // different year. Now it resolves to the canonical index:
+    // same year is the idempotent re-add, a new year lands under
+    // the canonical name.
+    const variantSameYear = await createDataset('Nifty-50', 2026);
+    expect(variantSameYear).toMatchObject({ id: CURRENT.id, index: 'Nifty 50' });
     const again = await createDataset('Nifty 50', 2026);
     expect(again.id).toBe(CURRENT.id);
-    const y2025 = await createDataset('Nifty-50', 2025);
-    expect(y2025.id).toBe('nifty-50_2025');
+    const y2025 = await createDataset('nifty 50!', 2025);
+    expect(y2025).toMatchObject({ id: 'nifty-50_2025', index: 'Nifty 50' });
   });
 });
 

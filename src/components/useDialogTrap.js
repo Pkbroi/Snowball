@@ -30,7 +30,11 @@ export function useDialogTrap() {
     const opener = document.activeElement;
     trapStack.push(panel);
     if (!panel.contains(document.activeElement)) {
-      panel.querySelector(FOCUSABLE)?.focus();
+      // Round 27: a dialog may name its safe initial focus
+      // (data-initial-focus) — the lightbox's first focusable is
+      // Download, so Enter right after opening downloaded instead
+      // of closing; it now lands on Close.
+      (panel.querySelector('[data-initial-focus]') ?? panel.querySelector(FOCUSABLE))?.focus();
     }
     const onKey = (e) => {
       if (e.key !== 'Tab') return;

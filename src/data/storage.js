@@ -9,6 +9,7 @@ import {
   normalizeEventGridForExport,
 } from './backupParse.js';
 import { WorkerChannel } from './workerChannel.js';
+import { createGenerationMap } from './generationMap.js';
 import { validateDecodableImage } from './exportChart.js';
 import { stripBlobImageEmbeds } from './sanitizeHtml.js';
 import { DEFAULT_PARAMS } from './rules.js';
@@ -146,12 +147,14 @@ const evictGroupThumbs = () => {
     if (!evicted) break; // everything mounted: exceed cap, never blank a cell
   }
 };
-const groupThumbEpochs = new Map(); // tKey -> invalidation count (delete during load)
+// Round 28 C8: bounded generation map (see generationMap.js) —
+// was a plain Map that grew one entry per cell ever invalidated.
+const groupThumbEpochs = createGenerationMap({ max: 2048 }); // tKey -> epoch (delete during load)
 const groupThumbInflight = new Map(); // round 15: tKey -> promise (dedupe concurrent loads/derivations)
 const groupThumbNegative = new Set(); // round 15: tKeys known to have no chart (no repeat IDB reads) // `${dsPrefix}thumb_${weekId}_${dayName}` -> blob: URL
 const revokeGroupThumbFor = (weekId, dayName, datasetId = currentDatasetId) => {
   const epochKey = `${dsPrefix(datasetId)}thumb_${weekId}_${dayName}`;
-  groupThumbEpochs.set(epochKey, (groupThumbEpochs.get(epochKey) ?? 0) + 1);
+  groupThumbEpochs.bump(epochKey);
   groupThumbNegative.delete(epochKey); // chart may exist now
   groupThumbInflight.delete(epochKey);
   dropPredecodeThumb(epochKey); // Package 2: replace/delete invalidates decode
@@ -170,6 +173,7 @@ const clearGroupThumbCache = () => {
   groupThumbUrlCache.clear();
   groupThumbNegative.clear();
   groupThumbInflight.clear();
+  groupThumbEpochs.clear(); // C8: floor rises, in-flight captures stay stale
 };
 
 /* ─── Off-screen thumbnail eviction (round-2 improvement 4) ───
@@ -693,6 +697,18 @@ const runBatched = async (items, task, batchSize = 8) => {
  * with datasets, any legacy flat keys (sb_img_*, sb_extra_weeks, …)
  * are moved under that dataset (see initStorage migration below).
  */
+// Round 28 C2 decision (documented, not changed): the default stays
+// Nifty 50 / 2026 even though the calendar has rolled to 2027. This
+// constant is not just the fresh-install journal — it is also the
+// legacy flat-key migration target, the damaged-registry fallback,
+// the delete-last-dataset fallback and the import default, so
+// deriving it from the current year would move migrated/fallback
+// data into a different journal than the one it belongs to.
+// Existing users keep their selected dataset either way; a fresh
+// install opens 2026 and the user adds 2027 explicitly. Whether a
+// fresh install should instead open the current year (with the
+// migration/fallback roles split onto a separate pinned constant)
+// is the open 2027-rollover product choice — not decided here.
 export const DEFAULT_DATASET = { id: 'nifty-50_2026', index: 'Nifty 50', year: 2026 };
 const slugifyIndex = (name) =>
   String(name).trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'index';
@@ -706,6 +722,11 @@ let currentDatasetId = DEFAULT_DATASET.id;
 // globalWipe covers a whole-database import (events included).
 const wipingDatasets = new Set();
 let globalWipe = false;
+// Round 26 A3: what the in-flight import replaces, while
+// globalWipe is up — { wipeAll, targetId } | null. Edits landing
+// in the wipe window for data being replaced are discarded, not
+// queued to replay onto the imported data (see queueLoadEdit).
+let importWipe = null;
 const datasetWiping = (id = currentDatasetId) => globalWipe || wipingDatasets.has(id);
 /* Round 13 HIGH1/5: per-dataset generation, bumped whenever a dataset
  * is wiped (format/delete/import). Every queued write and async image
@@ -713,9 +734,9 @@ const datasetWiping = (id = currentDatasetId) => globalWipe || wipingDatasets.ha
  * after every await: a write queued before the wipe drops instead of
  * resurrecting data into the wiped (or wrong) dataset, while a write
  * queued before a mere SWITCH still lands in its own dataset. */
-const datasetGenerations = new Map();
-const datasetGeneration = (id = currentDatasetId) => datasetGenerations.get(id) ?? 0;
-const bumpDatasetGeneration = (id) => datasetGenerations.set(id, datasetGeneration(id) + 1);
+const datasetGenerations = createGenerationMap({ max: 512 }); // round 28 C8
+const datasetGeneration = (id = currentDatasetId) => datasetGenerations.get(id);
+const bumpDatasetGeneration = (id) => datasetGenerations.bump(id);
 const captureDataset = () => ({
   datasetId: currentDatasetId,
   generation: datasetGeneration(),
@@ -816,14 +837,31 @@ const writeRegistry = async (key, nextRaw, isValid) => {
  * The new dataset starts empty; weeks are added with the + button as usual.
  */
 const createDatasetInner = async (index, year) => {
-  const cleanIndex = String(index).trim();
+  const typedIndex = String(index).trim();
   const cleanYear = Number(year);
-  if (!cleanIndex) throw new Error('Index name is required.');
+  if (!typedIndex) throw new Error('Index name is required.');
   if (!Number.isInteger(cleanYear) || cleanYear < 2000 || cleanYear > 2100) {
     throw new Error('Year must be between 2000 and 2100.');
   }
-  const id = datasetIdFor(cleanIndex, cleanYear);
   const datasets = getDatasets();
+  // Round 26 A1 (2027 rollover trap): a case/slug variant of an
+  // existing index ("nifty 50" / "Nifty-50" for "Nifty 50") used
+  // to create a SECOND index holding only the new year — history
+  // appeared missing, and rename could never merge them (it
+  // refuses case/slug clashes). The variant is the same index:
+  // create the year under the existing canonical name. If legacy
+  // data already holds two slug-matching index names, the typed
+  // variant is ambiguous — refuse by name; the exact name of
+  // either still works.
+  const exactIndex = datasets.some((d) => d.index === typedIndex);
+  const variantMatches = exactIndex ? [] : [...new Set(datasets.map((d) => d.index))]
+    .filter((i) => i.trim().toLowerCase() === typedIndex.toLowerCase()
+      || slugifyIndex(i) === slugifyIndex(typedIndex));
+  if (variantMatches.length > 1) {
+    throw new Error(`"${typedIndex}" could mean more than one existing index (${variantMatches.map((i) => `"${i}"`).join(', ')}), so nothing was created. Type the exact index name to add ${cleanYear} under it.`);
+  }
+  const cleanIndex = variantMatches[0] ?? typedIndex;
+  const id = datasetIdFor(cleanIndex, cleanYear);
   // A renamed index keeps its original dataset ids (renameIndex),
   // so the same index+year may already exist under a pre-rename id:
   // return it instead of creating a second journal for the pair.
@@ -987,6 +1025,13 @@ const createEventInner = async (name, index) => {
   const cleanIndex = String(index ?? '').trim();
   if (!cleanName) throw new Error('Event name is required.');
   if (!cleanIndex) throw new Error('Index name is required.');
+  // Round 26 A2: the dropdown identifies events by name — the
+  // rename path already refuses a duplicate, but create did not,
+  // so two indistinguishable rows could be made. Same check,
+  // before any write. (Import keeps legacy duplicates with a
+  // warning instead of rejecting the whole restore.)
+  const clash = getEvents().find((e) => e.name.trim().toLowerCase() === cleanName.toLowerCase());
+  if (clash) throw new Error(`An event named "${clash.name}" already exists. Choose a different name.`);
   const ev = { id: `ev-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, name: cleanName, index: cleanIndex, createdAt: Date.now() };
   // Round 13 HIGH4: grid first, registry second, with compensation.
   // The old order (cache, registry, grid) left a registered event
@@ -1056,7 +1101,15 @@ const renameIndexInner = async (oldName, newName) => {
   try {
     await writeRegistry('sb_events', nextEventsRaw, isEventEntry);
   } catch (e) {
-    await writeRegistry('sb_datasets', prevDatasetsRaw, isDatasetEntry).catch(() => {});
+    // Round 26 A6: a failed rollback used to be swallowed, so the
+    // registries silently disagreed (datasets renamed, events
+    // still filed under the old name) behind an error that named
+    // only the events failure. Surface the partial state.
+    try {
+      await writeRegistry('sb_datasets', prevDatasetsRaw, isDatasetEntry);
+    } catch (rollbackError) {
+      throw new Error(`The index was renamed to "${cleanNew}" in the journal list, but its events could not be moved from "${cleanOld}" (${e?.message ?? e}) and rolling the journal list back also failed (${rollbackError?.message ?? rollbackError}). The journals are safe under "${cleanNew}"; events still show "${cleanOld}" as their index. Once storage recovers, rename "${cleanNew}" back to "${cleanOld}" and then to "${cleanNew}" again to bring the events across.`);
+    }
     throw e;
   }
   return getDatasets();
@@ -1315,9 +1368,9 @@ const nextEventSeq = (eventId) => {
  * generation: dataset writes use datasetGeneration, event
  * writes this map, and saveGeneration remains only as the
  * whole-database-import epoch. */
-const eventGenerations = new Map();
-const eventGeneration = (id) => eventGenerations.get(id) ?? 0;
-const bumpEventGeneration = (id) => eventGenerations.set(id, eventGeneration(id) + 1);
+const eventGenerations = createGenerationMap({ max: 512 }); // round 28 C8
+const eventGeneration = (id) => eventGenerations.get(id);
+const bumpEventGeneration = (id) => eventGenerations.bump(id);
 export const saveEventGrid = (eventId, grid, seq = nextEventSeq(eventId)) => {
   if (deletedEventIds.has(eventId)) return Promise.resolve();
   if (queueLoadEdit('eventGrid', eventId, null, grid)) return Promise.resolve(); // A-H4
@@ -1788,7 +1841,10 @@ const chainEventStruct = (eventId, fn) => {
 export const deleteEventColumn = (eventId, getGrid, colId) => chainEventStruct(eventId, async () => {
   const rawGrid = getGrid();
   const grid = structBaseGrid(eventId, rawGrid);
-  if (!grid || grid.cols.length <= 1 || !grid.cols.some((c) => c.id === colId)) return grid;
+  // Round 26 A5: the lock was UI-only (disabled menu buttons) —
+  // storage itself now refuses a structural delete on a locked
+  // grid, so no caller can bypass it.
+  if (!grid || grid.locked || grid.cols.length <= 1 || !grid.cols.some((c) => c.id === colId)) return grid;
   const removed = [];
   for (const row of grid.rows) {
     if (row.cells[colId]?.t === 'image') removed.push([row.id, colId]);
@@ -1828,7 +1884,7 @@ export const deleteEventColumn = (eventId, getGrid, colId) => chainEventStruct(e
 export const deleteEventRow = (eventId, getGrid, rowId) => chainEventStruct(eventId, async () => {
   const rawGrid = getGrid();
   const grid = structBaseGrid(eventId, rawGrid);
-  if (!grid || grid.rows.length <= 1 || !grid.rows.some((r) => r.id === rowId)) return grid;
+  if (!grid || grid.locked || grid.rows.length <= 1 || !grid.rows.some((r) => r.id === rowId)) return grid; // A5 lock guard
   const row = grid.rows.find((r) => r.id === rowId);
   const removed = [];
   if (row) {
@@ -2271,6 +2327,11 @@ const migrateWeekDocs = async (allKeys) => {
 const imageChannel = new WorkerChannel({
   name: 'image worker',
   maxConcurrent: 2,
+  // Round 28 C7: bounded queue. Real producers are far below this
+  // (backfill 4 sequential, uploads user-paced, export validation
+  // sequential); overflow rejects WORKER_QUEUE_FULL and callers
+  // treat it like a timeout (no main-thread decode storm).
+  maxQueue: 64,
   timeoutMs: 10000,
   createWorker: () => {
     if (typeof Worker === 'undefined' || typeof window === 'undefined') return null;
@@ -2280,6 +2341,11 @@ const imageChannel = new WorkerChannel({
 const backupChannel = new WorkerChannel({
   name: 'backup worker',
   maxConcurrent: 1,
+  // Queued backup payloads are transferred ArrayBuffers (real
+  // bytes, potentially hundreds of MB) — keep the line short.
+  // Import parsing is serialised by the operation mutex, so this
+  // is a backstop, not a path a normal import can hit.
+  maxQueue: 4,
   timeoutMs: 60000,
   createWorker: () => {
     if (typeof Worker === 'undefined' || typeof window === 'undefined') return null;
@@ -2321,7 +2387,7 @@ const validateImageInWorker = async (blob) => {
   } catch (e) {
     // No worker / stuck worker: caller falls back to main-thread
     // decode for this image (correctness over smoothness).
-    if (e && (e.code === 'NO_WORKER' || e.code === 'WORKER_TIMEOUT' || e.code === 'WORKER_ERROR')) return null;
+    if (e && (e.code === 'NO_WORKER' || e.code === 'WORKER_TIMEOUT' || e.code === 'WORKER_ERROR' || e.code === 'WORKER_QUEUE_FULL')) return null;
     throw e;
   }
 };
@@ -2363,7 +2429,7 @@ export const createAllDerivatives = async (blob) => {
     // decode storm. The original is already saved; tiers regenerate
     // via backfill / on demand. No-worker and worker errors still
     // return null and take the old fallback path.
-    if (e && e.code === 'WORKER_TIMEOUT') throw e;
+    if (e && (e.code === 'WORKER_TIMEOUT' || e.code === 'WORKER_QUEUE_FULL')) throw e;
     return null;
   }
 };
@@ -2455,7 +2521,7 @@ const createDerivativeChecked = async (source, { maxDim = THUMB_MAX_DIM, quality
     } catch (e) {
       // M7: timeout -> no main-thread decode storm; the tier is
       // optional and regenerates later. Other failures fall through.
-      if (e && e.code === 'WORKER_TIMEOUT') return { blob: null, decoded: false, fits: false };
+      if (e && (e.code === 'WORKER_TIMEOUT' || e.code === 'WORKER_QUEUE_FULL')) return { blob: null, decoded: false, fits: false };
     }
   }
   return new Promise((resolve) => {
@@ -2562,7 +2628,17 @@ export const createMedium = (source) => createDerivative(source, { maxDim: MEDIU
  * queued (destructive choice; no resurrection), and a queued
  * edit whose dataset was wiped/replaced since queueing
  * (generation changed) or is no longer registered is dropped
- * with a warning, not applied to whatever replaced it. */
+ * with a warning, not applied to whatever replaced it.
+ * Round 26 A3: import is the exception the queue got wrong — an
+ * edit landing inside a whole-database import's wipe window
+ * queued with the POST-wipe generation and replayed onto the
+ * imported data (event grids exempt from even that check). Now
+ * an edit for data the in-flight import replaces is discarded
+ * outright (whole-database: every kind; single-dataset: that
+ * dataset's edits — surviving datasets/events still queue and
+ * replay), and every queued edit carries the import epoch
+ * (saveGeneration) so one queued BEFORE a wipe-all — e.g. a
+ * failed replay retry — drops instead of landing on the import. */
 let storageLoadDepth = 0; // init queued or running
 let loadEditDatasetId = null; // intended dataset during switch/import/delete
 const queuedLoadEdits = [];
@@ -2570,9 +2646,16 @@ const queueLoadEdit = (kind, weekId, dayName, value) => {
   if (storageLoadDepth === 0 && !globalWipe) return false;
   const datasetId = loadEditDatasetId ?? currentDatasetId;
   if (wipingDatasets.has(datasetId)) return false;
+  if (globalWipe && importWipe
+    && ((importWipe.wipeAll && !(kind === 'eventGrid' && importWipe.keepEvents))
+      || (!importWipe.wipeAll && kind !== 'eventGrid' && datasetId === importWipe.targetId))) {
+    console.warn('An edit made while a backup was being restored was not applied: the restore replaced that data.');
+    return true; // handled by discarding: no cache mutation, no queue
+  }
   queuedLoadEdits.push({
     kind, weekId, dayName, value, datasetId,
     generation: datasetGeneration(datasetId),
+    epoch: saveGeneration,
   });
   return true;
 };
@@ -2616,8 +2699,18 @@ const replayQueuedLoadEdits = async () => {
   const edits = queuedLoadEdits.splice(0);
   const registered = new Set(getDatasets().map((d) => d.id));
   const weekGroups = new Map(); // dataset|week -> edits
+  const registeredEvents = new Set(getEvents().map((e) => e.id));
   for (const edit of edits) {
     const { kind, datasetId } = edit;
+    // A3: queued before a whole-database import (epoch moved) —
+    // the data it belonged to was replaced; never replay it onto
+    // the imported copy. Event grids also need a still-registered
+    // event, or the replay resurrects an orphan grid.
+    if (edit.epoch !== saveGeneration
+      || (kind === 'eventGrid' && !registeredEvents.has(edit.weekId))) {
+      console.warn('An edit made while the journal was loading was not applied: its data was replaced or removed meanwhile.');
+      continue;
+    }
     if (kind !== 'eventGrid'
       && (!registered.has(datasetId) || datasetGeneration(datasetId) !== edit.generation)) {
       console.warn(`An edit made while the journal was loading was not applied: its dataset (${datasetId}) was replaced or removed meanwhile.`);
@@ -3422,7 +3515,7 @@ const pumpPredecode = () => {
     let stillCurrent = null;
     if (job.datasetId) {
       url = groupThumbUrlCache.get(job.key) ?? null;
-      const epoch = groupThumbEpochs.get(job.key) ?? 0;
+      const epoch = groupThumbEpochs.get(job.key);
       const generation = groupThumbGeneration;
       if (!url || !url.startsWith('blob:')
         || epoch !== job.epoch || generation !== job.generation) {
@@ -3430,7 +3523,7 @@ const pumpPredecode = () => {
       }
       retainGroupThumb(job.datasetId, job.weekId, job.dayName);
       stillCurrent = () => groupThumbUrlCache.get(job.key) === url
-        && (groupThumbEpochs.get(job.key) ?? 0) === epoch
+        && (groupThumbEpochs.get(job.key)) === epoch
         && groupThumbGeneration === generation;
     } else {
       const blob = memCache.get(job.key);
@@ -3511,7 +3604,7 @@ const schedulePredecodeGroupThumb = (datasetId, weekId, dayName, priorityHint = 
   const visibleId = `${datasetId}|${weekId}`;
   enqueuePredecode({
     key, weekId, dayName, datasetId, visibleId,
-    epoch: groupThumbEpochs.get(key) ?? 0,
+    epoch: groupThumbEpochs.get(key),
     generation: groupThumbGeneration,
     priority: isVisibleThumbWeek(visibleId) ? 0 : (priorityHint ?? 50),
   });
@@ -3564,7 +3657,7 @@ export const getStoredThumbFor = (datasetId, weekId, dayName) => {
     batchKey: tKey,
     // Round 22 A-H1: guards captured before getMany, as loadThumb.
     capture: () => ({
-      epoch: groupThumbEpochs.get(tKey) ?? 0,
+      epoch: groupThumbEpochs.get(tKey),
       generation: groupThumbGeneration,
       dsGen: datasetGeneration(datasetId),
     }),
@@ -3590,7 +3683,7 @@ const getStoredThumbForInner = async (datasetId, weekId, dayName, prefetchedThum
   // Round 13 HIGH5 + round 22 A-H1: captured before the batched
   // read, so a delete/replace/wipe during getMany is stale here.
   const { epoch, generation, dsGen } = guard;
-  const stale = () => (groupThumbEpochs.get(tKey) ?? 0) !== epoch
+  const stale = () => (groupThumbEpochs.get(tKey)) !== epoch
     || generation !== groupThumbGeneration
     || datasetGeneration(datasetId) !== dsGen
     || datasetWiping(datasetId);
@@ -6330,7 +6423,9 @@ const parseBackupInput = async (input, verb = 'Importing') => {
       // the worker's attempt. Nothing was wiped; retrying is safe
       // (the heartbeat deadline means this only fires when the
       // worker genuinely stopped beating).
-      throw new Error(`${verb} this backup timed out while reading it, so nothing was changed. Close other heavy tabs/apps and try again.`);
+      throw new Error(workerOut.transportError?.code === 'WORKER_QUEUE_FULL'
+        ? `${verb} this backup could not start because another backup is still being read, so nothing was changed. Try again in a moment.`
+        : `${verb} this backup timed out while reading it, so nothing was changed. Close other heavy tabs/apps and try again.`);
     }
   } else {
     throw new Error('Invalid backup input: expected a backup file or JSON text');
@@ -6407,17 +6502,26 @@ const writeParsedBackup = async (parsed, onProgress) => {
   // a restored week whose id sits in weekSaveDead would never save.
   clearAllSaveState({ wipeAll, targetId: importTargetId });
   globalWipe = true; // refuse new saves until the restore lands (HIGH7)
+  importWipe = { wipeAll, targetId: importTargetId, keepEvents: keptGlobals.includes('sb_events') }; // A3
   // A-M19: a backup missing sb_events keeps the current events —
   // registry AND their grids/pictures. Snapshot the event data
   // the wipe is about to delete (keys the backup itself carries
   // win over the snapshot) and rewrite it after the restore.
   let keptEventData = [];
-  if (wipeAll && keptGlobals.includes('sb_events')) {
-    const carried = new Set([...otherEntries.map(([k]) => k), ...imageBlobs.keys()]);
-    const evKeys = (await keys()).filter((k) => typeof k === 'string'
-      && k.startsWith('sb_ev_') && !carried.has(k));
-    keptEventData = await Promise.all(evKeys.map(async (k) => [k, await get(k)]));
-    keptEventData = keptEventData.filter(([, v]) => v !== undefined);
+  try {
+    if (wipeAll && keptGlobals.includes('sb_events')) {
+      const carried = new Set([...otherEntries.map(([k]) => k), ...imageBlobs.keys()]);
+      const evKeys = (await keys()).filter((k) => typeof k === 'string'
+        && k.startsWith('sb_ev_') && !carried.has(k));
+      keptEventData = await Promise.all(evKeys.map(async (k) => [k, await get(k)]));
+      keptEventData = keptEventData.filter(([, v]) => v !== undefined);
+    }
+  } catch (err) {
+    // Snapshot failed before any wipe: lift the guards or every
+    // later save would refuse for the rest of the session.
+    globalWipe = false;
+    importWipe = null;
+    throw err;
   }
 
   // The backup has validated: the target dataset becomes current now.
@@ -6469,11 +6573,13 @@ const writeParsedBackup = async (parsed, onProgress) => {
     // half-loaded cache and be overwritten by the load.
     await initStorageQueued(onProgress);
     globalWipe = false;
+    importWipe = null;
     // L6: report the skipped 0-byte images so the UI can warn the user
     // (the import itself succeeded).
     return { skippedEmptyImages, warnings };
   } catch (err) {
     globalWipe = false;
+    importWipe = null;
     err.wiped = true;
     throw err;
   }

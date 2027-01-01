@@ -673,6 +673,23 @@ export const sha256HexOf = async (data) => {
 export function normalizeEventGridForExport(grid, onWarn = null) {
   if (!grid || typeof grid !== 'object' || !Array.isArray(grid.rows)) return grid;
   let changed = false;
+  // Round 26 A4: a damaged column role (role: 123) used to ride
+  // export/import forever, read positionally until the first
+  // structural edit stamped that guess permanently. Normalise an
+  // invalid role to the positional reading the app already uses
+  // (first/last notes, middle chart — eventColumns.colRoleOf),
+  // named through onWarn. Absent role (pre-role grids) and valid
+  // roles pass through untouched.
+  let cols = grid.cols;
+  if (Array.isArray(grid.cols)) {
+    cols = grid.cols.map((c, i) => {
+      if (!c || typeof c !== 'object' || c.role == null || c.role === 'notes' || c.role === 'chart') return c;
+      changed = true;
+      const role = i === 0 || i === grid.cols.length - 1 ? 'notes' : 'chart';
+      onWarn?.(`An event column had a damaged type (${JSON.stringify(c.role)}); it was kept as a ${role} column, matching how the app already treated it.`);
+      return { ...c, role };
+    });
+  }
   const rows = grid.rows.map((row) => {
     if (!row || typeof row !== 'object' || !row.cells || typeof row.cells !== 'object') return row;
     let rowChanged = false;
@@ -727,7 +744,7 @@ export function normalizeEventGridForExport(grid, onWarn = null) {
     }
     return rowChanged ? { ...row, cells } : row;
   });
-  return changed ? { ...grid, rows } : grid;
+  return changed ? { ...grid, ...(Array.isArray(grid.cols) ? { cols } : {}), rows } : grid;
 }
 
 /* Round 22 C-M5 (import half): cap mark count / comment text in
@@ -1045,7 +1062,7 @@ export const parseBackup = async (
     const registryEntry = data.find(([k]) => k === 'sb_datasets');
     const currentEntry = data.find(([k]) => k === 'sb_current_dataset');
     const registry = registryEntry?.[1];
-    const isDatasetEntry = (d) => d && typeof d === 'object' && isValidId(d.id) && typeof d.index === 'string' && d.index !== '' && Number.isFinite(d.year);
+    const isDatasetEntry = (d) => d && typeof d === 'object' && isValidId(d.id) && typeof d.index === 'string' && d.index.trim() !== '' && Number.isFinite(d.year);
     if (!Array.isArray(registry) || registry.length === 0 || !registry.every(isDatasetEntry)
       || new Set(registry.map((d) => d.id)).size !== registry.length) {
       throw new Error('Invalid backup: the dataset list (sb_datasets) is missing, empty, malformed, or has duplicate/invalid ids.');
@@ -1121,7 +1138,7 @@ export const parseBackup = async (
     // dataset; validate it the same way as the whole-DB registry above.
     if (marker !== undefined) {
       const m = marker[1];
-      if (!m || typeof m !== 'object' || !isValidId(m.id) || typeof m.index !== 'string' || m.index === '' || !Number.isFinite(m.year)) {
+      if (!m || typeof m !== 'object' || !isValidId(m.id) || typeof m.index !== 'string' || m.index.trim() === '' || !Number.isFinite(m.year)) {
         throw new Error('Invalid backup: the dataset marker (sb_dataset) is malformed.');
       }
     }
@@ -1231,8 +1248,8 @@ export const parseBackup = async (
   if (eventsEntry !== undefined && !keptGlobalKeys.has('sb_events')) {
     const ev = eventsEntry[1];
     const ok = Array.isArray(ev) && ev.every((x) => x && typeof x === 'object'
-      && isValidId(x.id) && typeof x.name === 'string' && x.name !== ''
-      && typeof x.index === 'string' && x.index !== '')
+      && isValidId(x.id) && typeof x.name === 'string' && x.name.trim() !== ''
+      && typeof x.index === 'string' && x.index.trim() !== '')
       && new Set(ev.map((x) => x.id)).size === ev.length;
     if (!ok) throw new Error('Invalid backup: the events list (sb_events) is malformed. Nothing was changed.');
     eventIds = new Set(ev.map((x) => x.id));
@@ -1562,6 +1579,79 @@ export const parseBackup = async (
         return rowChanged ? { ...row, cells } : row;
       });
       if (gridChanged) entry[1] = { ...v, rows };
+    }
+  }
+
+  // Round 26 A2/A4/A7 (after checksum verification, like the caps
+  // above, so the file verifies exactly as written): readable
+  // legacy/crafted shapes are warn-and-keep or warn-and-normalise,
+  // never a rejected restore — rejecting would lose the whole
+  // backup over a label. Padded index/event names trim (a padded
+  // index could never be renamed afterwards); duplicate
+  // index+year pairs, fractional years, slug-variant index names
+  // and duplicate event names keep every entry (ids/data intact)
+  // and are named in the warnings. Kept-current globals and
+  // preserved-exact entries are untouched.
+  for (const entry of otherEntries) {
+    const [k, v] = entry;
+    if (preservedNonImages.has(k) || keptGlobalKeys.has(k)) continue;
+    if (k.startsWith('sb_ev_') && !k.includes('__img_') && !k.includes('__thumb_') && !k.includes('__med_')
+      && v && typeof v === 'object' && Array.isArray(v.rows)) {
+      entry[1] = normalizeEventGridForExport(v, (m) => warnings.push(m)); // A4 role
+    } else if (k === 'sb_datasets' && Array.isArray(v)) {
+      const slug = (name) => String(name).trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'index';
+      let trimmed = false;
+      const registry = v.map((d) => {
+        if (!d || typeof d !== 'object' || typeof d.index !== 'string' || d.index === d.index.trim()) return d;
+        trimmed = true;
+        return { ...d, index: d.index.trim() };
+      });
+      if (trimmed) {
+        entry[1] = registry;
+        warnings.push('An index name in the backup had leading/trailing spaces; it was trimmed so the index can be renamed and its events follow it.');
+      }
+      const pairs = new Map();
+      for (const d of registry) {
+        if (!d || typeof d !== 'object') continue;
+        const pair = `${d.index} ${d.year}`;
+        if (pairs.has(pair)) {
+          warnings.push(`The backup contains two journals for "${d.index} · ${d.year}" under different ids; both were restored and no data was dropped, but the year menu reaches only the first — All-years shows both.`);
+        } else pairs.set(pair, d.id);
+        if (Number.isFinite(d.year) && !Number.isInteger(d.year)) {
+          warnings.push(`The journal "${d.index} · ${d.year}" in the backup has a fractional year; it was restored exactly as stored.`);
+        }
+      }
+      const indexNames = [...new Set(registry.filter((d) => d && typeof d.index === 'string').map((d) => d.index))];
+      for (let i = 0; i < indexNames.length; i++) {
+        for (let j = i + 1; j < indexNames.length; j++) {
+          if (indexNames[i].toLowerCase() === indexNames[j].toLowerCase()
+            || slug(indexNames[i]) === slug(indexNames[j])) {
+            warnings.push(`The backup contains two index names that read as the same index ("${indexNames[i]}" and "${indexNames[j]}"); both were restored exactly as stored, so their years stay under separate index rows.`);
+          }
+        }
+      }
+    } else if (k === 'sb_events' && Array.isArray(v)) {
+      let trimmed = false;
+      const events = v.map((e) => {
+        if (!e || typeof e !== 'object') return e;
+        const name = typeof e.name === 'string' ? e.name.trim() : e.name;
+        const index = typeof e.index === 'string' ? e.index.trim() : e.index;
+        if (name === e.name && index === e.index) return e;
+        trimmed = true;
+        return { ...e, name, index };
+      });
+      if (trimmed) {
+        entry[1] = events;
+        warnings.push('An event name or index in the backup had leading/trailing spaces; it was trimmed.');
+      }
+      const names = new Map();
+      for (const e of events) {
+        if (!e || typeof e.name !== 'string') continue;
+        const key = e.name.toLowerCase();
+        if (names.has(key)) {
+          warnings.push(`The backup contains more than one event named "${names.get(key)}"; all were restored and no data was dropped, but the dropdown rows read the same — rename one to tell them apart.`);
+        } else names.set(key, e.name);
+      }
     }
   }
 

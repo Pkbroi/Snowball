@@ -24,7 +24,7 @@ test.describe('GoTo modal (bug 10)', () => {
 
   test('the Custom range tab stays disabled until both ends are picked', async ({ page }) => {
     const goTo = await openGoTo(page);
-    await page.getByRole('button', { name: 'Custom range' }).click();
+    await page.getByRole('tab', { name: 'Custom range' }).click();
     const from = page.locator('input[type="date"]').nth(0);
     const to = page.locator('input[type="date"]').nth(1);
     await expect(goTo).toBeDisabled();

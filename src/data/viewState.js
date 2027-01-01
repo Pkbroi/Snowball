@@ -39,8 +39,14 @@ export function readViewState(key) {
     if (legacy != null) {
       // Migrate once: the session copy is from this session (or a
       // pre-upgrade build) and is fresher than anything local.
-      try { local?.setItem(key, legacy); } catch { /* quota: keep reading it */ }
-      try { session?.removeItem(key); } catch { /* ignore */ }
+      // Round 27: only drop the session copy once the local write
+      // actually landed — on quota failure the session copy is the
+      // only surviving one and removing it lost the value.
+      let migrated = false;
+      try { local?.setItem(key, legacy); migrated = local?.getItem(key) === legacy; } catch { /* quota */ }
+      if (migrated) {
+        try { session?.removeItem(key); } catch { /* ignore */ }
+      }
       return legacy;
     }
     return local?.getItem(key) ?? null;
@@ -50,8 +56,19 @@ export function readViewState(key) {
 }
 
 export function writeViewState(key, value) {
-  try { store('localStorage')?.setItem(key, String(value)); } catch { /* best-effort */ }
-  try { store('sessionStorage')?.removeItem(key); } catch { /* ignore */ }
+  let written = false;
+  try {
+    const local = store('localStorage');
+    local?.setItem(key, String(value));
+    written = local?.getItem(key) === String(value);
+  } catch { /* quota: fall through to the session copy below */ }
+  try {
+    if (written) store('sessionStorage')?.removeItem(key);
+    // Local write failed (quota): keep the value in sessionStorage
+    // so it at least survives a reload; readViewState migrates it
+    // back to local once space frees up.
+    else store('sessionStorage')?.setItem(key, String(value));
+  } catch { /* best-effort */ }
 }
 
 export function removeViewState(key) {
