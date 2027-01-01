@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { selectYear, expectYear } from './helpers/datasets.js';
 import { makeChartPng } from './helpers/chart-png.js';
 
 // Round 26 DATA SAFETY (scan 2027-01-01): A1 slug-variant index
@@ -50,13 +51,13 @@ test('A1 variant index name adds the year under the canonical index; A2 duplicat
   await page.getByTestId('add-dataset-year-input').fill('2027');
   await page.getByTestId('add-dataset-submit').click();
   await expect(page.getByTestId('dataset-menu-btn-label')).toHaveText('Nifty 50');
-  await expect(page.getByTestId('dataset-year-select')).toHaveValue('2027');
+  await expectYear(page, '2027');
   await page.getByTestId('dataset-menu-btn').click();
   await expect(page.locator('[data-testid^="menu-index-"]')).toHaveCount(1);
   await expect(page.getByTestId(`menu-event-${evId}`)).toBeVisible();
   await page.keyboard.press('Escape');
   // 2026 history is one year-pill step away, week intact.
-  await page.getByTestId('dataset-year-select').selectOption('2026');
+  await selectYear(page, '2026');
   await expect(page.locator('div[data-testid^="week-row-week-custom-"]')).toHaveCount(1);
 });
 

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { expectYear, yearOptionLabels } from './helpers/datasets.js';
 import { makeChartPng } from './helpers/chart-png.js';
 
 // Events preview: the header dataset button's dropdown, split into
@@ -70,7 +71,7 @@ test.describe('Events preview', () => {
     await seed(page);
     // The header shows the current index on the button, no sidebar.
     await expect(page.getByTestId('dataset-menu-btn-label')).toHaveText('Nifty 50');
-    await expect(page.getByTestId('dataset-year-select')).toHaveValue('2026');
+    await expectYear(page, '2026');
     await expect(page.getByTestId('sidebar')).toHaveCount(0);
     await openMenu(page);
     const menu = page.getByTestId('dataset-menu');
@@ -90,11 +91,14 @@ test.describe('Events preview', () => {
     await expect(menu).toContainText('EVENTS');
     await expect(menu).toContainText('Budget Day 2026');
     await expect(menu).toContainText('New event');
-    // The year pill still carries the years and All.
-    await expect(page.locator('select[data-testid="dataset-year-select"] option[value="__all__"]')).toHaveCount(1);
-    await expect(page.locator('select[data-testid="dataset-year-select"] option[value="2025"]')).toHaveCount(1);
-    // The current index row is marked current.
+    // The year pill still carries the years and All — custom glass
+    // menu since 2027-01-02 (native select popup turned white on
+    // hover in Electron). Opening it closes the dataset menu
+    // (outside press), so check the current-row mark first.
     await expect(page.getByTestId('menu-index-nifty-50')).toHaveAttribute('aria-current', 'true');
+    const yearLabels = await yearOptionLabels(page);
+    expect(yearLabels).toContain('All');
+    expect(yearLabels).toContain('2025');
     await page.screenshot({ path: `${OUT}/events-menu.png` });
   });
 
@@ -195,6 +199,6 @@ test.describe('Events preview', () => {
     // The new index opens as a journal, not inside the event grid.
     await expect(page.getByTestId('event-grid')).toHaveCount(0);
     await expect(page.getByTestId('dataset-menu-btn-label')).toHaveText('Bank Nifty');
-    await expect(page.getByTestId('dataset-year-select')).toHaveValue('2026');
+    await expectYear(page, '2026');
   });
 });

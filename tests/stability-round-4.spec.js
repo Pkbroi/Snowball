@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { selectYear } from './helpers/datasets.js';
 import { makeChartPng } from './helpers/chart-png.js';
 
 // Stability round 4 headline fixes:
@@ -59,7 +60,7 @@ test('search survives opening an other-year cell from All', async ({ page }) => 
   });
   await page.reload();
   await expect(page.getByTestId('dataset-year-select')).toBeVisible({ timeout: 30000 });
-  await page.getByTestId('dataset-year-select').selectOption('__all__');
+  await selectYear(page, '__all__');
   await expect(page.getByTestId('all-years-view')).toBeVisible({ timeout: 30000 });
   const search = page.getByTestId('search-input');
   await search.fill('tag=(gapup)');

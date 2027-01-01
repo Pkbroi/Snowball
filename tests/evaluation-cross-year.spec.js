@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { selectYear, expectYear } from './helpers/datasets.js';
 import { makeChartPng } from './helpers/chart-png.js';
 
 // Evaluation flip in the cross-year views: the Charts/Evaluation toggle
@@ -79,8 +80,8 @@ test.setTimeout(180000);
 test('All-years cells flip to the evaluation report', async ({ page }) => {
   const { w26, w25 } = await seed(page);
   // Open All years from the year pill.
-  await page.getByTestId('dataset-year-select').selectOption('__all__');
-  await expect(page.getByTestId('dataset-year-select')).toHaveValue('__all__');
+  await selectYear(page, '__all__');
+  await expectYear(page, '__all__');
   const mon26 = `all-day-cell-nifty-50_2026-${w26}-Monday`;
   const tue26 = `all-day-cell-nifty-50_2026-${w26}-Tuesday`;
   const mon25 = `all-day-cell-nifty-50_2025-${w25}-Monday`;

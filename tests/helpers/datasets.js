@@ -33,11 +33,35 @@ export async function switchToDataset(page, index, year) {
   await openMenu(page);
   await page.getByTestId(`menu-index-${idxSlug(index)}`).click();
   await expectCurrentIndex(page, index);
-  const currentYear = await page.getByTestId('dataset-year-select').inputValue();
+  const currentYear = await page.getByTestId('dataset-year-select').getAttribute('data-value');
   if (Number(currentYear) !== year) {
-    await page.getByTestId('dataset-year-select').selectOption(String(year));
-    await expect(page.getByTestId('dataset-year-select')).toHaveValue(String(year));
+    await selectYear(page, String(year));
+    await expectYear(page, String(year));
   }
+}
+
+// Year pill is a custom glass menu (2027-01-02: the native select
+// popup turned white on hover in Electron, years invisible).
+// data-value carries '__all__' or the year, like the old select.
+export async function selectYear(page, value) {
+  await page.getByTestId('dataset-year-select').click();
+  await expect(page.getByTestId('year-menu')).toBeVisible();
+  await page.getByTestId(`year-option-${value === '__all__' ? 'all' : value}`).click();
+  await expect(page.getByTestId('year-menu')).toHaveCount(0);
+}
+
+export async function expectYear(page, value, options) {
+  await expect(page.getByTestId('dataset-year-select'))
+    .toHaveAttribute('data-value', String(value), options);
+}
+
+export async function yearOptionLabels(page) {
+  await page.getByTestId('dataset-year-select').click();
+  await expect(page.getByTestId('year-menu')).toBeVisible();
+  const labels = await page.locator('[data-testid^="year-option-"]').allTextContents();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('year-menu')).toHaveCount(0);
+  return labels.map((t) => t.replace('✓', '').trim());
 }
 
 export async function expectCurrentIndex(page, index) {
@@ -80,7 +104,7 @@ export async function seedDefaultJournalWeek(page) {
   await page.goto('/');
   await expect(page.getByTestId('add-week-btn')).toBeVisible({ timeout: 30000 });
   await expectCurrentIndex(page, 'Nifty 50');
-  await expect(page.getByTestId('dataset-year-select')).toHaveValue('2026');
+  await expectYear(page, '2026');
   await page.getByTestId('add-week-btn').click();
   await expectJournalReady(page);
 }

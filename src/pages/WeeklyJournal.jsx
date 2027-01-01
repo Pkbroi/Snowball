@@ -2528,6 +2528,100 @@ const AllYearRow = memo(function AllYearRow({ week, gridCols, matchedDays = null
   );
 });
 
+/* ── Year menu: custom glass list, NOT a native <select> ──
+   2027-01-02 (user photo): the native select popup is drawn by
+   Windows/Electron, unthemed — hovering turned the list white and
+   the years invisible, clearing only when the cursor left. CSS
+   cannot theme that popup reliably in Electron, so the year pill
+   is now the same portal glass menu as Index/Groups: All first,
+   then years latest-first, current marked, hover/focus translucent
+   white on glass (never a white fill). Keyboard: Enter/Space or
+   Arrow keys open, arrows/Home/End move, typeahead by first
+   character, Enter picks, Escape/Tab/outside press close with
+   focus returning to the pill (useMenuPattern). */
+function YearMenu({ years, value, disabled, onPick }) {
+  const [open, setOpen] = useState(false);
+  const anchorRef = useRef(null);
+  const btnRef = useRef(null);
+  const menuRef = useRef(null);
+  const menuRect = useAnchorRect(open, anchorRef);
+  const close = useCallback(() => setOpen(false), []);
+  const { closeAndReturn } = useMenuPattern({
+    open, onClose: close, anchorRef: btnRef, menuRef, initial: 'current',
+  });
+  const options = [
+    { value: '__all__', label: 'All' },
+    ...years.map((y) => ({ value: String(y), label: String(y) })),
+  ];
+  const current = options.find((o) => o.value === String(value)) ?? options[0];
+  const pick = (v) => () => { onPick(v); closeAndReturn(); };
+  const rowCls = (active) => `flex w-full items-center gap-2 px-3 py-2 rounded-lg text-[13px] font-bold text-left transition-colors ${active ? 'bg-white/10 text-white' : 'text-white/80 hover:bg-white/10 hover:text-white focus:bg-white/10 focus:text-white'}`;
+  return (
+    <div className="relative shrink-0" ref={anchorRef}>
+      <button
+        ref={btnRef}
+        type="button"
+        data-testid="dataset-year-select"
+        data-value={current.value}
+        aria-label="Year"
+        aria-haspopup="menu" aria-expanded={open}
+        disabled={disabled}
+        onClick={() => { if (open) close(); else setOpen(true); }}
+        onKeyDown={(e) => {
+          if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) {
+            e.preventDefault();
+            if (!open) setOpen(true);
+          }
+        }}
+        className="sb-glass-header-btn appearance-none bg-black border border-black rounded-full pl-3 pr-7 py-1.5 text-[13px] font-label-md font-bold text-white focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+      >
+        {current.label}
+        <span aria-hidden="true" className="material-symbols-outlined absolute right-2 top-1/2 -translate-y-1/2 text-[16px] text-white pointer-events-none">expand_more</span>
+      </button>
+      {open && (
+        <>
+          {createPortal(<div data-testid="year-menu-backdrop" className="fixed inset-0 z-20" onClick={close} onContextMenu={(e) => { e.preventDefault(); close(); }} />, document.body)}
+          {menuRect && createPortal(
+          <div
+            ref={menuRef} role="menu" aria-label="Year"
+            data-testid="year-menu"
+            onKeyDown={(e) => {
+              // Typeahead, like the native select: 'a' -> All,
+              // a digit -> first year starting with it, cycling.
+              if (e.key.length !== 1 || e.metaKey || e.ctrlKey || e.altKey) return;
+              const items = [...(menuRef.current?.querySelectorAll('[data-menu-item]') ?? [])];
+              const start = items.indexOf(document.activeElement);
+              const ordered = [...items.slice(start + 1), ...items.slice(0, start + 1)];
+              const hit = ordered.find((el) => el.textContent.trim().toLowerCase().startsWith(e.key.toLowerCase()));
+              if (hit) { e.preventDefault(); hit.focus(); }
+            }}
+            style={{ position: 'fixed', left: Math.max(8, Math.min(menuRect.left, window.innerWidth - 148)), top: menuRect.bottom + 8, minWidth: Math.max(140, menuRect.width) }}
+            className="sb-glass-dialog z-50 max-h-[70vh] overflow-y-auto custom-scrollbar py-1 px-1"
+          >
+            {options.map((o) => {
+              const active = o.value === current.value;
+              return (
+                <button
+                  key={o.value} type="button" role="menuitemradio" data-menu-item
+                  aria-checked={active}
+                  aria-current={active ? 'true' : undefined}
+                  data-testid={`year-option-${o.value === '__all__' ? 'all' : o.value}`}
+                  data-value={o.value}
+                  onClick={pick(o.value)}
+                  className={rowCls(active)}
+                >
+                  <span className="w-4 shrink-0 text-center">{active ? '✓' : ''}</span>
+                  <span>{o.label}</span>
+                </button>
+              );
+            })}
+          </div>, document.body)}
+        </>
+      )}
+    </div>
+  );
+}
+
 /* ── Dataset menu: the index list, split into Indices and Events ──
    The header button shows the current index (or the open event's
    name); its dropdown is the top-down list. INDICES is a flat list
@@ -4365,42 +4459,32 @@ export default function WeeklyJournal() {
                   a preset view has no year variable. It stays while
                   creating a group (normal/search view). */}
               {!eventMode && !activeGroup && (
-              <div className="relative">
-                <select
-                  data-testid="dataset-year-select"
-                  aria-label="Year"
-                  value={allYears ? '__all__' : currentDataset.year}
-                  disabled={switchingDataset}
-                  onChange={(e) => {
-                    if (e.target.value === '__all__') {
-                      clearGroup();
-                      // L3: entering All used to come from the menu,
-                      // which cleared the date filter (the filter has
-                      // no effect in the All-years view). The menu
-                      // entry point is gone, so the year pill does it.
-                      setDateFilter(null);
-                      removeViewState('sb_date_filter');
-                      setAllYears(true);
-                      return;
-                    }
-                    // By lookup, not derived id: renamed indexes
-                    // keep their pre-rename dataset ids.
-                    const targetId = datasets.find((d) => d.index === currentDataset.index && d.year === Number(e.target.value))?.id;
-                    if (!targetId) return;
-                    if (targetId === currentDataset.id) { setAllYears(false); return; }
-                    // Leave All only once the switch lands — a failed
-                    // switch must not dump the user out of All.
-                    handleSwitchDataset(targetId).then((ok) => { if (ok) setAllYears(false); });
-                  }}
-                  className="sb-glass-header-btn appearance-none bg-black border border-black rounded-full pl-3 pr-7 py-1.5 text-[13px] font-label-md font-bold text-white focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer disabled:opacity-50"
-                >
-                  <option value="__all__">All</option>
-                  {datasets.filter((d) => d.index === currentDataset.index).map((d) => d.year).sort((a, b) => b - a).map((y) => (
-                    <option key={y} value={y}>{y}</option>
-                  ))}
-                </select>
-                <span aria-hidden="true" className="material-symbols-outlined absolute right-2 top-1/2 -translate-y-1/2 text-[16px] text-white pointer-events-none">expand_more</span>
-              </div>
+              <YearMenu
+                years={datasets.filter((d) => d.index === currentDataset.index).map((d) => d.year).sort((a, b) => b - a)}
+                value={allYears ? '__all__' : currentDataset.year}
+                disabled={switchingDataset}
+                onPick={(picked) => {
+                  if (picked === '__all__') {
+                    clearGroup();
+                    // L3: entering All used to come from the menu,
+                    // which cleared the date filter (the filter has
+                    // no effect in the All-years view). The menu
+                    // entry point is gone, so the year pill does it.
+                    setDateFilter(null);
+                    removeViewState('sb_date_filter');
+                    setAllYears(true);
+                    return;
+                  }
+                  // By lookup, not derived id: renamed indexes
+                  // keep their pre-rename dataset ids.
+                  const targetId = datasets.find((d) => d.index === currentDataset.index && d.year === Number(picked))?.id;
+                  if (!targetId) return;
+                  if (targetId === currentDataset.id) { setAllYears(false); return; }
+                  // Leave All only once the switch lands — a failed
+                  // switch must not dump the user out of All.
+                  handleSwitchDataset(targetId).then((ok) => { if (ok) setAllYears(false); });
+                }}
+              />
               )}
             </div>
 

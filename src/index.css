@@ -548,8 +548,7 @@ body { overscroll-behavior: none; }
   color: #ffffff !important;
   font-weight: 900 !important;
 }
-.glass-header button.sb-glass-header-btn:hover,
-.glass-header select.sb-glass-header-btn:hover {
+.glass-header button.sb-glass-header-btn:hover {
   background: rgba(255,255,255,.14) !important;
 }
 /* Inner toggle/zoom buttons ride on their pill's one blur. */

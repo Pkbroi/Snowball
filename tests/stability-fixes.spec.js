@@ -3,7 +3,7 @@ import { collectAppDialogs } from './helpers/app-dialog.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeChartPng } from './helpers/chart-png.js';
-import { createDatasetViaMenu, switchToDataset, expectCurrentIndex, closeMenu } from './helpers/datasets.js';
+import { createDatasetViaMenu, switchToDataset, expectCurrentIndex, closeMenu, selectYear } from './helpers/datasets.js';
 
 // Stability-scan fixes round (2026-12-10): M1–M3, L1–L9, T1–T2.
 // Each test has a discriminating negative control (it fails with the
@@ -107,7 +107,7 @@ test.describe('Stability fixes (2026-12-10)', () => {
   test('L2: group and All-years cannot both be on', async ({ page }) => {
     await seedOneGroup(page);
     // Pick All, then a group: the year pill must leave All behind.
-    await page.getByTestId('dataset-year-select').selectOption('__all__');
+    await selectYear(page, '__all__');
     await expect(page.getByTestId('all-years-view')).toBeVisible();
     await openFirstGroup(page);
     await expect(page.getByTestId('group-view')).toBeVisible();
@@ -117,7 +117,7 @@ test.describe('Stability fixes (2026-12-10)', () => {
     // Clear the group, then All: the group stays cleared.
     await page.getByTestId('groups-btn').click();
     await page.getByTestId('groups-none').click();
-    await page.getByTestId('dataset-year-select').selectOption('__all__');
+    await selectYear(page, '__all__');
     await expect(page.getByTestId('all-years-view')).toBeVisible();
     await expect(page.getByTestId('group-view')).toHaveCount(0);
     await expect(page.getByTestId('groups-btn')).toHaveText('None');
@@ -142,7 +142,7 @@ test.describe('Stability fixes (2026-12-10)', () => {
     await page.getByTestId('search-input').fill('gapup');
     await page.waitForTimeout(300);
     // All now comes from the year pill (the menu no longer lists it).
-    await page.getByTestId('dataset-year-select').selectOption('__all__');
+    await selectYear(page, '__all__');
     await expect(page.getByTestId('all-years-view')).toBeVisible();
     // Date filter cleared (the dot is gone); search kept.
     await expect(page.locator('button[title="Go to date filter"] span.bg-primary')).toHaveCount(0);

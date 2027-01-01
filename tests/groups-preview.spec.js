@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { selectYear, expectYear } from './helpers/datasets.js';
 import { makeChartPng } from './helpers/chart-png.js';
 
 // Chart groups preview, round 2: year "All", group "None" by default,
@@ -83,8 +84,8 @@ async function seed(page) {
 }
 
 async function selectAllYears(page) {
-  await page.getByTestId('dataset-year-select').selectOption('__all__');
-  await expect(page.getByTestId('dataset-year-select')).toHaveValue('__all__');
+  await selectYear(page, '__all__');
+  await expectYear(page, '__all__');
   const view = page.getByTestId('all-years-view');
   await expect(view).toBeVisible();
   return view;

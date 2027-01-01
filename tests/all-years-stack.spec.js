@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { selectYear } from './helpers/datasets.js';
 import { makeChartPng } from './helpers/chart-png.js';
 
 // All-years stacked rows (2026-12-12): selecting All in the year pill
@@ -55,7 +56,7 @@ test('All stacks year chunks latest-first and the oldest year opens', async ({ p
   await page.reload();
   await expect(page.locator('[data-testid^="week-row-"]').first()).toBeVisible({ timeout: 30000 });
 
-  await page.getByTestId('dataset-year-select').selectOption('__all__');
+  await selectYear(page, '__all__');
   await expect(page.getByTestId('all-years-view')).toBeVisible({ timeout: 30000 });
   await expect(page.locator('[data-testid^="all-week-row-"]')).toHaveCount(6, { timeout: 30000 });
 

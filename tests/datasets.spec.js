@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { createDatasetViaMenu, switchToDataset, expectCurrentIndex, closeMenu } from './helpers/datasets.js';
+import { createDatasetViaMenu, switchToDataset, expectCurrentIndex, closeMenu, selectYear, expectYear, yearOptionLabels } from './helpers/datasets.js';
 
 test.describe('Index / Year datasets', () => {
   test.beforeEach(async ({ page }) => {
@@ -14,7 +14,7 @@ test.describe('Index / Year datasets', () => {
   // changes with it — deliberately, in the same commit.
   test('fresh profile defaults to the pinned Nifty 50 / 2026 (rollover choice open)', async ({ page }) => {
     await expectCurrentIndex(page, 'Nifty 50');
-    await expect(page.getByTestId('dataset-year-select')).toHaveValue('2026');
+    await expectYear(page, '2026');
     // The dataset button sits between the search bar and the year pill.
     const searchBox = await page.getByTestId('search-input').boundingBox();
     const menuBtnBox = await page.getByTestId('dataset-menu-btn').boundingBox();
@@ -39,14 +39,14 @@ test.describe('Index / Year datasets', () => {
 
     // New dataset: empty journal, menu button shows Bank Nifty / 2026.
     await expectCurrentIndex(page, 'Bank Nifty');
-    await expect(page.getByTestId('dataset-year-select')).toHaveValue('2026');
+    await expectYear(page, '2026');
     // The newly added index appears in the menu list…
     await page.getByTestId('dataset-menu-btn').click();
     await expect(page.getByTestId('menu-index-bank-nifty')).toHaveCount(1);
     await expect(page.getByTestId('menu-index-nifty-50')).toHaveCount(1);
     await closeMenu(page);
     // …and its year appears in the year pill list.
-    const yearOptions = await page.getByTestId('dataset-year-select').locator('option').allTextContents();
+    const yearOptions = await yearOptionLabels(page);
     expect(yearOptions).toContain('2026');
     await expect(row).not.toBeVisible();
     await expect(page.locator('div[data-testid^="week-row-week-custom-"]')).toHaveCount(0);
@@ -63,14 +63,14 @@ test.describe('Index / Year datasets', () => {
 
     await createDatasetViaMenu(page, 'Nifty 50', 2025);
 
-    await expect(page.getByTestId('dataset-year-select')).toHaveValue('2025');
+    await expectYear(page, '2025');
     // The newly added year appears in the year pill list.
-    const yearOptions = await page.getByTestId('dataset-year-select').locator('option').allTextContents();
+    const yearOptions = await yearOptionLabels(page);
     expect(yearOptions).toContain('2025');
     expect(yearOptions).toContain('2026');
     await expect(page.locator('div[data-testid^="week-row-week-custom-"]')).toHaveCount(0);
 
-    await page.getByTestId('dataset-year-select').selectOption('2026');
+    await selectYear(page, '2026');
     await expect(page.locator('div[data-testid^="week-row-week-custom-"]')).toHaveCount(1);
   });
 

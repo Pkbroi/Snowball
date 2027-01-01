@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { selectYear, expectYear } from './helpers/datasets.js';
 import { makeChartPng } from './helpers/chart-png.js';
 
 // All-years fixes (2026-12-12): charts were invisible in a lot of
@@ -50,7 +51,7 @@ test('legacy chart without meta shows in All; All survives the detail round trip
   await expect(page.locator('[data-testid^="day-cell-"] img').first()).toBeVisible({ timeout: 30000 });
 
   // All: the legacy chart must be visible in the stacked cell.
-  await page.getByTestId('dataset-year-select').selectOption('__all__');
+  await selectYear(page, '__all__');
   await expect(page.getByTestId('all-years-view')).toBeVisible({ timeout: 30000 });
   const cell = page.getByTestId(`all-day-cell-nifty-50_2026-${weekId}-Monday`);
   await expect(cell.locator('img')).toBeVisible({ timeout: 15000 });
@@ -59,7 +60,7 @@ test('legacy chart without meta shows in All; All survives the detail round trip
   await cell.dblclick();
   await expect(page).toHaveURL(new RegExp(`/trade/${weekId}`), { timeout: 30000 });
   await page.getByLabel('Back to Journal').click();
-  await expect(page.getByTestId('dataset-year-select')).toHaveValue('__all__', { timeout: 30000 });
+  await expectYear(page, '__all__', { timeout: 30000 });
   await expect(page.getByTestId('all-years-view')).toBeVisible({ timeout: 30000 });
   await expect(page.getByTestId(`all-day-cell-nifty-50_2026-${weekId}-Monday`).locator('img')).toBeVisible({ timeout: 15000 });
 });

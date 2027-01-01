@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { selectYear } from './helpers/datasets.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeChartPng } from './helpers/chart-png.js';
@@ -143,7 +144,7 @@ test('B15: All-years return highlight lands on the right year for a repeated wee
   }, png.toString('base64'));
   await page.reload();
   await expect(page.locator('[data-testid^="week-row-"]').first()).toBeVisible({ timeout: 30000 });
-  await page.getByTestId('dataset-year-select').selectOption('__all__');
+  await selectYear(page, '__all__');
   await expect(page.getByTestId('all-years-view')).toBeVisible({ timeout: 30000 });
   const cell2025 = page.getByTestId('all-day-cell-nifty-50_2025-week-same-Monday');
   await expect(cell2025).toBeVisible({ timeout: 30000 });

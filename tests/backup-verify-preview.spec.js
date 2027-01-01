@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { selectYear } from './helpers/datasets.js';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -143,7 +144,7 @@ test('restart restores search, All-years, Evaluation, zoom and scroll; then grou
   await expect(page.locator('[data-testid^="week-row-"]').first()).toBeVisible({ timeout: 30000 });
 
   // Set up the view: All-years + search + Evaluation + zoom + scroll.
-  await page.getByTestId('dataset-year-select').selectOption('__all__');
+  await selectYear(page, '__all__');
   await expect(page.getByTestId('all-years-view')).toBeVisible({ timeout: 30000 });
   await page.getByTestId('search-input').fill('tag=gapup');
   await page.waitForTimeout(800);

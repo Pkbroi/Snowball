@@ -4017,3 +4017,31 @@ Verification: vitest 497/497 (46 files), build + verify-dist OK
 dialog-glass-theme 1/1; targeted weekly-journal +
 header-menus-visible + dropdown-outside-close + evaluation +
 themed-dialogs 21/21 serial. Not pushed, no exe (parent ships).
+
+## Year dropdown white-on-hover (2027-01-02, head d1a88dea)
+User photo: year list in the top header turned white on cursor
+hover, years invisible, clearing when the cursor left. Cause: the
+year pill was the last native <select> in the header; its popup is
+drawn by Windows/Electron unthemed and CSS cannot theme it
+reliably. Fix: YearMenu custom portal glass menu (same
+.sb-glass-dialog + useMenuPattern as Index/Groups) — All first,
+years latest-first, current checked, hover/focus translucent
+white (.14) on glass with white text, never a white fill.
+Keyboard preserved: Enter/Space/Arrow keys open on current,
+arrows/Home/End move, typeahead ('a' -> All, digit -> year),
+Enter picks, Escape/Tab/outside press close, focus returns to
+the pill; outside click not swallowed. All/years selection,
+renamed-index lookup, leave-All-only-on-successful-switch, view
+state and narrow fit unchanged; pill keeps data-testid
+dataset-year-select + data-value for tests. Specs migrated from
+selectOption/toHaveValue/option to selectYear/expectYear/
+yearOptionLabels helpers. New tests/year-menu.spec.js asserts no
+header <select>, glass computed styles, hover bg
+rgba(255,255,255,.14) + white text, keyboard/typeahead/All,
+reload persistence, outside close, narrow fit; screenshots
+year-menu-hover-{wide,narrow}.png. Verification: vitest 497/497
+(46 files), build + verify-dist OK (25 assets), lint 0 errors /
+23 warnings baseline; Playwright year-menu 1/1, datasets +
+header-menus + year-visibility batch passed (dropdown-outside-
+close detail-tag flake passed isolated rerun), all-years/groups
+targeted 6/6. Not pushed, no exe (parent ships).

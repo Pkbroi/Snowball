@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { selectYear } from './helpers/datasets.js';
 import { makeChartPng } from './helpers/chart-png.js';
 
 // Zoom must actually scale the interface in every view (reported
@@ -76,10 +77,10 @@ test('zoom scales cells in normal, All-years, Groups and Events', async ({ page 
   await page.screenshot({ path: `${OUT}/zoom-normal-100.png` });
 
   // All-years stack.
-  await page.getByTestId('dataset-year-select').selectOption('__all__');
+  await selectYear(page, '__all__');
   await expect(page.getByTestId('all-years-view')).toBeVisible({ timeout: 30000 });
   await check('all-years', '[data-testid^="all-day-cell-"]');
-  await page.getByTestId('dataset-year-select').selectOption('2026');
+  await selectYear(page, '2026');
 
   // Groups.
   await page.getByTestId('groups-btn').click();

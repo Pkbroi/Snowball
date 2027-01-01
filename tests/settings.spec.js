@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { createDatasetViaMenu, switchToDataset, expectCurrentIndex, closeMenu } from './helpers/datasets.js';
+import { createDatasetViaMenu, switchToDataset, expectCurrentIndex, closeMenu, selectYear, expectYear } from './helpers/datasets.js';
 
 test.describe('Settings panel (top-right, app theme)', () => {
   test.beforeEach(async ({ page }) => {
@@ -106,7 +106,7 @@ test.describe('Settings panel (top-right, app theme)', () => {
     await createDatasetViaMenu(page, 'Bank Nifty', 2026);
     await page.getByTestId('add-week-btn').click();
     await switchToDataset(page, 'Nifty 50', 2026);
-    await expect(page.getByTestId('dataset-year-select')).toHaveValue('2026');
+    await expectYear(page, '2026');
 
     await openSettings(page);
     await page.getByTestId('format-delete-btn').click();
@@ -135,9 +135,9 @@ test.describe('Settings panel (top-right, app theme)', () => {
     await createDatasetViaMenu(page, 'Bank Nifty', 2026);
     await page.getByTestId('add-week-btn').click();
     await switchToDataset(page, 'Nifty 50', 2026);
-    await expect(page.getByTestId('dataset-year-select')).toHaveValue('2026');
+    await expectYear(page, '2026');
     // Switch to 2025 so it is the loaded combination being deleted.
-    await page.getByTestId('dataset-year-select').selectOption('2025');
+    await selectYear(page, '2025');
     await expect(page.locator('div[data-testid^="week-row-week-custom-"]')).toHaveCount(1);
 
     await openSettings(page);
@@ -152,8 +152,11 @@ test.describe('Settings panel (top-right, app theme)', () => {
     // 2025 is gone from the year list; the journal lands on Nifty 50 / 2026, which kept its week.
     // Auto-retrying assertions: a one-shot read can land mid-reload and throw.
     await expectCurrentIndex(page, 'Nifty 50');
-    await expect(page.getByTestId('dataset-year-select')).toHaveValue('2026');
-    await expect(page.getByTestId('dataset-year-select').locator('option', { hasText: '2025' })).toHaveCount(0);
+    await expectYear(page, '2026');
+    await page.getByTestId('dataset-year-select').click();
+    await expect(page.getByTestId('year-menu')).toBeVisible();
+    await expect(page.getByTestId('year-option-2025')).toHaveCount(0);
+    await page.keyboard.press('Escape');
     await expect(page.locator('div[data-testid^="week-row-week-custom-"]')).toHaveCount(1);
     // Bank Nifty / 2026 untouched.
     await switchToDataset(page, 'Bank Nifty', 2026);
@@ -170,7 +173,7 @@ test.describe('Settings panel (top-right, app theme)', () => {
     await page.waitForLoadState('load');
 
     await expectCurrentIndex(page, 'Nifty 50');
-    await expect(page.getByTestId('dataset-year-select')).toHaveValue('2026');
+    await expectYear(page, '2026');
     await expect(page.locator('div[data-testid^="week-row-week-custom-"]')).toHaveCount(0);
   });
 
@@ -184,7 +187,7 @@ test.describe('Settings panel (top-right, app theme)', () => {
     await page.waitForLoadState('load');
 
     await expectCurrentIndex(page, 'Nifty 50');
-    await expect(page.getByTestId('dataset-year-select')).toHaveValue('2026');
+    await expectYear(page, '2026');
     await expect(page.locator('div[data-testid^="week-row-week-custom-"]')).toHaveCount(0);
   });
 });
