@@ -609,7 +609,7 @@ function RemarksModal({ trade, onClose }) {
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/20 flex items-center justify-center p-4"
       onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
     >
       <div
@@ -1261,7 +1261,7 @@ function BackupPreviewDialog({ mode, filename, size, summary, onCancel, onConfir
     </div>
   );
   return (
-    <div className="fixed inset-0 z-[70] bg-black/40 flex items-center justify-center p-4"
+    <div className="fixed inset-0 z-[70] bg-black/20 flex items-center justify-center p-4"
       onClick={(e) => { if (e.target === e.currentTarget) onCancel(); }}>
       <div ref={dialogRef} role="dialog" aria-modal="true"
         aria-label={mode === 'import' ? 'Backup preview' : 'Backup verification result'}
@@ -1813,7 +1813,7 @@ function GoToModal({ onClose, onApply }) {
   }, [onClose]);
 
   return (
-    <div className="fixed inset-0 z-[60] bg-black/40 flex items-center justify-center p-4" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+    <div className="fixed inset-0 z-[60] bg-black/20 flex items-center justify-center p-4" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="Go to" className="sb-glass-dialog p-6 w-[340px] flex flex-col gap-4 animate-expand">
         <div className="flex justify-between items-center mb-2">
           <h2 className="font-headline-sm text-on-surface font-bold">Go to</h2>
@@ -1949,7 +1949,7 @@ function AddDatasetModal({ onClose, onCreated }) {
   };
 
   return (
-    <div className="fixed inset-0 z-[60] bg-black/40 flex items-center justify-center p-4" onClick={(e) => { if (e.target === e.currentTarget && !saving) onClose(); }}>
+    <div className="fixed inset-0 z-[60] bg-black/20 flex items-center justify-center p-4" onClick={(e) => { if (e.target === e.currentTarget && !saving) onClose(); }}>
       <form ref={dialogRef} role="dialog" aria-modal="true" aria-label="Add index or year" onSubmit={handleSubmit} className="sb-glass-dialog p-6 w-[340px] flex flex-col gap-4 animate-expand">
         <div className="flex justify-between items-center">
           <h2 className="font-headline-sm text-on-surface font-bold">Add index / year</h2>
@@ -2704,7 +2704,7 @@ function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDa
         onMouseEnter={preloadEventGrid}
         onFocus={preloadEventGrid}
         onClick={() => { if (open) closeAll(); else setOpen(true); }}
-        className="appearance-none bg-black border border-black rounded-full pl-3 pr-7 py-1.5 text-[13px] font-label-md font-bold text-white focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer max-w-[200px] flex items-center gap-1"
+        className="sb-glass-header-btn appearance-none bg-black border border-black rounded-full pl-3 pr-7 py-1.5 text-[13px] font-label-md font-bold text-white focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer max-w-[200px] flex items-center gap-1"
       >
         <span data-testid="dataset-menu-btn-label" className="truncate" title={label}>{label}</span>
         <span aria-hidden="true" className="material-symbols-outlined absolute right-2 top-1/2 -translate-y-1/2 text-[16px] text-white pointer-events-none">expand_more</span>
@@ -2844,7 +2844,7 @@ function NewEventModal({ onClose, onCreated }) {
   };
 
   return (
-    <div className="fixed inset-0 z-[60] bg-black/40 flex items-center justify-center p-4" onClick={(e) => { if (e.target === e.currentTarget && !saving) onClose(); }}>
+    <div className="fixed inset-0 z-[60] bg-black/20 flex items-center justify-center p-4" onClick={(e) => { if (e.target === e.currentTarget && !saving) onClose(); }}>
       <form ref={dialogRef} role="dialog" aria-modal="true" aria-label="New event" onSubmit={handleSubmit} className="sb-glass-dialog p-6 w-[340px] flex flex-col gap-4 animate-expand">
         <div className="flex justify-between items-center">
           <h2 className="font-headline-sm text-on-surface font-bold">New event</h2>
@@ -4308,7 +4308,7 @@ export default function WeeklyJournal() {
             <div className="flex items-center gap-4 flex-1 min-w-[230px]">
               <span className="font-headline-lg text-headline-lg font-bold text-primary shrink-0 max-[1150px]:hidden">Snowball</span>
 
-              {/* Inline search bar — matte black with bold white text, like the header buttons */}
+              {/* Inline search bar — matte black with bold white text (unchanged) */}
               <SearchBox ref={searchBoxRef} committed={search} onCommit={setSearch} disabled={!!activeGroup} draftRef={searchDraftRef}
                 placeholder={eventMode ? 'Search event… tag=gapup + word' : undefined}
                 title={eventMode
@@ -4324,7 +4324,7 @@ export default function WeeklyJournal() {
                 onClick={() => setShowGoTo(true)}
                 disabled={allYears || !!activeGroup || eventMode}
                 aria-label="Go to date filter" aria-haspopup="dialog" aria-pressed={!!dateFilter}
-                className="p-1.5 ml-2 hover:bg-surface-bright rounded text-on-surface-variant transition-colors flex items-center justify-center relative disabled:opacity-40 disabled:cursor-not-allowed"
+                className="sb-glass-header-btn p-1.5 ml-2 hover:bg-surface-bright rounded text-on-surface-variant transition-colors flex items-center justify-center relative disabled:opacity-40 disabled:cursor-not-allowed"
                 title={(allYears || activeGroup || eventMode)
                   ? 'Go to date filter applies to the single-year journal — leave All years / group / event view to use it'
                   : 'Go to date filter'}
@@ -4335,7 +4335,7 @@ export default function WeeklyJournal() {
               {dateFilter && (
                 <button 
                   onClick={() => setDateFilter(null)}
-                  className="text-[11px] text-error hover:underline font-label-md shrink-0"
+                  className="sb-glass-header-btn text-[11px] text-error hover:underline font-label-md shrink-0"
                 >
                   Clear filter
                 </button>
@@ -4392,7 +4392,7 @@ export default function WeeklyJournal() {
                     // switch must not dump the user out of All.
                     handleSwitchDataset(targetId).then((ok) => { if (ok) setAllYears(false); });
                   }}
-                  className="appearance-none bg-black border border-black rounded-full pl-3 pr-7 py-1.5 text-[13px] font-label-md font-bold text-white focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer disabled:opacity-50"
+                  className="sb-glass-header-btn appearance-none bg-black border border-black rounded-full pl-3 pr-7 py-1.5 text-[13px] font-label-md font-bold text-white focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer disabled:opacity-50"
                 >
                   <option value="__all__">All</option>
                   {datasets.filter((d) => d.index === currentDataset.index).map((d) => d.year).sort((a, b) => b - a).map((y) => (
@@ -4414,7 +4414,7 @@ export default function WeeklyJournal() {
                   aria-haspopup="dialog" aria-expanded={groupsOpen}
                   onClick={() => setGroupsOpen((o) => !o)}
                   title={activeGroup ? activeGroup.name : undefined}
-                  className="appearance-none bg-black border border-black rounded-full pl-3 pr-7 py-1.5 text-[13px] font-label-md font-bold text-white focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer max-w-[180px] truncate"
+                  className="sb-glass-header-btn appearance-none bg-black border border-black rounded-full pl-3 pr-7 py-1.5 text-[13px] font-label-md font-bold text-white focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer max-w-[180px] truncate"
                 >
                   {activeGroup ? activeGroup.name : 'None'}
                 </button>
@@ -4546,31 +4546,31 @@ export default function WeeklyJournal() {
               {/* Charts / Evaluation switch — hidden in event mode, where
                   there is no chart grid to evaluate. */}
               {!eventMode && (
-              <div className="flex items-center bg-black border border-black rounded-full p-0.5" data-testid="view-mode-toggle">
+              <div className="sb-glass-header-btn flex items-center bg-black border border-black rounded-full p-0.5" data-testid="view-mode-toggle">
                 <button
                   onClick={() => setViewMode('charts')} aria-pressed={viewMode === 'charts'}
                   data-testid="view-charts-btn"
-                  className={`text-[12px] font-bold rounded-full px-3 py-1.5 ${viewMode === 'charts' ? 'bg-white text-black' : 'text-white/60'}`}
+                  className={`sb-glass-header-inner text-[12px] font-bold rounded-full px-3 py-1.5 ${viewMode === 'charts' ? 'bg-white text-black' : 'text-white/60'}`}
                 >
                   Charts
                 </button>
                 <button
                   onClick={() => setViewMode('evaluation')} aria-pressed={viewMode === 'evaluation'}
                   data-testid="view-evaluation-btn"
-                  className={`text-[12px] font-bold rounded-full px-3 py-1.5 ${viewMode === 'evaluation' ? 'bg-white text-black' : 'text-white/60'}`}
+                  className={`sb-glass-header-inner text-[12px] font-bold rounded-full px-3 py-1.5 ${viewMode === 'evaluation' ? 'bg-white text-black' : 'text-white/60'}`}
                 >
                   Evaluation
                 </button>
               </div>
               )}
               {/* Zoom controls */}
-              <div className="flex items-center gap-1 bg-black border border-black rounded-full px-1 py-0.5">
+              <div className="sb-glass-header-btn flex items-center gap-1 bg-black border border-black rounded-full px-1 py-0.5" data-testid="zoom-controls">
                 <button
                   onClick={zoomOut}
                   data-testid="zoom-out-btn"
                   aria-label={`Zoom out, currently ${Math.round(displayZoom * 100)} percent`}
                   disabled={displayZoom <= 0.5}
-                  className="w-8 h-8 flex items-center justify-center rounded text-white font-bold leading-none hover:bg-surface-bright transition-colors disabled:opacity-30 disabled:cursor-not-allowed select-none"
+                  className="sb-glass-header-inner w-8 h-8 flex items-center justify-center rounded text-white font-bold leading-none hover:bg-surface-bright transition-colors disabled:opacity-30 disabled:cursor-not-allowed select-none"
                   title={`Zoom out (${Math.round(displayZoom * 100)}%)`}
                   style={{ fontSize: '22px', fontWeight: 900 }}
                 >
@@ -4584,7 +4584,7 @@ export default function WeeklyJournal() {
                   data-testid="zoom-in-btn"
                   aria-label={`Zoom in, currently ${Math.round(displayZoom * 100)} percent`}
                   disabled={displayZoom >= 3.0}
-                  className="w-8 h-8 flex items-center justify-center rounded text-white font-bold leading-none hover:bg-surface-bright transition-colors disabled:opacity-30 disabled:cursor-not-allowed select-none"
+                  className="sb-glass-header-inner w-8 h-8 flex items-center justify-center rounded text-white font-bold leading-none hover:bg-surface-bright transition-colors disabled:opacity-30 disabled:cursor-not-allowed select-none"
                   title={`Zoom in (${Math.round(displayZoom * 100)}%)`}
                   style={{ fontSize: '22px', fontWeight: 900 }}
                 >
@@ -4597,7 +4597,7 @@ export default function WeeklyJournal() {
                 onClick={eventMode ? addEventRow : addRow}
                 data-testid="add-week-btn"
                 aria-label={eventMode ? 'Add row to event' : 'Add new week'}
-                className="flex items-center justify-center w-9 h-9 rounded-full border border-black transition-colors hover:opacity-90 active:scale-95"
+                className="sb-glass-header-btn flex items-center justify-center w-9 h-9 rounded-full border border-black transition-colors hover:opacity-90 active:scale-95"
                 style={{ backgroundColor: '#000000', color: '#ffffff', fontSize: '22px', fontWeight: 900, lineHeight: 1 }}
                 title={eventMode ? 'Add row to event'
                   : (activeGroup || allYears || search || dateFilter)
@@ -4607,7 +4607,7 @@ export default function WeeklyJournal() {
                 +
               </button>
 
-              <button onClick={() => setShowSettings((o) => !o)} data-testid="settings-btn" aria-label="Settings" aria-haspopup="dialog" aria-expanded={showSettings} className="w-9 h-9 flex items-center justify-center rounded-full bg-black border border-black text-white hover:bg-[#1a1a1a] transition-colors" title="Settings">
+              <button onClick={() => setShowSettings((o) => !o)} data-testid="settings-btn" aria-label="Settings" aria-haspopup="dialog" aria-expanded={showSettings} className="sb-glass-header-btn w-9 h-9 flex items-center justify-center rounded-full bg-black border border-black text-white hover:bg-[#1a1a1a] transition-colors" title="Settings">
                 <span aria-hidden="true" className="material-symbols-outlined">settings</span>
               </button>
             </div>
@@ -4677,7 +4677,7 @@ export default function WeeklyJournal() {
                       minWidth: 'calc(1465px * var(--tz))',
                     }}
                   >
-                    {/* Header row — matte black with bold white text, like the header buttons */}
+                    {/* Header row — matte black with bold white text (unchanged) */}
                     <div
                       data-testid="weekday-header"
                       className="sticky top-0 z-20 grid border-b border-[#262626] bg-black font-label-md font-bold text-white uppercase tracking-wider w-full"

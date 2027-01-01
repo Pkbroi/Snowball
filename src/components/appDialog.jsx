@@ -17,7 +17,7 @@ function DialogPanel({ entry, settle }) {
   useEffect(() => { safeRef.current?.focus(); }, []);
   const isConfirm = entry.kind === 'confirm';
   return (
-    <div className="fixed inset-0 z-[90] bg-black/40 flex items-center justify-center p-4"
+    <div className="fixed inset-0 z-[90] bg-black/20 flex items-center justify-center p-4"
       data-testid="app-dialog-backdrop"
       onClick={(e) => { if (e.target === e.currentTarget) settle(isConfirm ? false : undefined); }}>
       <div ref={dialogRef} role={isConfirm ? 'alertdialog' : 'dialog'} aria-modal="true"

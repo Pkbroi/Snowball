@@ -1437,7 +1437,7 @@ export default function TradeDetail() {
                   +
                 </button>
               </div>
-              <div data-testid="eval-panel" className="w-full rounded-xl border border-[#262626] bg-[#212121] px-4 py-3">
+              <div data-testid="eval-panel" className="sb-glass-dialog w-full px-4 py-3">
                 <div className="flex items-center justify-between mb-2">
                   <span className="font-bold text-white text-[14px]">Evaluation</span>
                   <span className="flex items-center gap-2">

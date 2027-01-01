@@ -130,9 +130,9 @@ img { -webkit-user-drag: none; user-drag: none; }
 }
 .remarks-editor .ql-snow .ql-picker-label { padding-left: 0 !important; }
 .remarks-editor .ql-snow .ql-picker-options {
-  background-color: rgba(18,18,20,.60) !important;
-  backdrop-filter: blur(30px) saturate(1.65);
-  -webkit-backdrop-filter: blur(30px) saturate(1.65);
+  background-color: rgba(16,16,20,.44) !important;
+  backdrop-filter: blur(36px) saturate(2.05) brightness(1.04);
+  -webkit-backdrop-filter: blur(36px) saturate(2.05) brightness(1.04);
   border: 1px solid transparent !important;
   border-radius: 18px !important;
   box-shadow: 0 24px 70px rgba(0,0,0,.65) !important;
@@ -145,16 +145,16 @@ img { -webkit-user-drag: none; user-drag: none; }
 .remarks-editor .ql-snow button:hover .ql-fill,
 .remarks-editor .ql-snow button.ql-active .ql-fill { fill: #ffffff !important; }
 .remarks-editor .ql-snow .ql-tooltip {
-  background-color: rgba(18,18,20,.60) !important;
-  backdrop-filter: blur(30px) saturate(1.65);
-  -webkit-backdrop-filter: blur(30px) saturate(1.65);
+  background-color: rgba(16,16,20,.44) !important;
+  backdrop-filter: blur(36px) saturate(2.05) brightness(1.04);
+  -webkit-backdrop-filter: blur(36px) saturate(2.05) brightness(1.04);
   border: 1px solid transparent !important;
   border-radius: 18px !important;
   box-shadow: 0 24px 70px rgba(0,0,0,.65) !important;
   color: #ffffff !important;
 }
 .remarks-editor .ql-snow .ql-tooltip input[type="text"] {
-  background-color: rgba(255,255,255,.12) !important;
+  background-color: rgba(255,255,255,.08) !important;
   border: 1px solid transparent !important;
   color: #ffffff !important;
 }
@@ -454,20 +454,26 @@ body { overscroll-behavior: none; }
 [data-kb-cell] { scroll-margin-top: 56px; scroll-margin-left: 8px; scroll-margin-right: 8px; }
 
 /* Glass dialogue theme (2027-01-02, screenshot-approved prototype
-   dialog-glass-*-wide.png): dialogue boxes, dropdown/context menus
-   and settings/backup/GoTo/Add panels only — first page and detail
-   page surfaces, cells and buttons are untouched. Dark translucent
-   frosted glass over the page behind; blur exists only while the
-   overlay is open (one surface at a time, nested context menu is
-   the only second, small) so scroll/paint cost stays bounded.
-   Delete stays #dc2626, OK/primary stays solid white. */
+   dialog-glass-*-wide.png; strengthened same day at user request —
+   shipped .60 alpha read too solid/grey against the prototype):
+   ALL dialogue boxes, dropdown lists and the settings list/panels.
+   Lighter frosted glass (.44) with stronger blur/saturation so
+   chart colours visibly bleed through, modal backdrops lightened
+   to black/20 for the same reason; inner buttons .08 translucent
+   white, not solid grey. White bold text keeps readability.
+   Blur exists only while the overlay is open (one surface at a
+   time, nested context menu is the only second, small) so
+   scroll/paint cost stays bounded. Delete stays #dc2626,
+   OK/primary and Delete are translucent glass too. The detail
+   Evaluation panel
+   joins this class; no other first/detail surface changes. */
 .sb-glass-dialog {
-  background: rgba(18,18,20,.60) !important;
-  backdrop-filter: blur(30px) saturate(1.65);
-  -webkit-backdrop-filter: blur(30px) saturate(1.65);
+  background: rgba(16,16,20,.44) !important;
+  backdrop-filter: blur(36px) saturate(2.05) brightness(1.04);
+  -webkit-backdrop-filter: blur(36px) saturate(2.05) brightness(1.04);
   border: 1px solid transparent !important;
   border-radius: 26px !important;
-  box-shadow: 0 24px 70px rgba(0,0,0,.65), inset 0 1px 0 rgba(255,255,255,.14) !important;
+  box-shadow: 0 24px 70px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,255,255,.20) !important;
   color: #ffffff;
 }
 /* Solid inner buttons/inputs become translucent white; menu rows
@@ -478,26 +484,102 @@ body { overscroll-behavior: none; }
 .sb-glass-dialog input:not([type="file"]),
 .sb-glass-dialog textarea,
 .sb-glass-dialog select {
-  background: rgba(255,255,255,.12) !important;
+  background: rgba(255,255,255,.08) !important;
   border-color: transparent !important;
   color: #ffffff !important;
 }
 .sb-glass-dialog button[class*="bg-black"]:not([class*="bg-white"]):hover,
 .sb-glass-dialog button[class*="bg-[#"]:not([class*="bg-[#dc2626]"]):hover,
 .sb-glass-dialog button[class*="bg-surface"]:hover {
-  background: rgba(255,255,255,.18) !important;
+  background: rgba(255,255,255,.14) !important;
+}
+.sb-glass-dialog button:not(.bg-white):not([class*="bg-[#dc2626]"]):hover {
+  background: rgba(255,255,255,.14) !important;
+}
+/* Buttons like glass too (2027-01-02 follow-up): no solid fills
+   inside dialogue/settings/Evaluation surfaces — primary/selected
+   is brighter translucent glass with white text, destructive is
+   translucent red. */
+.sb-glass-dialog button.bg-white {
+  background: rgba(255,255,255,.24) !important;
+  border-color: rgba(255,255,255,.35) !important;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.35) !important;
+  color: #ffffff !important;
+}
+.sb-glass-dialog button.bg-white:hover {
+  background: rgba(255,255,255,.32) !important;
+}
+.sb-glass-dialog button[class*="bg-[#dc2626]"] {
+  background: rgba(220,38,38,.50) !important;
+  border-color: rgba(255,255,255,.18) !important;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.25) !important;
+  color: #ffffff !important;
+}
+.sb-glass-dialog button[class*="bg-[#dc2626]"]:hover {
+  background: rgba(220,38,38,.62) !important;
 }
 .sb-glass-dialog [class*="border-[#262626]"],
 .sb-glass-dialog [class*="border-outline"] {
-  border-color: rgba(255,255,255,.14) !important;
+  border-color: rgba(255,255,255,.10) !important;
 }
 .sb-glass-dialog input::placeholder,
 .sb-glass-dialog textarea::placeholder { color: rgba(255,255,255,.55) !important; }
 
+/* Glass first-page header buttons (2027-01-02, screenshot-approved
+   dialog-glass-buttons-proposed-*.png): only the named header
+   controls — GoTo, dataset, year, groups, Charts/Evaluation pill,
+   zoom pill, add, settings (and Clear filter when shown). Search,
+   cells and every other first-page surface stay as they were.
+   Sizes/labels unchanged: the 1px border is kept, only made
+   transparent. Blur cost is bounded to these fixed header pills
+   (toggle and zoom are ONE pill each, inner buttons transparent —
+   no nested blur), over the solid in-flow header, never in the
+   scrolling grid. Active toggle is brighter glass. */
+.glass-header .sb-glass-header-btn {
+  background: rgba(255,255,255,.08) !important;
+  backdrop-filter: blur(36px) saturate(2.05) brightness(1.04) !important;
+  -webkit-backdrop-filter: blur(36px) saturate(2.05) brightness(1.04) !important;
+  border: 1px solid transparent !important;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.18), 0 2px 8px rgba(0,0,0,.45) !important;
+  color: #ffffff !important;
+  font-weight: 900 !important;
+}
+.glass-header .sb-glass-header-btn * {
+  color: #ffffff !important;
+  font-weight: 900 !important;
+}
+.glass-header button.sb-glass-header-btn:hover,
+.glass-header select.sb-glass-header-btn:hover {
+  background: rgba(255,255,255,.14) !important;
+}
+/* Inner toggle/zoom buttons ride on their pill's one blur. */
+.glass-header button.sb-glass-header-inner:not(.bg-white) {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+.glass-header button.sb-glass-header-inner:not(.bg-white):hover {
+  background: rgba(255,255,255,.06) !important;
+}
+/* Active toggle: brighter frosted glass + white text + inset ring,
+   not a solid white fill (2027-01-02 follow-up). */
+.glass-header button.sb-glass-header-inner.bg-white {
+  background: rgba(255,255,255,.30) !important;
+  border-color: rgba(255,255,255,.40) !important;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.45), inset 0 0 0 1px rgba(255,255,255,.25) !important;
+  color: #ffffff !important;
+}
+.glass-header button.sb-glass-header-inner.bg-white * {
+  color: #ffffff !important;
+}
+
 /* Round 25 C-L15: Windows high-contrast / reduced-transparency —
    drop glass blur/translucency so text stays on solid ground. */
 @media (prefers-reduced-transparency: reduce) {
-  .glass-header, .glass-cell, .lb-glass-panel, .lb-glass-btn, .lb-float-btn, .sb-glass-dialog {
+  .glass-header, .glass-cell, .lb-glass-panel, .lb-glass-btn, .lb-float-btn, .sb-glass-dialog,
+  .glass-header .sb-glass-header-btn {
     backdrop-filter: none !important;
     background: #141416 !important;
     -webkit-backdrop-filter: none !important;
@@ -505,7 +587,7 @@ body { overscroll-behavior: none; }
 }
 @media (forced-colors: active) {
   .glass-header, .glass-cell, .lb-glass-panel, .lb-glass-btn, .lb-float-btn,
-  .glass-capsule, .detail-glass-btn, .sb-glass-dialog {
+  .glass-capsule, .detail-glass-btn, .sb-glass-dialog, .glass-header .sb-glass-header-btn {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
     box-shadow: none !important;

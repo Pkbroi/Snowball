@@ -3980,3 +3980,40 @@ failed on their 4,4/3,3 padding click — 26px radius makes the
 extreme corner click-through (inherent to the approved look;
 corner press reads as outside and closes). Spec clicks moved
 inside the curve; rerun week/event/detail 3/3 passed serial.
+
+## Glass header buttons + Evaluation list, stronger prototype glass (2027-01-02, head fd1de89f)
+Approved screenshots dialog-glass-buttons-proposed-*.png +
+dialog-glass-eval-proposed-wide.png, then user amendments: shipped
+glass read too solid/grey vs the first prototype pictures, and
+buttons must be glass too, not solid. Final treatment:
+- First-page header buttons only (GoTo, dataset, year, groups,
+  Charts/Evaluation pill, zoom pill, add, settings, Clear filter):
+  rgba(255,255,255,.08), blur(36px) saturate(2.05) brightness(1.04),
+  transparent 1px border (sizes/labels unchanged), white 900.
+  Toggle/zoom are one pill each, inner buttons transparent (no
+  nested blur; bounded fixed-header cost, never in scrolling grid).
+  Active toggle is brighter glass rgba(255,255,255,.30) + white
+  text + inset ring, NOT solid white. Search/cells untouched
+  (search still matte #050505, spec-asserted).
+- ALL dialogue boxes, dropdown lists and settings list/panels
+  (.sb-glass-dialog, incl. detail Evaluation panel, remarks
+  picker/tooltip): rgba(16,16,20,.44) (was .60), blur(36px)
+  saturate(2.05) brightness(1.04), modal backdrops lightened
+  black/40 -> black/20 so chart colours visibly bleed through.
+  Inner buttons/inputs rgba(255,255,255,.08) (hover .14), menu-row
+  hover translucent; primary/selected rgba(255,255,255,.24) white
+  text, destructive rgba(220,38,38,.50) — no solid fills inside
+  glass surfaces. Evaluation selected brighter glass, green total
+  kept. Reduced-transparency/forced-colors fall back solid.
+- Spec tests/dialog-glass-theme.spec.js seeds colourful gradient
+  charts (prototype-like) and asserts computed glass values for
+  header pills/active/search, dropdown, settings inner button,
+  confirm Delete, Evaluation panel/selected/unselected/points/
+  total; screenshots dialog-glass-impl-{buttons-wide,
+  buttons-header-wide,buttons-narrow,dropdown-wide,settings-wide,
+  confirm-wide,eval-wide}.png for prototype comparison.
+Verification: vitest 497/497 (46 files), build + verify-dist OK
+(25 assets), lint 0 errors / 23 warnings = baseline. Playwright
+dialog-glass-theme 1/1; targeted weekly-journal +
+header-menus-visible + dropdown-outside-close + evaluation +
+themed-dialogs 21/21 serial. Not pushed, no exe (parent ships).
