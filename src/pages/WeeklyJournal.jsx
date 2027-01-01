@@ -289,7 +289,7 @@ const SearchBox = forwardRef(function SearchBox({ committed, onCommit, disabled,
         </button>
       )}
       {acOpen && acToken && acMenuRect && createPortal(
-        <div ref={acListRef} id="search-autocomplete-listbox" role="listbox" aria-label="Tag suggestions" data-testid="search-autocomplete" style={{ position: 'fixed', left: acMenuRect.left, top: acMenuRect.bottom + 6, width: acMenuRect.width }} className="z-50 rounded-lg border border-[#262626] bg-black shadow-2xl py-1 overflow-hidden">
+        <div ref={acListRef} id="search-autocomplete-listbox" role="listbox" aria-label="Tag suggestions" data-testid="search-autocomplete" style={{ position: 'fixed', left: acMenuRect.left, top: acMenuRect.bottom + 6, width: acMenuRect.width }} className="sb-glass-dialog z-50 py-1 overflow-hidden">
           {acToken.items.map((item, i) => (
             <button
               key={item.name} id={`ac-option-${i}`} role="option" aria-selected={i === acIndex} tabIndex={-1}
@@ -609,12 +609,12 @@ function RemarksModal({ trade, onClose }) {
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4"
       onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
     >
       <div
         ref={dialogRef} role="dialog" aria-modal="true" aria-label="Remarks"
-        className="w-full max-w-4xl layer-surface rounded-xl flex flex-col animate-expand remarks-modal-container"
+        className="sb-glass-dialog w-full max-w-4xl flex flex-col animate-expand remarks-modal-container"
         style={{ maxHeight: '90vh' }}
       >
         {/* Header */}
@@ -1261,12 +1261,12 @@ function BackupPreviewDialog({ mode, filename, size, summary, onCancel, onConfir
     </div>
   );
   return (
-    <div className="fixed inset-0 z-[70] bg-black/70 flex items-center justify-center p-4"
+    <div className="fixed inset-0 z-[70] bg-black/40 flex items-center justify-center p-4"
       onClick={(e) => { if (e.target === e.currentTarget) onCancel(); }}>
       <div ref={dialogRef} role="dialog" aria-modal="true"
         aria-label={mode === 'import' ? 'Backup preview' : 'Backup verification result'}
         data-testid="backup-preview"
-        className="bg-black border border-[#262626] rounded-xl shadow-2xl w-[480px] max-w-[calc(100vw-2rem)] max-h-[calc(100vh-3rem)] overflow-y-auto custom-scrollbar p-5 flex flex-col">
+        className="sb-glass-dialog w-[480px] max-w-[calc(100vw-2rem)] max-h-[calc(100vh-3rem)] overflow-y-auto custom-scrollbar p-5 flex flex-col">
         <h2 className="text-white font-bold text-[16px]">
           {mode === 'import' ? 'Backup preview' : (summary.checksumStatus === 'verified' ? 'Backup verified' : 'Backup checked')}
         </h2>
@@ -1566,7 +1566,7 @@ function SettingsModal({ onClose }) {
       <div
         ref={dialogRef} role="dialog" aria-modal="true" aria-label="Settings"
         data-testid="settings-panel"
-        className="absolute top-[60px] right-4 w-[380px] max-w-[calc(100vw-2rem)] max-h-[calc(100vh-76px)] overflow-y-auto custom-scrollbar bg-black border border-[#262626] rounded-xl shadow-2xl flex flex-col p-4 gap-3"
+        className="sb-glass-dialog absolute top-[60px] right-4 w-[380px] max-w-[calc(100vw-2rem)] max-h-[calc(100vh-76px)] overflow-y-auto custom-scrollbar flex flex-col p-4 gap-3"
       >
         {/* Header */}
         <div className="flex items-center justify-between">
@@ -1813,8 +1813,8 @@ function GoToModal({ onClose, onApply }) {
   }, [onClose]);
 
   return (
-    <div className="fixed inset-0 z-[60] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="Go to" className="bg-surface-container-high rounded-xl p-6 w-[340px] shadow-2xl flex flex-col gap-4 animate-expand">
+    <div className="fixed inset-0 z-[60] bg-black/40 flex items-center justify-center p-4" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="Go to" className="sb-glass-dialog p-6 w-[340px] flex flex-col gap-4 animate-expand">
         <div className="flex justify-between items-center mb-2">
           <h2 className="font-headline-sm text-on-surface font-bold">Go to</h2>
           <button onClick={onClose} aria-label="Close go to" className="text-on-surface-variant hover:text-on-surface transition-colors p-1 rounded-full hover:bg-surface-bright">
@@ -1949,8 +1949,8 @@ function AddDatasetModal({ onClose, onCreated }) {
   };
 
   return (
-    <div className="fixed inset-0 z-[60] bg-black/50 flex items-center justify-center p-4" onClick={(e) => { if (e.target === e.currentTarget && !saving) onClose(); }}>
-      <form ref={dialogRef} role="dialog" aria-modal="true" aria-label="Add index or year" onSubmit={handleSubmit} className="bg-surface-container-high border border-[#262626] rounded-xl p-6 w-[340px] shadow-2xl flex flex-col gap-4 animate-expand">
+    <div className="fixed inset-0 z-[60] bg-black/40 flex items-center justify-center p-4" onClick={(e) => { if (e.target === e.currentTarget && !saving) onClose(); }}>
+      <form ref={dialogRef} role="dialog" aria-modal="true" aria-label="Add index or year" onSubmit={handleSubmit} className="sb-glass-dialog p-6 w-[340px] flex flex-col gap-4 animate-expand">
         <div className="flex justify-between items-center">
           <h2 className="font-headline-sm text-on-surface font-bold">Add index / year</h2>
           <button type="button" onClick={onClose} disabled={saving} aria-label="Close" className="bg-black text-white hover:bg-[#1a1a1a] transition-colors p-1.5 rounded-full disabled:opacity-30">
@@ -2718,7 +2718,7 @@ function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDa
             data-testid="dataset-menu"
             onScroll={() => { if (context) setContext(null); }}
             style={{ position: 'fixed', left: Math.max(8, Math.min(menuRect.left, window.innerWidth - 308)), top: menuRect.bottom + 8 }}
-            className="z-50 w-[300px] max-h-[70vh] overflow-y-auto custom-scrollbar rounded-lg border border-[#262626] bg-[#212121] shadow-2xl py-2 px-1"
+            className="sb-glass-dialog z-50 w-[300px] max-h-[70vh] overflow-y-auto custom-scrollbar py-2 px-1"
           >
             <div aria-hidden="true" className="text-[11px] font-bold tracking-wider text-white/50 px-2 pt-1 pb-2">INDICES</div>
             {indices.map((idx) => {
@@ -2783,7 +2783,7 @@ function DatasetMenu({ datasets, currentDataset, activeEventId, events, onOpenDa
                   left: Math.max(8, Math.min(context.x, window.innerWidth - 168)),
                   top: Math.max(8, Math.min(context.y, window.innerHeight - 64)),
                 }}
-                className="rounded-lg border border-[#262626] bg-black px-1.5 py-1 shadow-2xl"
+                className="sb-glass-dialog px-1.5 py-1"
                 onKeyDown={(e) => {
                   if (e.key === 'Escape') {
                     e.preventDefault(); e.stopPropagation();
@@ -2844,8 +2844,8 @@ function NewEventModal({ onClose, onCreated }) {
   };
 
   return (
-    <div className="fixed inset-0 z-[60] bg-black/50 flex items-center justify-center p-4" onClick={(e) => { if (e.target === e.currentTarget && !saving) onClose(); }}>
-      <form ref={dialogRef} role="dialog" aria-modal="true" aria-label="New event" onSubmit={handleSubmit} className="bg-surface-container-high border border-[#262626] rounded-xl p-6 w-[340px] shadow-2xl flex flex-col gap-4 animate-expand">
+    <div className="fixed inset-0 z-[60] bg-black/40 flex items-center justify-center p-4" onClick={(e) => { if (e.target === e.currentTarget && !saving) onClose(); }}>
+      <form ref={dialogRef} role="dialog" aria-modal="true" aria-label="New event" onSubmit={handleSubmit} className="sb-glass-dialog p-6 w-[340px] flex flex-col gap-4 animate-expand">
         <div className="flex justify-between items-center">
           <h2 className="font-headline-sm text-on-surface font-bold">New event</h2>
           <button type="button" onClick={onClose} disabled={saving} aria-label="Close" className="bg-black text-white hover:bg-[#1a1a1a] transition-colors p-1.5 rounded-full disabled:opacity-30">
@@ -2935,7 +2935,7 @@ function EventSettingsPanel({ event, onClose, onRenamed, onDeleted }) {
     return () => document.removeEventListener('pointerdown', onPointerDown, true);
   }, [onClose, confirming, saving]);
   return (
-    <div ref={(el) => { dialogRef.current = el; panelRef.current = el; }} role="dialog" aria-modal="false" aria-label="Event settings" data-testid="event-settings" className="fixed right-4 top-[60px] z-50 w-[320px] max-w-[calc(100vw-2rem)] rounded-lg border border-[#262626] bg-black shadow-2xl p-4 flex flex-col gap-3">
+    <div ref={(el) => { dialogRef.current = el; panelRef.current = el; }} role="dialog" aria-modal="false" aria-label="Event settings" data-testid="event-settings" className="sb-glass-dialog fixed right-4 top-[60px] z-50 w-[320px] max-w-[calc(100vw-2rem)] p-4 flex flex-col gap-3">
       <div className="flex justify-between items-center">
         <span className="font-bold text-white text-[14px]">Event settings</span>
         <button onClick={onClose} aria-label="Close settings" className="w-7 h-7 flex items-center justify-center rounded-full text-white/60 hover:text-white hover:bg-[#2f2f2f] transition-colors">
@@ -4274,7 +4274,7 @@ export default function WeeklyJournal() {
         <div
           ref={weekCtxMenuRef} role="menu" aria-label="Week row options"
           data-testid="week-ctx-menu"
-          className="fixed z-50 rounded-lg border border-[#262626] bg-black px-1.5 py-1 shadow-2xl"
+          className="sb-glass-dialog fixed z-50 px-1.5 py-1"
           style={{ left: weekCtxMenu.x, top: weekCtxMenu.y }}
         >
           <button
@@ -4428,7 +4428,7 @@ export default function WeeklyJournal() {
                     ref={groupsMenuRef} role="dialog" aria-label="Chart groups"
                     data-testid="groups-menu"
                     style={{ position: 'fixed', left: Math.max(8, Math.min(groupsMenuRect.right - 320, window.innerWidth - 328)), top: groupsMenuRect.bottom + 8 }}
-                    className="z-50 w-[320px] max-h-[70vh] overflow-y-auto custom-scrollbar rounded-lg border border-[#262626] bg-black shadow-2xl py-1"
+                    className="sb-glass-dialog z-50 w-[320px] max-h-[70vh] overflow-y-auto custom-scrollbar py-1"
                   >
                     <button
                       data-menu-item aria-current={!activeGroupId ? 'true' : undefined}

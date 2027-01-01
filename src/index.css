@@ -130,9 +130,12 @@ img { -webkit-user-drag: none; user-drag: none; }
 }
 .remarks-editor .ql-snow .ql-picker-label { padding-left: 0 !important; }
 .remarks-editor .ql-snow .ql-picker-options {
-  background-color: #212121 !important;
-  border: 1px solid #262626 !important;
-  box-shadow: 0 8px 24px rgba(0,0,0,.6) !important;
+  background-color: rgba(18,18,20,.60) !important;
+  backdrop-filter: blur(30px) saturate(1.65);
+  -webkit-backdrop-filter: blur(30px) saturate(1.65);
+  border: 1px solid transparent !important;
+  border-radius: 18px !important;
+  box-shadow: 0 24px 70px rgba(0,0,0,.65) !important;
 }
 .remarks-editor .ql-snow .ql-picker-item { color: #ececec !important; }
 .remarks-editor .ql-snow .ql-picker-item:hover,
@@ -142,15 +145,18 @@ img { -webkit-user-drag: none; user-drag: none; }
 .remarks-editor .ql-snow button:hover .ql-fill,
 .remarks-editor .ql-snow button.ql-active .ql-fill { fill: #ffffff !important; }
 .remarks-editor .ql-snow .ql-tooltip {
-  background-color: #212121 !important;
-  border: 1px solid #262626 !important;
-  box-shadow: 0 8px 24px rgba(0,0,0,.6) !important;
-  color: #ececec !important;
+  background-color: rgba(18,18,20,.60) !important;
+  backdrop-filter: blur(30px) saturate(1.65);
+  -webkit-backdrop-filter: blur(30px) saturate(1.65);
+  border: 1px solid transparent !important;
+  border-radius: 18px !important;
+  box-shadow: 0 24px 70px rgba(0,0,0,.65) !important;
+  color: #ffffff !important;
 }
 .remarks-editor .ql-snow .ql-tooltip input[type="text"] {
-  background-color: #000000 !important;
-  border: 1px solid #262626 !important;
-  color: #ececec !important;
+  background-color: rgba(255,255,255,.12) !important;
+  border: 1px solid transparent !important;
+  color: #ffffff !important;
 }
 .remarks-editor .ql-snow .ql-tooltip a { color: #ffffff !important; }
 
@@ -447,17 +453,59 @@ body { overscroll-behavior: none; }
    weekday rows instead of sliding underneath them. */
 [data-kb-cell] { scroll-margin-top: 56px; scroll-margin-left: 8px; scroll-margin-right: 8px; }
 
+/* Glass dialogue theme (2027-01-02, screenshot-approved prototype
+   dialog-glass-*-wide.png): dialogue boxes, dropdown/context menus
+   and settings/backup/GoTo/Add panels only — first page and detail
+   page surfaces, cells and buttons are untouched. Dark translucent
+   frosted glass over the page behind; blur exists only while the
+   overlay is open (one surface at a time, nested context menu is
+   the only second, small) so scroll/paint cost stays bounded.
+   Delete stays #dc2626, OK/primary stays solid white. */
+.sb-glass-dialog {
+  background: rgba(18,18,20,.60) !important;
+  backdrop-filter: blur(30px) saturate(1.65);
+  -webkit-backdrop-filter: blur(30px) saturate(1.65);
+  border: 1px solid transparent !important;
+  border-radius: 26px !important;
+  box-shadow: 0 24px 70px rgba(0,0,0,.65), inset 0 1px 0 rgba(255,255,255,.14) !important;
+  color: #ffffff;
+}
+/* Solid inner buttons/inputs become translucent white; menu rows
+   (transparent by class) stay transparent, white/red stay solid. */
+.sb-glass-dialog button[class*="bg-black"]:not([class*="bg-white"]),
+.sb-glass-dialog button[class*="bg-[#"]:not([class*="bg-[#dc2626]"]),
+.sb-glass-dialog button[class*="bg-surface"],
+.sb-glass-dialog input:not([type="file"]),
+.sb-glass-dialog textarea,
+.sb-glass-dialog select {
+  background: rgba(255,255,255,.12) !important;
+  border-color: transparent !important;
+  color: #ffffff !important;
+}
+.sb-glass-dialog button[class*="bg-black"]:not([class*="bg-white"]):hover,
+.sb-glass-dialog button[class*="bg-[#"]:not([class*="bg-[#dc2626]"]):hover,
+.sb-glass-dialog button[class*="bg-surface"]:hover {
+  background: rgba(255,255,255,.18) !important;
+}
+.sb-glass-dialog [class*="border-[#262626]"],
+.sb-glass-dialog [class*="border-outline"] {
+  border-color: rgba(255,255,255,.14) !important;
+}
+.sb-glass-dialog input::placeholder,
+.sb-glass-dialog textarea::placeholder { color: rgba(255,255,255,.55) !important; }
+
 /* Round 25 C-L15: Windows high-contrast / reduced-transparency —
    drop glass blur/translucency so text stays on solid ground. */
 @media (prefers-reduced-transparency: reduce) {
-  .glass-header, .glass-cell, .lb-glass-panel, .lb-glass-btn, .lb-float-btn {
+  .glass-header, .glass-cell, .lb-glass-panel, .lb-glass-btn, .lb-float-btn, .sb-glass-dialog {
     backdrop-filter: none !important;
+    background: #141416 !important;
     -webkit-backdrop-filter: none !important;
   }
 }
 @media (forced-colors: active) {
   .glass-header, .glass-cell, .lb-glass-panel, .lb-glass-btn, .lb-float-btn,
-  .glass-capsule, .detail-glass-btn {
+  .glass-capsule, .detail-glass-btn, .sb-glass-dialog {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
     box-shadow: none !important;

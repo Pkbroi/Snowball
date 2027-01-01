@@ -1353,7 +1353,7 @@ export default function TradeDetail() {
           )))}
           <TagAddInput onAdd={addTag} />
           {tagMenu && tagMenu.weekId === weekId && tagMenu.dayName === dayName && (
-            <div ref={tagMenuRef} role="menu" aria-label="Tag options" data-testid="tag-ctx-menu" className="absolute z-50 bg-black border border-[#262626] rounded-lg p-1.5 flex flex-col gap-1 shadow-lg" style={{ left: tagMenu.x, top: tagMenu.y }}>
+            <div ref={tagMenuRef} role="menu" aria-label="Tag options" data-testid="tag-ctx-menu" className="sb-glass-dialog absolute z-50 p-1.5 flex flex-col gap-1" style={{ left: tagMenu.x, top: tagMenu.y }}>
               <button
                 role="menuitem"
                 onClick={() => startEditTag(tagMenu.tag)}
@@ -1495,7 +1495,7 @@ export default function TradeDetail() {
               </div>
               {/* Right-click menu — Edit / Delete for one parameter */}
               {ctxMenu && (
-                <div ref={ctxMenuRef} role="menu" aria-label="Parameter options" data-testid="param-ctx-menu" className="absolute z-50 bg-black border border-[#262626] rounded-lg p-1.5 flex flex-col gap-1 shadow-lg" style={{ left: ctxMenu.x, top: ctxMenu.y }}>
+                <div ref={ctxMenuRef} role="menu" aria-label="Parameter options" data-testid="param-ctx-menu" className="sb-glass-dialog absolute z-50 p-1.5 flex flex-col gap-1" style={{ left: ctxMenu.x, top: ctxMenu.y }}>
                   <button
                     role="menuitem"
                     onClick={() => { const p = evalParams.find((q) => q.id === ctxMenu.paramId); if (p) startEditParameter(p); }}

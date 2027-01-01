@@ -3948,3 +3948,35 @@ handlers to themed clicks / collectAppDialogs helper. Vitest
 themed-dialogs + event-grid-edit 5/5, delete-edge/evaluation/
 weekly-journal batch 14 passed + 1 flake passed isolated.
 Screenshots themed-dialog-{confirm,alert}.png.
+
+## Glass dialogue theme (2027-01-02, head 8450537e)
+Screenshot-approved prototype (dialog-glass-*-wide.png, reference:
+dark frosted-glass menu) applied to dialogue boxes, dropdown/context
+menus and settings/backup/GoTo/Add panels only — first page and
+detail page surfaces, cells, buttons untouched (user correction:
+"not to the first page and detail pages; the above are fine").
+One shared class `.sb-glass-dialog` (index.css): rgba(18,18,20,.60),
+backdrop blur(30px) saturate(1.65), 26px radius, transparent border,
+soft deep shadow, white bold; solid inner buttons/inputs translucent
+white (.12, hover .18), menu rows stay transparent, Delete #dc2626
+and OK/primary solid white unchanged. 16 surfaces: app dialog,
+search autocomplete, remarks modal (+ Quill picker/tooltip), backup
+preview, settings, GoTo, Add index/year, New event, dataset menu +
+row Edit menu, groups menu, week/event/tag/parameter context menus,
+event settings. Modal backdrops lightened to black/40 and their
+backdrop-blur-sm dropped (panel carries the one blur; blur exists
+only while an overlay is open, nested Edit menu the only second
+small surface — bounded cost, no scroll-path blur).
+Reduced-transparency/forced-colors fall back to solid #141416.
+New spec tests/dialog-glass-theme.spec.js asserts computed glass
+styles (bg/filter/radius/border), translucent inner button, red
+Delete, header button still matte #050505, narrow viewport fit;
+screenshots dialog-glass-impl-{dropdown,settings,confirm}-wide.png +
+confirm-narrow.png. Vitest 497/497, build+verify-dist OK (25
+assets), lint 0/23 baseline.
+Playwright: dialog-glass-theme + themed-dialogs + header-menus +
+dropdown-outside-close 6 passed first batch; 3 ctx-menu tests
+failed on their 4,4/3,3 padding click — 26px radius makes the
+extreme corner click-through (inherent to the approved look;
+corner press reads as outside and closes). Spec clicks moved
+inside the curve; rerun week/event/detail 3/3 passed serial.

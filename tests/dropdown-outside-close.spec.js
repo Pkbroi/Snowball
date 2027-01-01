@@ -126,7 +126,7 @@ test('week context menu: inside stays, outside closes, pick works', async ({ pag
 
   await page.getByTestId(`week-label-${weekId}`).click({ button: 'right', position: { x: 6, y: 6 } });
   await expect(page.getByTestId('week-ctx-menu')).toBeVisible();
-  await page.getByTestId('week-ctx-menu').click({ position: { x: 4, y: 4 } });
+  await page.getByTestId('week-ctx-menu').click({ position: { x: 3, y: 20 } });
   await expect(page.getByTestId('week-ctx-menu')).toBeVisible();
   await page.mouse.click(900, 700);
   await expect(page.getByTestId('week-ctx-menu')).toHaveCount(0);
@@ -156,7 +156,7 @@ test('event menu + event settings: inside stays, outside closes, pick works', as
   // Cell context menu.
   await page.getByTestId('event-cell-r1-c2').click({ button: 'right' });
   await expect(page.getByTestId('ev-ctx-menu')).toBeVisible();
-  await page.getByTestId('ev-ctx-menu').click({ position: { x: 4, y: 4 } });
+  await page.getByTestId('ev-ctx-menu').click({ position: { x: 3, y: 20 } });
   await expect(page.getByTestId('ev-ctx-menu')).toBeVisible();
   await page.mouse.click(1500, 850);
   await expect(page.getByTestId('ev-ctx-menu')).toHaveCount(0);
@@ -197,7 +197,7 @@ test('detail tag + parameter menus: inside stays, outside closes, pick works', a
   // Tag menu.
   await page.getByTestId('tag-chip').filter({ hasText: 'gapup' }).click({ button: 'right' });
   await expect(page.getByTestId('tag-ctx-menu')).toBeVisible();
-  await page.getByTestId('tag-ctx-menu').click({ position: { x: 3, y: 3 } });
+  await page.getByTestId('tag-ctx-menu').click({ position: { x: 20, y: 5 } });
   await expect(page.getByTestId('tag-ctx-menu')).toBeVisible();
   await page.mouse.click(60, 60);
   await expect(page.getByTestId('tag-ctx-menu')).toHaveCount(0);
@@ -216,7 +216,7 @@ test('detail tag + parameter menus: inside stays, outside closes, pick works', a
     await expect(page.getByTestId('param-ctx-menu')).toBeVisible({ timeout: 5000 });
   };
   await openParamMenu();
-  await page.getByTestId('param-ctx-menu').click({ position: { x: 3, y: 3 } });
+  await page.getByTestId('param-ctx-menu').click({ position: { x: 20, y: 5 } });
   await expect(page.getByTestId('param-ctx-menu')).toBeVisible();
   await page.mouse.click(60, 60);
   await expect(page.getByTestId('param-ctx-menu')).toHaveCount(0);

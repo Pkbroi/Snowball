@@ -8,22 +8,22 @@ import { currentDialog, settleDialog, subscribeDialogs } from './appDialogQueue.
  * flows keep their order. Destructive confirms focus Cancel (safe
  * default — Enter by reflex never deletes); Escape and backdrop
  * press mean Cancel/false for confirm, dismiss for alert.
- * Look is the existing dialog pattern verbatim (backup preview /
- * settings): black panel, #262626 hairline, rounded-xl, bold white,
- * #dc2626 destructive button. No new UI language. */
+ * Look is the glass dialogue theme (2027-01-02, screenshot-
+ * approved): dark frosted glass, blur, 26px radius, bold white,
+ * #dc2626 destructive button, solid white OK. */
 function DialogPanel({ entry, settle }) {
   const dialogRef = useDialogTrap();
   const safeRef = useRef(null);
   useEffect(() => { safeRef.current?.focus(); }, []);
   const isConfirm = entry.kind === 'confirm';
   return (
-    <div className="fixed inset-0 z-[90] bg-black/70 flex items-center justify-center p-4"
+    <div className="fixed inset-0 z-[90] bg-black/40 flex items-center justify-center p-4"
       data-testid="app-dialog-backdrop"
       onClick={(e) => { if (e.target === e.currentTarget) settle(isConfirm ? false : undefined); }}>
       <div ref={dialogRef} role={isConfirm ? 'alertdialog' : 'dialog'} aria-modal="true"
         aria-label={isConfirm ? 'Confirm' : 'Message'}
         data-testid="app-dialog"
-        className="bg-black border border-[#262626] rounded-xl shadow-2xl w-[480px] max-w-[calc(100vw-2rem)] max-h-[calc(100vh-3rem)] overflow-y-auto custom-scrollbar p-5 flex flex-col">
+        className="sb-glass-dialog w-[480px] max-w-[calc(100vw-2rem)] max-h-[calc(100vh-3rem)] overflow-y-auto custom-scrollbar p-5 flex flex-col">
         <p data-testid="app-dialog-message"
           className="text-white font-bold text-[14px] leading-snug whitespace-pre-wrap break-words">
           {entry.message}

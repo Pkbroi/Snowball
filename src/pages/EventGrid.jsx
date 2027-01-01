@@ -2325,7 +2325,7 @@ const EventGrid = forwardRef(function EventGrid({ event, search, zoom }, ref) {
           <div
             ref={evMenuRef} role="menu" aria-label="Row and column options"
             data-testid="ev-ctx-menu"
-            className="fixed z-50 rounded-lg border border-[#262626] bg-black px-1.5 py-1 shadow-2xl"
+            className="sb-glass-dialog fixed z-50 px-1.5 py-1"
             style={{ left: menu.x, top: menu.y }}
           >
             {(() => {
